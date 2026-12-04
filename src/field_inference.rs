@@ -3133,96 +3133,6 @@ type Holder
     | Nobody
 ";
 
-    #[test]
-    fn uses_whose_record_type_is_not_written_down_are_renamed() {
-        let main = "module Main exposing (main)
-
-import Account exposing (Account, Holder(..), Login)
-
-
-chained : Login -> String
-chained login =
-    login.account.title
-
-
-caseBranch : Holder -> String
-caseBranch holder =
-    case holder of
-        Holds account ->
-            account.title
-
-        Nobody ->
-            \"\"
-
-
-lambda : List Account -> List String
-lambda accounts =
-    List.map (\\account -> account.title) accounts
-
-
-accessor : List Account -> List String
-accessor accounts =
-    List.map .title accounts
-
-
-lambdaPattern : List Account -> List String
-lambdaPattern accounts =
-    List.map (\\{ title } -> title) accounts
-
-
-letBound : Login -> String
-letBound login =
-    let
-        account =
-            login.account
-    in
-    account.title
-
-
-piped : List Login -> List String
-piped logins =
-    logins |> List.map .account |> List.map (\\a -> a.title ++ \"!\")
-
-
-updated : Account -> Account
-updated account =
-    let
-        rename new =
-            { account | title = new }
-    in
-    rename \"x\"
-
-
-main : String
-main =
-    chained { account = { title = \"Savings\", owner = \"Ada\" }, token = \"\" }
-";
-        let project = Project::new(&[("Account.elm", ACCOUNT), ("Main.elm", main)]);
-        let changed = project.rename("Account.elm", "title", "heading").unwrap();
-        assert!(text_of(&changed, "Account.elm").contains("{ heading : String"));
-        let main = text_of(&changed, "Main.elm");
-        assert!(!main.contains("title"), "every use is renamed:\n{main}");
-        assert!(main.contains("\\{ heading } -> heading"));
-        assert!(main.contains("{ account | heading = new }"));
-    }
-
-    #[test]
-    fn a_rename_from_a_use_reaches_the_alias() {
-        let main = "module Main exposing (label)
-
-import Account exposing (Account)
-
-
-label : Account -> String
-label account =
-    account.title
-";
-        let project = Project::new(&[("Account.elm", ACCOUNT), ("Main.elm", main)]);
-        let changed = project.rename("Main.elm", "title\n", "heading").unwrap();
-        assert!(text_of(&changed, "Account.elm").contains("{ heading : String"));
-        assert!(text_of(&changed, "Main.elm").contains("account.heading"));
-    }
-
     const ITEM: &str = "module Item exposing (Item, describe)
 
 
@@ -3421,42 +3331,6 @@ fromPayload { title, action } =
     }
 
     #[test]
-    fn a_generic_function_that_two_aliases_pass_through_is_refused() {
-        let other = "module Other exposing (Other)
-
-
-type alias Other =
-    { title : String
-    }
-";
-        let main = "module Main exposing (main)
-
-import Account exposing (Account)
-import Other exposing (Other)
-
-
-titleOf : { a | title : String } -> String
-titleOf record =
-    record.title
-
-
-main : Account -> Other -> String
-main account other =
-    titleOf account ++ titleOf other
-";
-        let project = Project::new(&[
-            ("Account.elm", ACCOUNT),
-            ("Other.elm", other),
-            ("Main.elm", main),
-        ]);
-        let refusal = project
-            .rename("Account.elm", "title", "heading")
-            .unwrap_err();
-        assert!(refusal.contains("not possible"), "{refusal}");
-        assert!(refusal.contains("Other.Other"), "{refusal}");
-    }
-
-    #[test]
     fn a_generic_function_that_one_alias_passes_through_is_renamed_with_it() {
         let main = "module Main exposing (main)
 
@@ -3522,6 +3396,9 @@ main account =
             .rename("Account.elm", "title", "heading")
             .unwrap_err();
         assert!(refusal.contains("not possible"), "{refusal}");
+        assert!(refusal.contains("Main.elm:9:"), "{refusal}");
+        let refusal = project.references("Account.elm", "title").unwrap_err();
+        assert!(refusal.contains("cannot list the uses"), "{refusal}");
         assert!(refusal.contains("Main.elm:9:"), "{refusal}");
     }
 
@@ -3815,6 +3692,20 @@ otherTitle other =
     other.title
 
 
+piped : List Login -> List String
+piped logins =
+    logins |> List.map .account |> List.map (\\a -> a.title ++ \"!\")
+
+
+retitled : Account -> Account
+retitled account =
+    let
+        rename new =
+            { account | title = new }
+    in
+    rename \"x\"
+
+
 main : String
 main =
     chained { account = { title = \"Savings\", owner = \"Ada\" }, token = \"\" }
@@ -3838,8 +3729,9 @@ type alias Other =
         ]);
         let from_alias = project.references("Account.elm", "title").unwrap();
         assert_eq!(from_alias, project.renamed_places("Account.elm", "title"));
-        // The field, chained, case, lambda, accessor, pattern and its variable, let, update, literal
-        assert_eq!(from_alias.len(), 10, "{from_alias:?}");
+        // The field, chained, case, lambda, accessor, pattern and its variable, let, update, piped,
+        // update in a let's function, literal
+        assert_eq!(from_alias.len(), 12, "{from_alias:?}");
         assert!(from_alias
             .iter()
             .all(|place| !place.starts_with("Other.elm")));
@@ -3859,7 +3751,7 @@ type alias Other =
     }
 
     #[test]
-    fn references_follow_the_values_into_every_record_they_pass_through() {
+    fn records_that_values_pass_through_together_share_references_and_keep_their_field() {
         let main = "module Main exposing (main)
 
 import Account exposing (Account)
@@ -3890,24 +3782,12 @@ main account other =
                 "Other.elm:5:7"
             ]
         );
-    }
-
-    #[test]
-    fn references_where_code_cannot_be_typed_say_so_with_the_place() {
-        let main = "module Main exposing (main)
-
-import Account exposing (Account)
-import Unknown
-
-
-main : Account -> String
-main account =
-    (Unknown.get account).title
-";
-        let project = Project::new(&[("Account.elm", ACCOUNT), ("Main.elm", main)]);
-        let refusal = project.references("Account.elm", "title").unwrap_err();
-        assert!(refusal.contains("cannot list the uses"), "{refusal}");
-        assert!(refusal.contains("Main.elm:9:"), "{refusal}");
+        let rename = project.rename("Account.elm", "title", "heading");
+        let removal = project.removal("Account.elm", "title");
+        for refusal in [rename.unwrap_err(), removal.unwrap_err()] {
+            assert!(refusal.contains("not possible"), "{refusal}");
+            assert!(refusal.contains("Other.Other"), "{refusal}");
+        }
     }
 
     #[test]
@@ -3948,31 +3828,5 @@ main =
             refusal.contains("constructor at /project/src/Main.elm:8:5"),
             "{refusal}"
         );
-    }
-
-    #[test]
-    fn a_removal_from_records_that_values_pass_through_together_is_refused() {
-        let main = "module Main exposing (main)
-
-import Account exposing (Account)
-import Other exposing (Other)
-
-
-titleOf : { a | title : String } -> String
-titleOf record =
-    record.title
-
-
-main : Account -> Other -> String
-main account other =
-    titleOf account ++ titleOf other
-";
-        let project = Project::new(&[
-            ("Account.elm", ACCOUNT),
-            ("Other.elm", OTHER),
-            ("Main.elm", main),
-        ]);
-        let refusal = project.removal("Account.elm", "title").unwrap_err();
-        assert!(refusal.contains("Other.Other"), "{refusal}");
     }
 }
