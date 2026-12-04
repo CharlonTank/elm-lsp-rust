@@ -3,11 +3,14 @@
 //! Contains functions for removing variants from custom types and
 //! finding variant usages across the workspace.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
 use super::file_operations::child_of_kind;
-use super::resolve::{ModuleUsesOfEach, Namespace, Target};
+use super::move_function::collect_kind;
+use super::resolve::{
+    holder_of, range_of, variant_names, ModuleUsesOfEach, Namespace, Target, CORE_VARIANTS,
+};
 use super::{ExposingInfo, ImportInfo, RemoveVariantResult, UsageType, VariantUsage, Workspace};
 
 impl Workspace {
@@ -153,8 +156,7 @@ impl Workspace {
         let root = module.tree.root_node();
         let place = |node: tree_sitter::Node| {
             let path = module.uri.to_file_path().unwrap_or_default();
-            let shown = path.strip_prefix(&self.root_path).unwrap_or(&path);
-            format!("{}:{}", shown.display(), node.start_position().row + 1)
+            self.place(&path, &range_of(node))
         };
         let removed_name = &variant.variants[variant.removed];
 
@@ -167,11 +169,7 @@ impl Workspace {
             if *is_declaration {
                 continue;
             }
-            let start = to_point(range.start);
-            let Some(name) = root.descendant_for_point_range(start, to_point(range.end)) else {
-                continue;
-            };
-            let Some(qid) = name.parent().filter(|qid| qid.kind() == "upper_case_qid") else {
+            let Some(qid) = holder_of(&module.tree, range) else {
                 continue;
             };
             let Some(holder) = qid.parent() else {
@@ -186,13 +184,6 @@ impl Workspace {
                 }
                 "value_expr" if *index == variant.removed => value_uses.push(holder),
                 "value_expr" => {}
-                _ if *index == variant.removed => {
-                    return Err(format!(
-                        "at {} {} stands where this tool cannot tell what to put in its place",
-                        place(qid),
-                        removed_name
-                    ))
-                }
                 _ => {}
             }
         }
@@ -200,71 +191,30 @@ impl Workspace {
         // Each pattern that names the variant has to be the pattern of a
         // branch. Elsewhere it would take the type apart, which Elm does not
         // allow for a type with another variant.
-        let mut doomed: Vec<tree_sitter::Node> = Vec::new();
+        let mut doomed: HashSet<usize> = HashSet::new();
         for qid in &pattern_uses {
-            let mut owner = qid.parent();
-            while let Some(candidate) = owner {
-                if matches!(
-                    candidate.kind(),
-                    "case_of_branch"
-                        | "function_declaration_left"
-                        | "anonymous_function_expr"
-                        | "value_declaration"
-                ) {
-                    break;
-                }
-                owner = candidate.parent();
-            }
-            let branch = owner.filter(|owner| {
-                owner.kind() == "case_of_branch"
-                    && owner
-                        .child_by_field_name("pattern")
-                        .is_some_and(|pattern| contains_node(pattern, *qid))
-            });
-            match branch {
-                Some(branch) => {
-                    if !doomed.iter().any(|known| known.id() == branch.id()) {
-                        doomed.push(branch);
-                    }
-                }
-                None => {
-                    return Err(format!(
-                        "at {} a pattern outside a case names {}, and no branch can go for it",
-                        place(*qid),
-                        removed_name
-                    ))
-                }
-            }
+            let Some(branch) = branch_of(*qid) else {
+                return Err(format!(
+                    "at {} a pattern outside a case names {}, and no branch can go for it",
+                    place(*qid),
+                    removed_name
+                ));
+            };
+            doomed.insert(branch.id());
         }
-        let inside_doomed = |node: tree_sitter::Node| {
-            doomed
-                .iter()
-                .any(|branch| branch.id() != node.id() && contains_node(*branch, node))
-        };
 
         let mut edits = Vec::new();
         if home {
-            let declaration = type_declaration(&module.tree, content, variant.type_name)
-                .ok_or_else(|| {
-                    format!(
-                        "{} declares no type {}",
-                        module.module_name, variant.type_name
-                    )
-                })?;
-            edits.push(variant_removal_edit(declaration, content, removed_name).ok_or_else(|| {
-                format!(
-                    "the declaration of {} at {} is laid out in a way this tool cannot take {} out of",
-                    variant.type_name,
-                    place(declaration),
-                    removed_name
-                )
-            })?);
+            let edit = type_declaration(&module.tree, content, variant.type_name)
+                .and_then(|declaration| variant_removal_edit(declaration, content, removed_name))
+                .ok_or_else(|| format!("the declaration of {} was not found", variant.type_name))?;
+            edits.push(edit);
         }
 
         // The cases whose patterns name a variant of the type, which are the
         // ones where a branch can go. Those inside a branch that goes, go with it.
         let mut cases = Vec::new();
-        Self::collect_case_expressions(&mut root.walk(), &mut cases);
+        collect_kind(root, "case_of_expr", &mut cases);
         // The variants of a type of the project come from the resolver, and
         // those of a type of the core library that every module sees by name
         let variants_of = |constructor: tree_sitter::Node| {
@@ -283,7 +233,7 @@ impl Workspace {
         };
         let mut gone: Vec<tree_sitter::Node> = Vec::new();
         for case in cases {
-            if inside_doomed(case) || gone.iter().any(|branch| contains_node(*branch, case)) {
+            if gone.iter().any(|branch| contains_node(*branch, case)) {
                 continue;
             }
             let mut cursor = case.walk();
@@ -304,7 +254,7 @@ impl Workspace {
             let mut kept: Vec<Vec<Pat>> = Vec::new();
             let mut going = Vec::new();
             for (index, branch) in branches.iter().enumerate() {
-                if doomed.iter().any(|known| known.id() == branch.id()) {
+                if doomed.contains(&branch.id()) {
                     going.push(index);
                     removal
                         .removed
@@ -401,7 +351,7 @@ impl Workspace {
                 .parent()
                 .is_some_and(|parent| parent.kind() == "parenthesized_expr");
             edits.push(TextEdit {
-                range: node_range(node),
+                range: range_of(node),
                 new_text: if bracketed {
                     todo
                 } else {
@@ -436,77 +386,33 @@ impl Workspace {
         node: tree_sitter::Node,
         usage_type: UsageType,
     ) -> VariantUsage {
-        let start = node.start_position();
-        let position = Position {
-            line: start.row as u32,
-            character: start.column as u32,
-        };
-        let range = Some(node_range(node));
+        let range = range_of(node);
+        let line = range.start.line;
         let is_blocking = usage_type == UsageType::Constructor;
         VariantUsage {
             uri: module.uri.to_string(),
-            line: position.line,
-            character: position.character,
+            line,
+            character: range.start.character,
             is_blocking,
             context: module
                 .source
                 .lines()
-                .nth(start.row)
+                .nth(line as usize)
                 .map(|line| line.trim().to_string())
                 .unwrap_or_default(),
             function_name: self
-                .find_enclosing_function(&module.uri, position)
-                .map(|(name, _)| name),
+                .modules
+                .get(&module.module_name)
+                .into_iter()
+                .flat_map(|module| &module.symbols)
+                .filter(|symbol| symbol.kind == SymbolKind::FUNCTION)
+                .find(|symbol| (symbol.range.start.line..=symbol.range.end.line).contains(&line))
+                .map(|symbol| symbol.name.clone()),
             module_name: module.module_name.clone(),
             call_chain: Vec::new(),
             usage_type,
-            pattern_branch_range: if is_blocking { None } else { range },
-            constructor_usage_range: if is_blocking { range } else { None },
-        }
-    }
-
-    /// Find the enclosing function for a given position in a file
-    fn find_enclosing_function(&self, uri: &Url, position: Position) -> Option<(String, String)> {
-        // Find the module for this URI
-        let path = uri.to_file_path().ok()?;
-
-        for (module_name, module) in &self.modules {
-            if module.path == path {
-                // Find the function that contains this position
-                for symbol in &module.symbols {
-                    if symbol.kind == SymbolKind::FUNCTION {
-                        // Check if position is within this function's range
-                        if position.line >= symbol.range.start.line
-                            && position.line <= symbol.range.end.line
-                        {
-                            return Some((symbol.name.clone(), module_name.clone()));
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        None
-    }
-
-    /// Recursively collect all case_of_expr nodes in the tree
-    fn collect_case_expressions<'a>(
-        cursor: &mut tree_sitter::TreeCursor<'a>,
-        cases: &mut Vec<tree_sitter::Node<'a>>,
-    ) {
-        let node = cursor.node();
-        if node.kind() == "case_of_expr" {
-            cases.push(node);
-        }
-
-        if cursor.goto_first_child() {
-            loop {
-                Self::collect_case_expressions(cursor, cases);
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-            cursor.goto_parent();
+            pattern_branch_range: (!is_blocking).then_some(range),
+            constructor_usage_range: is_blocking.then_some(range),
         }
     }
 
@@ -522,18 +428,6 @@ impl Workspace {
         type_name: &str,
         new_variant_name: &str,
     ) -> super::PrepareAddVariantResult {
-        // Validate variant name starts with uppercase
-        if !new_variant_name
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false)
-        {
-            return super::PrepareAddVariantResult::error(
-                "Variant name must start with an uppercase letter",
-            );
-        }
-
         // Find the type in this module
         let path = match uri.to_file_path() {
             Ok(p) => p,
@@ -800,7 +694,6 @@ impl Workspace {
         variant_args: Option<&str>,
         branches: Option<&[super::BranchConfig]>,
     ) -> anyhow::Result<super::AddVariantResult> {
-        // First, prepare to validate and gather info
         let prep = self.prepare_add_variant(uri, type_name, new_variant_name);
         if !prep.success {
             return Ok(super::AddVariantResult::error(&prep.message));
@@ -866,95 +759,61 @@ impl Workspace {
         // 2. Add branches to case expressions that don't have wildcards
         // Also collect imports per file for later
         let mut branches_added = 0;
-        let mut branch_index = 0;
-        let mut imports_by_file: HashMap<Url, Vec<String>> = HashMap::new();
+        let mut imports_by_file: HashMap<Url, BTreeSet<&String>> = HashMap::new();
+        let default_todo = format!("Debug.todo \"Handle {}\"", new_variant_name);
+        let needing_branch = prep.case_expressions.iter().filter(|c| !c.has_wildcard);
 
-        for case_info in &prep.case_expressions {
-            if case_info.has_wildcard {
-                continue; // Wildcard already handles new variants
+        for (index, case_info) in needing_branch.enumerate() {
+            let Some(insert_range) = case_info.insert_range else {
+                continue;
+            };
+            let case_uri =
+                Url::parse(&case_info.uri).map_err(|_| anyhow::anyhow!("Invalid case URI"))?;
+            let config = branches.and_then(|branches| branches.get(index));
+            let branch_body = config
+                .and_then(|config| config.code())
+                .unwrap_or(&default_todo);
+            if let Some(config) = config {
+                imports_by_file
+                    .entry(case_uri.clone())
+                    .or_default()
+                    .extend(config.imports());
             }
 
-            if let Some(insert_range) = case_info.insert_range {
-                let case_uri =
-                    Url::parse(&case_info.uri).map_err(|_| anyhow::anyhow!("Invalid case URI"))?;
-
-                // Default Debug.todo with variant name
-                let default_todo = format!("Debug.todo \"Handle {}\"", new_variant_name);
-
-                // Get branch config for this index, or use default
-                let branch_body = if let Some(br) = branches {
-                    if let Some(config) = br.get(branch_index) {
-                        // Collect imports for this file
-                        let imports = config.imports();
-                        if !imports.is_empty() {
-                            imports_by_file
-                                .entry(case_uri.clone())
-                                .or_default()
-                                .extend(imports.iter().cloned());
-                        }
-                        // Use code or fall back to Debug.todo
-                        match config.code() {
-                            Some(code) => code.to_string(),
-                            None => default_todo.clone(),
-                        }
-                    } else {
-                        default_todo.clone()
-                    }
-                } else {
-                    default_todo.clone()
-                };
-
-                // Build the new branches, one for each place of the variant
-                // in the case's patterns. They all take the case's code.
-                let branch_text: String = case_info
-                    .patterns
-                    .iter()
-                    .map(|pattern| {
-                        format!(
-                            "\n\n{}{} ->\n{}    {}",
-                            case_info.indentation,
-                            pattern.with(new_variant_name, arity),
-                            case_info.indentation,
-                            branch_body
-                        )
-                    })
-                    .collect();
-
-                changes.entry(case_uri).or_default().push(TextEdit {
-                    range: insert_range,
-                    new_text: branch_text,
-                });
-
-                branches_added += case_info.patterns.len();
-                branch_index += 1;
-            }
+            // Build the new branches, one for each place of the variant
+            // in the case's patterns. They all take the case's code.
+            let branch_text: String = case_info
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    format!(
+                        "\n\n{}{} ->\n{}    {}",
+                        case_info.indentation,
+                        pattern.with(new_variant_name, arity),
+                        case_info.indentation,
+                        branch_body
+                    )
+                })
+                .collect();
+            changes.entry(case_uri).or_default().push(TextEdit {
+                range: insert_range,
+                new_text: branch_text,
+            });
+            branches_added += case_info.patterns.len();
         }
 
-        // 3. Add imports to files (merge and dedupe per file)
+        // 3. Add imports to files, each once
         let mut imports_added = 0;
-        for (file_uri, import_list) in imports_by_file {
-            // Dedupe imports
-            let mut unique_imports: Vec<String> = import_list.clone();
-            unique_imports.sort();
-            unique_imports.dedup();
-
-            if !unique_imports.is_empty() {
-                if let Some(import_pos) = self.find_import_insertion_point(&file_uri) {
-                    let import_text = unique_imports
-                        .iter()
-                        .map(|i| format!("import {}", i))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    changes.entry(file_uri).or_default().push(TextEdit {
-                        range: Range {
-                            start: import_pos,
-                            end: import_pos,
-                        },
-                        new_text: format!("{}\n", import_text),
-                    });
-                    imports_added += 1;
-                }
+        for (file_uri, imports) in imports_by_file {
+            if imports.is_empty() {
+                continue;
+            }
+            if let Some(import_pos) = self.find_import_insertion_point(&file_uri) {
+                changes.entry(file_uri).or_default().push(TextEdit {
+                    range: Range::new(import_pos, import_pos),
+                    new_text: imports.iter().map(|i| format!("import {}\n", i)).collect(),
+                });
+                imports_added += 1;
             }
         }
 
@@ -970,24 +829,23 @@ impl Workspace {
             String::new()
         };
 
-        let message = if branches_added > 0 {
-            if has_custom_code {
-                format!(
-                    "Added variant '{}' to '{}' and added {} case branch(es) with custom code{}",
-                    new_variant_name, type_name, branches_added, import_suffix
-                )
+        let branches_text = if branches_added > 0 {
+            let filled_with = if has_custom_code {
+                "custom code"
             } else {
-                format!(
-                    "Added variant '{}' to '{}' and added {} case branch(es) with Debug.todo{}",
-                    new_variant_name, type_name, branches_added, import_suffix
-                )
-            }
-        } else {
+                "Debug.todo"
+            };
             format!(
-                "Added variant '{}' to '{}' (all case expressions have wildcards){}",
-                new_variant_name, type_name, import_suffix
+                "and added {} case branch(es) with {}",
+                branches_added, filled_with
             )
+        } else {
+            "(all case expressions have wildcards)".to_string()
         };
+        let message = format!(
+            "Added variant '{}' to '{}' {}{}",
+            new_variant_name, type_name, branches_text, import_suffix
+        );
 
         Ok(super::AddVariantResult::success(&message, changes))
     }
@@ -1074,7 +932,7 @@ fn cases_in_file(
     };
 
     let mut case_nodes = Vec::new();
-    Workspace::collect_case_expressions(&mut tree.root_node().walk(), &mut case_nodes);
+    collect_kind(tree.root_node(), "case_of_expr", &mut case_nodes);
     for case_node in case_nodes {
         let mut cursor = case_node.walk();
         let branches: Vec<tree_sitter::Node> = case_node
@@ -1142,14 +1000,7 @@ fn cases_in_file(
         let last_branch = branches.last();
         let insert_range = last_branch.map(|branch| {
             let at = behind_the_line_comment(code_end(*branch), content);
-            let position = Position {
-                line: at.row as u32,
-                character: at.column as u32,
-            };
-            Range {
-                start: position,
-                end: position,
-            }
+            Range::new(to_position(at), to_position(at))
         });
         let indentation =
             " ".repeat(last_branch.map_or(8, |branch| branch.start_position().column));
@@ -1188,23 +1039,26 @@ fn cases_in_file(
         if !is_constructor || !names.mean_one(&content[node.byte_range()]) {
             continue;
         }
-        let mut owner = node.parent();
-        while let Some(candidate) = owner {
-            if matches!(
-                candidate.kind(),
-                "case_of_branch"
-                    | "function_declaration_left"
-                    | "anonymous_function_expr"
-                    | "value_declaration"
-            ) {
-                break;
-            }
-            owner = candidate.parent();
-        }
-        if !owner.is_some_and(|owner| owner.kind() == "case_of_branch") {
+        if branch_of(node).is_none() {
             unhandled.push(place(node));
         }
     }
+}
+
+/// The branch of a case whose pattern holds the node. None where a pattern
+/// of a function's argument, a lambda's or a let does.
+fn branch_of(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut owner = node.parent()?;
+    while !matches!(
+        owner.kind(),
+        "case_of_branch"
+            | "function_declaration_left"
+            | "anonymous_function_expr"
+            | "value_declaration"
+    ) {
+        owner = owner.parent()?;
+    }
+    (owner.kind() == "case_of_branch").then_some(owner)
 }
 
 /// Collect the path to each place in a pattern where one of the variants
@@ -1617,18 +1471,6 @@ fn type_declaration<'t>(
     found
 }
 
-/// The names of a custom type's variants
-fn variant_names(declaration: tree_sitter::Node, content: &str) -> Vec<String> {
-    let mut cursor = declaration.walk();
-    let names = declaration
-        .children(&mut cursor)
-        .filter(|child| child.kind() == "union_variant")
-        .filter_map(|variant| variant.child(0))
-        .map(|name| content[name.byte_range()].to_string())
-        .collect();
-    names
-}
-
 /// The variants of every custom type that a file declares
 fn own_variant_names(tree: &tree_sitter::Tree, content: &str) -> Vec<String> {
     let root = tree.root_node();
@@ -1674,15 +1516,8 @@ fn new_variant_edit(
             format!("\n{}| {}", " ".repeat(column), variant),
         )
     };
-    let position = Position {
-        line: at.row as u32,
-        character: at.column as u32,
-    };
     Some(TextEdit {
-        range: Range {
-            start: position,
-            end: position,
-        },
+        range: Range::new(to_position(at), to_position(at)),
         new_text: text,
     })
 }
@@ -1711,21 +1546,10 @@ struct TypeVariant<'a> {
     remaining: &'a [String],
 }
 
-fn to_point(position: Position) -> tree_sitter::Point {
-    tree_sitter::Point::new(position.line as usize, position.character as usize)
-}
-
 fn to_position(point: tree_sitter::Point) -> Position {
     Position {
         line: point.row as u32,
         character: point.column as u32,
-    }
-}
-
-fn node_range(node: tree_sitter::Node) -> Range {
-    Range {
-        start: to_position(node.start_position()),
-        end: to_position(node.end_position()),
     }
 }
 
@@ -1867,15 +1691,6 @@ enum Sig {
     /// The tool cannot find them
     Unknown,
 }
-
-/// The variants of the custom types of the core library that every module
-/// can name, each with the module that declares it
-pub(super) const CORE_VARIANTS: [(&str, &[&str]); 4] = [
-    ("Basics", &["True", "False"]),
-    ("Maybe", &["Just", "Nothing"]),
-    ("Result", &["Ok", "Err"]),
-    ("Basics", &["LT", "EQ", "GT"]),
-];
 
 /// The most steps that one check of a branch takes, so that a case with
 /// very many branches over tuples of large types cannot hang the server

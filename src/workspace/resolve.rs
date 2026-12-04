@@ -25,6 +25,15 @@ pub enum Namespace {
     Constructor,
 }
 
+/// The variants of the custom types of the core library that every module
+/// can name, each with the module that declares it
+pub(super) const CORE_VARIANTS: [(&str, &[&str]); 4] = [
+    ("Basics", &["True", "False"]),
+    ("Maybe", &["Just", "Nothing"]),
+    ("Result", &["Ok", "Err"]),
+    ("Basics", &["LT", "EQ", "GT"]),
+];
+
 /// A top-level declaration of a module, which a rename starts from.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {

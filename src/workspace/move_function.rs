@@ -8,9 +8,8 @@ use tower_lsp::lsp_types::*;
 
 use super::resolve::{
     declarations, holder_of, local_binding, range_of, text, walk, Declared, ModuleView, Occurrence,
-    Site,
+    Site, CORE_VARIANTS,
 };
-use super::variant_operations::CORE_VARIANTS;
 use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
 
 /// The modules every Elm module imports without a line for it, each with the
@@ -625,7 +624,11 @@ fn whole_name(occurrence: &Occurrence) -> Range {
 }
 
 /// Every node of `kind` below `node`
-fn collect_kind<'t>(node: tree_sitter::Node<'t>, kind: &str, out: &mut Vec<tree_sitter::Node<'t>>) {
+pub(super) fn collect_kind<'t>(
+    node: tree_sitter::Node<'t>,
+    kind: &str,
+    out: &mut Vec<tree_sitter::Node<'t>>,
+) {
     if node.kind() == kind {
         out.push(node);
     }
