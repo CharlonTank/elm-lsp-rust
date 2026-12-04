@@ -10,7 +10,7 @@
 import { join } from "path";
 import { existsSync, readdirSync, statSync } from "fs";
 import { ToolError } from "./errors.mjs";
-import { indexOfColumn, projectDirectories, readForEdit, toFileUri, writeEdited } from "./workspace.mjs";
+import { indexOfColumn, projectDirectories, readForEdit, toFileUri, withEdits, writeEdited } from "./workspace.mjs";
 
 // A module declaration up to the parenthesis that opens its exposing list, for a module and for
 // a port module. A part of the name holds letters of any script, digits and underscores.
@@ -462,24 +462,11 @@ function withoutListed(content, functionName, sourceModuleName) {
   return without;
 }
 
-// The text with names written anew, each on one line and given by the language server with
-// columns in bytes. The edits do not overlap, and they are made from the last one up, so that
-// each keeps its place.
-function withEdits(content, edits = []) {
-  const lines = content.split("\n");
-  const sorted = [...edits].sort((a, b) => b.range.start.line - a.range.start.line || b.range.start.character - a.range.start.character);
-  for (const { range, newText } of sorted) {
-    const line = lines[range.start.line];
-    lines[range.start.line] = line.slice(0, indexOfColumn(line, range.start.character)) + newText + line.slice(indexOfColumn(line, range.end.character));
-  }
-  return lines.join("\n");
-}
-
 // Point a file that names the function at its new module. A call with a qualifier names the new
 // module, which a file without an import of it gets. A file that calls the function bare or lists
 // it in an import of the source takes it by name from the new module instead. Returns the new
 // content, or null where nothing changes.
-function retargeted(content, functionName, sourceModuleName, targetModuleName, { edits, bare = false, needsImport = false } = {}) {
+function retargeted(content, functionName, sourceModuleName, targetModuleName, { edits, bare, needsImport }) {
   const rewritten = withEdits(content, edits);
   const without = withoutListed(rewritten, functionName, sourceModuleName);
   const moved =
@@ -497,23 +484,20 @@ function retargeted(content, functionName, sourceModuleName, targetModuleName, {
 // changes. Edits and files are given by their paths, which fileAt turns into the files they are.
 async function planOf(client, absPath, functionName, absTargetModule) {
   const answer = await client.executeCommand("elm.planMoveFunction", [toFileUri(absPath), functionName, toFileUri(absTargetModule)]);
-  if (answer?.refusal) {
+  if (answer.refusal) {
     throw new ToolError(`Cannot move function: moving "${functionName}" is not possible: ${answer.refusal}. No file was changed`);
   }
-  if (!answer?.plan) {
-    const unknown = !answer?.error || answer.error.startsWith("Unknown command");
-    throw new ToolError(unknown ? "Cannot move function: the language server is older than this MCP server. Build it again" : `Cannot move function: ${answer.error}`);
-  }
+  if (answer.error) throw new ToolError(`Cannot move function: ${answer.error}`);
   const { edits, targetImports, calledAtHome, users } = answer.plan;
   const editsOf = new Map(Object.entries(edits).map(([path, fileEdits]) => [fileAt(path), fileEdits]));
+  const editsAt = (path) => editsOf.get(fileAt(path)) ?? [];
   return {
     targetImports,
     calledAtHome,
-    editsAt: (path) => editsOf.get(fileAt(path)) ?? [],
+    editsAt,
     userAt: (path) => {
       const file = fileAt(path);
-      const user = users.find((each) => fileAt(each.path) === file);
-      return { edits: editsOf.get(file), bare: user?.bare, needsImport: user?.needsImport };
+      return { ...users.find((each) => fileAt(each.path) === file), edits: editsAt(path) };
     },
   };
 }
@@ -543,12 +527,8 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
 
   const targetUri = toFileUri(absTargetModule);
   await client.openDocument(targetUri, targetContent);
-  const targetSymbols = await client.getSymbols(targetUri);
-  if (targetSymbols?.some((s) => s.name === functionName)) {
-    throw new ToolError(
-      `Cannot move function: Target module '${targetModuleName}' already has a function named '${functionName}'`
-    );
-  }
+  // Refused, with what to do about it, for a copy that still declares the module it was made from
+  await client.getSymbols(targetUri);
   const plan = await planOf(client, absPath, functionName, absTargetModule);
   // The function as the target writes its names. Each edit stays on its line.
   const functionText = withEdits(sourceContent, plan.editsAt(absPath)).split("\n").slice(start, end + 1).join("\n");

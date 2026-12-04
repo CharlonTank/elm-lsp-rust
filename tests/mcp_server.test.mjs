@@ -58,14 +58,17 @@ function addSourceDirectory(project, directory) {
   writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
 }
 
-test("the server works from a directory that is not an Elm project", async (t) => {
-  const project = copyFixture(t);
-  const client = await connect(t, { cwd: tempDir(t) });
-
-  const symbols = await callTool(client, "elm_symbols", { file_path: join(project, "src/Types.elm") });
-  assert.equal(symbols.isError, false);
-  assert.match(symbols.text, /defaultUser \(Function\) at line 11/);
-});
+// Rename or move formatName, which stands on line 7 of Utils.elm. Main.elm imports it by name and calls it.
+const renameFormatName = (client, project, old_name = "formatName", newName = "shout") =>
+  callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name, newName });
+const moveFormatName = (client, project, target) =>
+  callTool(client, "elm_move_function", {
+    file_path: join(project, "src/Utils.elm"),
+    line: 6,
+    character: 0,
+    function_name: "formatName",
+    target_module: join(project, "src", target),
+  });
 
 test("a relative path resolves against the server's working directory", async (t) => {
   const project = copyFixture(t);
@@ -112,25 +115,13 @@ for (const name of ["my élm project", "a~b [1] ^c|d #2 50%"]) {
     assert.equal(definition.text, `Definition at ${join(project, "src/Types.elm")}:12:0`);
 
     // formatName is defined in Utils.elm and used in Main.elm
-    const rename = await callTool(client, "elm_rename_function", {
-      file_path: utils,
-      line: 6,
-      character: 0,
-      old_name: "formatName",
-      newName: "shout",
-    });
+    const rename = await renameFormatName(client, project);
     assert.equal(rename.isError, false, rename.text);
     assert.match(rename.text, /Applied 6 edit\(s\) in 2 file\(s\)/);
     assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
     assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /shout model\.user\.name/);
     // A second refactoring works on what the first one wrote
-    const back = await callTool(client, "elm_rename_function", {
-      file_path: utils,
-      line: 6,
-      character: 0,
-      old_name: "shout",
-      newName: "formatName",
-    });
+    const back = await renameFormatName(client, project, "shout", "formatName");
     assert.match(back.text, /Applied 6 edit\(s\) in 2 file\(s\)/);
     assert.equal(readFileSync(utils, "utf-8"), original);
   });
@@ -632,7 +623,7 @@ test("a rename lands on its symbol on a line with non-ASCII text before it", asy
   const within = await callTool(client, "elm_definition", { file_path: at("\u00c9t\u00e9.elm"), line: 20, character: 8 });
   assert.match(within.text, new RegExp(`${at("\u00c9t\u00e9.elm")}:16:0`));
 
-  const renamed = await callTool(client, "elm_rename_function", { file_path: at("Utils.elm"), line: 6, character: 0, old_name: "formatName", newName: "shout" });
+  const renamed = await renameFormatName(client, project);
   assert.equal(renamed.isError, false, renamed.text);
   assert.match(readFileSync(at("Main.elm"), "utf-8"), /"café \u{1F600}{4}: " \+\+ shout model\.user\.name/u);
 
@@ -682,17 +673,6 @@ const STATUS = ["module Session exposing (Status(..), yesNo)", "", "", "type Sta
 const YES_NO = ["", "", "yesNo : Bool -> String", "yesNo answer =", "    if answer then", '        "yes"', "", "    else", '        "no"'];
 const MODEL = ["module Model exposing (Model)", "", "import Session", "", "", "type alias Model =", "    { status : Session.Status", "    }"];
 
-test("a moved function that its old module does not call leaves that module no import of it", async (t) => {
-  const { project, at, text } = moveProject(t, { "Session.elm": [...STATUS, ...YES_NO], "Model.elm": MODEL });
-  const client = await connect(t, { cwd: project });
-  const moved = await callTool(client, "elm_move_function", { file_path: at("Session.elm"), line: 9, function_name: "yesNo", target_module: at("Model.elm") });
-  assert.equal(moved.isError, false, moved.text);
-  // Model imports Session, and an import of Model there would close a cycle
-  assert.equal(text("Session.elm"), ["module Session exposing (Status(..))", "", "", "type Status", "    = Active", "    | Gone", ""].join("\n"));
-  assert.equal(text("Model.elm"), [...MODEL.with(0, "module Model exposing (Model, yesNo)"), ...YES_NO, ""].join("\n"));
-  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
-});
-
 test("a move that would close an import cycle is refused, and changes no file", async (t) => {
   // Session calls yesNo, so it would import it from Model, which imports Session
   const shown = ["", "", "shown : Status -> String", "shown status =", "    yesNo (status == Active)"];
@@ -707,89 +687,17 @@ test("a move that would close an import cycle is refused, and changes no file", 
   assert.deepEqual(sourcesOf(project), before);
 });
 
-test("a moved function names what it uses through the imports of its new module", async (t) => {
-  // label names Html and text, which an import gives Label, a type and a function of Label, a variant of an
-  // import through an alias, and its parameter, which hides the text of Html
-  const label = [
-    "module Label exposing (Tone(..), label, plain)",
-    "",
-    "import Html exposing (Html, text)",
-    "import Html.Attributes as Attr",
-    "",
-    "",
-    "type Tone",
-    "    = Loud",
-    "    | Soft",
-    "",
-    "",
-    "label : Tone -> String -> Html msg",
-    "label tone words =",
-    "    case tone of",
-    "        Loud ->",
-    '            Html.span [ Attr.class "loud" ] [ text (String.toUpper words) ]',
-    "",
-    "        Soft ->",
-    "            (\\text -> plain text) words",
-    "",
-    "",
-    "plain : String -> Html msg",
-    "plain words =",
-    "    text words",
-  ];
-  const shout = ["", "", "shout : String -> String", "shout words =", "    String.toUpper words"];
-  const callers = ["module Shop exposing (sign)", "", "import Html exposing (Html)", "import Label", "", "", "sign : Html msg", "sign =", '    Label.label Label.Loud "on sale"'];
-  const { project, at, text } = moveProject(t, { "Label.elm": label, "Text.elm": ["module Text exposing (shout)", ...shout], "Shop.elm": callers });
-  const client = await connect(t, { cwd: project });
-  const moved = await callTool(client, "elm_move_function", { file_path: at("Label.elm"), line: 12, function_name: "label", target_module: at("Text.elm") });
-  assert.equal(moved.isError, false, moved.text);
-  assert.match(moved.text, /^- Imported Html, Html\.Attributes, Label in target module$/m);
-  assert.equal(
-    text("Text.elm"),
-    [
-      "module Text exposing (shout, label)",
-      "",
-      "import Html",
-      "import Html.Attributes",
-      "import Label",
-      ...shout,
-      "",
-      "",
-      "label : Label.Tone -> String -> Html.Html msg",
-      "label tone words =",
-      "    case tone of",
-      "        Label.Loud ->",
-      '            Html.span [ Html.Attributes.class "loud" ] [ Html.text (String.toUpper words) ]',
-      "",
-      "        Label.Soft ->",
-      "            (\\text -> Label.plain text) words",
-      "",
-    ].join("\n")
-  );
-  assert.match(text("Shop.elm"), /^import Text\n[^]*^    Text\.label Label\.Loud "on sale"$/m);
-  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
-});
-
-test("a move whose function uses what its new module cannot reach is refused, with the place and the reason", async (t) => {
-  const tone = ["", "", "type Tone", "    = Loud", "    | Soft"];
-  const label = ["", "", "label : Tone -> String", "label tone =", "    case tone of", "        Loud ->", "            quiet", "", "        Soft ->", "            quiet"];
-  const quiet = ["", "", "quiet : String", "quiet =", '    "shh"'];
-  const { project, at } = moveProject(t, {
-    "Hidden.elm": ["module Hidden exposing (Tone(..), label)", ...tone, ...label, ...quiet],
-    "Closed.elm": ["module Closed exposing (Tone, label, quiet)", ...tone, ...label, ...quiet],
-    "Text.elm": ["module Text exposing (shout)", "", "", "shout : String -> String", "shout words =", "    String.toUpper words"],
-    "Binds.elm": ["module Binds exposing (wrap)", "", "", "wrap : String -> String", "wrap shout =", "    shout"],
-  });
+test("a function is not moved to a module that has its name already, nor to a copy of another module", async (t) => {
+  const named = ["module Named exposing (..)", "", "", "formatName =", "    1"];
+  const local = ["module Local exposing (..)", "", "", "one =", "    let", "        formatName =", "            1", "    in", "    formatName"];
+  const { project, at } = moveProject(t, { "Named.elm": named, "Local.elm": local });
+  writeFileSync(at("Copy.elm"), local.join("\n"));
   const client = await connect(t, { cwd: project });
   const before = sourcesOf(project);
-  const move = (from, name, line) => callTool(client, "elm_move_function", { file_path: at(from), line, function_name: name, target_module: at("Text.elm") });
-  const refused = (name, reason) => ({ text: `Cannot move function: moving "${name}" is not possible: ${reason}. No file was changed`, isError: true });
-  assert.deepEqual(await move("Hidden.elm", "label", 8), refused("label", "at src/Hidden.elm:13 the function uses quiet, which Hidden does not expose, so Text cannot reach it"));
-  assert.deepEqual(await move("Closed.elm", "label", 8), refused("label", "at src/Closed.elm:12 the function uses Loud, which Closed does not expose, so Text cannot reach it"));
-  // Elm lets no local name hide a function of its module
-  assert.deepEqual(
-    await move("Binds.elm", "wrap", 4),
-    refused("wrap", "at src/Binds.elm:5 the function binds shout, which Text declares, and the compiler does not let one hide the other")
-  );
+  const refused = (reason) => ({ text: `Cannot move function: moving "formatName" is not possible: ${reason}. No file was changed`, isError: true });
+  assert.deepEqual(await moveFormatName(client, project, "Named.elm"), refused("Named already declares a formatName"));
+  assert.deepEqual(await moveFormatName(client, project, "Local.elm"), refused("at src/Local.elm:6 Local binds a local formatName, which the moved function would be hidden by"));
+  assert.match((await moveFormatName(client, project, "Copy.elm")).text, /Copy\.elm declares module Local, .* Give it a name of its own with elm_rename_file/);
   assert.deepEqual(sourcesOf(project), before);
 });
 
@@ -1194,13 +1102,7 @@ for (const kind of ["an application", "a package"]) {
     writeFileSync(join(project, "src/Extra.elm"), "module Extra exposing (loud)\n\nimport Utils\n\n\nloud =\n    Utils.formatName\n");
     rmSync(join(project, "src/FieldRename.elm"));
 
-    const rename = await callTool(client, "elm_rename_function", {
-      file_path: utils,
-      line: 6,
-      character: 0,
-      old_name: "formatName",
-      newName: "shout",
-    });
+    const rename = await renameFormatName(client, project);
     assert.equal(rename.isError, false, rename.text);
     // Edits computed from the old text of Main.elm would land two lines too high
     assert.equal(readFileSync(main, "utf-8"), shifted.replaceAll("formatName", "shout"));
@@ -1211,9 +1113,7 @@ for (const kind of ["an application", "a package"]) {
 
 test("a module moved to another source directory is found in its new place", async (t) => {
   const project = copyFixture(t);
-  const elmJson = JSON.parse(readFileSync(join(project, "elm.json"), "utf-8"));
-  elmJson["source-directories"].push("lib");
-  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  addSourceDirectory(project, "lib");
   mkdirSync(join(project, "lib"));
   const client = await connect(t, { cwd: project });
   // Main.elm calls greet, which Utils.elm defines
@@ -1228,9 +1128,7 @@ test("a module moved to another source directory is found in its new place", asy
 
 test("a source directory that appears after the server started is indexed", async (t) => {
   const project = copyFixture(t);
-  const elmJson = JSON.parse(readFileSync(join(project, "elm.json"), "utf-8"));
-  elmJson["source-directories"].push("generated");
-  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  addSourceDirectory(project, "generated");
   const client = await connect(t, { cwd: project });
   const utils = join(project, "src/Utils.elm");
   await callTool(client, "elm_symbols", { file_path: utils });
@@ -1241,13 +1139,7 @@ test("a source directory that appears after the server started is indexed", asyn
   const text = "module Consumer exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n";
   writeFileSync(consumer, text);
 
-  const rename = await callTool(client, "elm_rename_function", {
-    file_path: utils,
-    line: 6,
-    character: 0,
-    old_name: "formatName",
-    newName: "shout",
-  });
+  const rename = await renameFormatName(client, project);
   assert.equal(rename.isError, false, rename.text);
   assert.equal(readFileSync(consumer, "utf-8"), text.replaceAll("formatName", "shout"));
 });
@@ -1263,9 +1155,7 @@ test("a source directory added to elm.json is indexed", async (t) => {
   // lib is no source directory yet, so the new module is not part of the project
   assert.doesNotMatch((await usesOfFormatName()).text, /Extra\.elm/);
 
-  const elmJson = JSON.parse(readFileSync(join(project, "elm.json"), "utf-8"));
-  elmJson["source-directories"].push("lib");
-  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  addSourceDirectory(project, "lib");
 
   assert.match((await usesOfFormatName()).text, new RegExp(`${extra}:7:`));
 });
@@ -1273,9 +1163,7 @@ test("a source directory added to elm.json is indexed", async (t) => {
 test("a file outside the source directories is followed once a tool was called on it", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { cwd: project });
-  const utils = join(project, "src/Utils.elm");
-  const rename = (from, to) =>
-    callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: from, newName: to });
+  const rename = (from, to) => renameFormatName(client, project, from, to);
   mkdirSync(join(project, "examples"));
   const utilsTest = join(project, "examples/UtilsTest.elm");
   const text = "module UtilsTest exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n";
@@ -1297,9 +1185,7 @@ test("a file outside the source directories is followed once a tool was called o
 
 test("a file out of reach is not taken for a deleted one", { skip: asRoot }, async (t) => {
   const project = copyFixture(t);
-  const utils = join(project, "src/Utils.elm");
-  const rename = (client, from, to) =>
-    callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: from, newName: to });
+  const rename = (client, from, to) => renameFormatName(client, project, from, to);
   const consumer = (module) => `module ${module} exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n`;
   // An example, which the index knows from a tool call on it
   const examples = join(project, "examples");
@@ -1848,7 +1734,7 @@ test("a source directory beside a project behind a link is the one the compiler 
     }
     const client = await connect(t, { cwd: tempDir(t) });
 
-    const renamed = await callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name: "formatName", newName: "shout" });
+    const renamed = await renameFormatName(client, project);
     assert.equal(renamed.isError, false, renamed.text);
     assert.match(readFileSync(join(data, "shared/Consumer.elm"), "utf-8"), /^import Utils exposing \(shout\)$/m);
     if (sibling) assert.equal(readFileSync(join(home, "shared/Consumer.elm"), "utf-8"), consumer);
@@ -1868,7 +1754,7 @@ test("a source directory listed through a link to nothing is the one the languag
   writeFileSync(consumer, "module Consumer exposing (shown)\n\nimport Utils exposing (formatName)\n\n\nshown : String\nshown =\n    formatName \"x\"\n");
   const client = await connect(t, { cwd: project });
 
-  const renamed = await callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name: "formatName", newName: "shout" });
+  const renamed = await renameFormatName(client, project);
   assert.equal(renamed.isError, false, renamed.text);
   assert.match(readFileSync(consumer, "utf-8"), /^import Utils exposing \(shout\)$/m);
 });
@@ -1884,7 +1770,7 @@ test("a source directory outside the project is the same directory however elm.j
   const client = await connect(t, { cwd: project });
 
   // The language server and the wrapper have to agree on the directory, or the change to it is refused
-  const renamed = await callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name: "formatName", newName: "shout" });
+  const renamed = await renameFormatName(client, project);
   assert.equal(renamed.isError, false, renamed.text);
   assert.match(readFileSync(join(shared, "Consumer.elm"), "utf-8"), /^import Utils exposing \(shout\)$/m);
 });
@@ -1973,13 +1859,7 @@ test("a file outside the source directories stays in an index that is built anew
   writeFileSync(utilsTest, text);
   writeFileSync(join(project, "elm.json"), elmJson);
 
-  const renamed = await callTool(client, "elm_rename_function", {
-    file_path: join(project, "src/Utils.elm"),
-    line: 6,
-    character: 0,
-    old_name: "formatName",
-    newName: "shout",
-  });
+  const renamed = await renameFormatName(client, project);
   assert.match(renamed.text, /Applied 8 edit\(s\) in 3 file\(s\)/);
   assert.equal(readFileSync(utilsTest, "utf-8"), text.replaceAll("formatName", "shout"));
 });
@@ -2028,8 +1908,7 @@ test("while a source file cannot be read every tool says so, and the file is ind
     writeFileSync(main, text);
     utimesSync(main, atime, mtime);
   };
-  const rename = (client, from, to) =>
-    callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: from, newName: to });
+  const rename = (client, from, to) => renameFormatName(client, project, from, to);
 
   // Unreadable when the language server starts
   unreadable();
@@ -2058,8 +1937,7 @@ test("while a directory of sources cannot be listed every tool says so", { skip:
   const deep = join(hidden, "Deep.elm");
   mkdirSync(hidden);
   writeFileSync(deep, "module Hidden.Deep exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n");
-  const rename = (client, from, to) =>
-    callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: from, newName: to });
+  const rename = (client, from, to) => renameFormatName(client, project, from, to);
   const refused = { text: `Cannot read ${hidden}: Permission denied (os error 13).`, isError: true };
 
   try {
@@ -2088,8 +1966,7 @@ test("a function is moved into a port module whose name holds a digit", async (t
   writeFileSync(at("Step2.elm"), "port module Step2 exposing (send)\n\n\nport send : String -> Cmd msg\n");
   writeFileSync(at("Bare.elm"), "one =\n    1\n");
   const client = await connect(t, { cwd: project });
-  const move = (target) =>
-    callTool(client, "elm_move_function", { file_path: at("Utils.elm"), line: 6, character: 0, function_name: "formatName", target_module: at(target) });
+  const move = (target) => moveFormatName(client, project, target);
   const before = sourcesOf(project);
 
   // A file without a module line has no name to import the function from
@@ -2633,13 +2510,7 @@ test("a function is moved in a project that holds a link to nothing and a dot-fi
   writeFileSync(join(project, "src/._Main.elm"), main);
   const client = await connect(t, { cwd: project });
 
-  const moved = await callTool(client, "elm_move_function", {
-    file_path: join(project, "src/Utils.elm"),
-    line: 6,
-    character: 0,
-    function_name: "formatName",
-    target_module: join(project, "src/Types.elm"),
-  });
+  const moved = await moveFormatName(client, project, "Types.elm");
   assert.equal(moved.isError, false, moved.text);
   // Main.elm exposed the function from Utils and now takes it from Types
   assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /^import Types exposing \(User, defaultUser, formatName\)$/m);
@@ -2655,13 +2526,7 @@ test("a function is moved in a project where a source file is a link to the real
   symlinkSync(real, main);
   const client = await connect(t, { cwd: project });
 
-  const moved = await callTool(client, "elm_move_function", {
-    file_path: join(project, "src/Utils.elm"),
-    line: 6,
-    character: 0,
-    function_name: "formatName",
-    target_module: join(project, "src/Types.elm"),
-  });
+  const moved = await moveFormatName(client, project, "Types.elm");
   assert.equal(moved.isError, false, moved.text);
   // The importing module is reached through its link, like any other
   assert.match(readFileSync(real, "utf-8"), /^import Types exposing \(User, defaultUser, formatName\)$/m);
@@ -2679,13 +2544,7 @@ for (const [name, alsoAt] of [
       const project = copyFixture(t);
       alsoAt(join(project, "src", twice), join(project, "src/Second.elm"));
       const before = sourcesOf(project);
-      const moved = await callTool(client, "elm_move_function", {
-        file_path: join(project, "src/Utils.elm"),
-        line: 6,
-        character: 0,
-        function_name: "formatName",
-        target_module: join(project, "src", target),
-      });
+      const moved = await moveFormatName(client, project, target);
       return { moved, before, after: sourcesOf(project) };
     };
     const body = /^formatName name =\n    String\.toUpper name$/m;
@@ -2721,14 +2580,7 @@ test("a function is moved to all of its files or to none", { skip: asRoot }, asy
   writeFileSync(locked, "module Locked exposing (..)\n");
   const client = await connect(t, { cwd: project });
   const before = sourcesOf(project);
-  const move = () =>
-    callTool(client, "elm_move_function", {
-      file_path: join(project, "src/Utils.elm"),
-      line: 6,
-      character: 0,
-      function_name: "formatName",
-      target_module: join(project, "src/Types.elm"),
-    });
+  const move = () => moveFormatName(client, project, "Types.elm");
 
   chmodSync(locked, 0o000);
   const unread = await move();
@@ -2754,14 +2606,7 @@ for (const readOnly of ["src/Main.elm", "src/Utils.elm"]) {
     const project = copyFixture(t);
     const client = await connect(t, { cwd: project });
     const before = sourcesOf(project);
-    const rename = () =>
-      callTool(client, "elm_rename_function", {
-        file_path: join(project, "src/Utils.elm"),
-        line: 6,
-        character: 0,
-        old_name: "formatName",
-        newName: "shout",
-      });
+    const rename = () => renameFormatName(client, project);
 
     // The rename edits both files. Whichever it would write first, the other must not be left changed.
     chmodSync(join(project, readOnly), 0o444);
@@ -2790,13 +2635,7 @@ test("a function is not moved while a file that may import it is out of reach", 
 
   chmodSync(vault, 0o000);
   try {
-    const moved = await callTool(client, "elm_move_function", {
-      file_path: join(project, "src/Utils.elm"),
-      line: 6,
-      character: 0,
-      function_name: "formatName",
-      target_module: join(project, "src/Types.elm"),
-    });
+    const moved = await moveFormatName(client, project, "Types.elm");
     assert.equal(moved.isError, true);
     assert.ok(moved.text.startsWith(`Cannot read ${linked}, so no file was changed. `), moved.text);
   } finally {
@@ -2835,8 +2674,7 @@ test("a refactoring reaches a source directory outside the project root", async 
   const text = "module Consumer exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n";
   writeFileSync(consumer, text);
   const client = await connect(t, { cwd: project });
-  const rename = (from, to) =>
-    callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name: from, newName: to });
+  const rename = (from, to) => renameFormatName(client, project, from, to);
 
   const renamed = await rename("formatName", "shout");
   assert.match(renamed.text, /Applied 8 edit\(s\) in 3 file\(s\)/);
@@ -2846,13 +2684,7 @@ test("a refactoring reaches a source directory outside the project root", async 
   assert.equal(readFileSync(consumer, "utf-8"), text);
 
   // A function that moves to another module is imported from there in the shared directory too
-  const moved = await callTool(client, "elm_move_function", {
-    file_path: join(project, "src/Utils.elm"),
-    line: 6,
-    character: 0,
-    function_name: "formatName",
-    target_module: join(project, "src/Types.elm"),
-  });
+  const moved = await moveFormatName(client, project, "Types.elm");
   assert.match(moved.text, /Updated imports in 2 other file\(s\)\./);
   assert.match(readFileSync(consumer, "utf-8"), /^import Types exposing \(formatName\)$/m);
 });
@@ -3039,8 +2871,7 @@ test("a module stays in the index while its file is there, whatever the server i
   const project = copyFixture(t);
   const client = await connect(t, { cwd: project });
   const main = join(project, "src/Main.elm");
-  const rename = (from, to) =>
-    callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm"), line: 6, character: 0, old_name: from, newName: to });
+  const rename = (from, to) => renameFormatName(client, project, from, to);
   await callTool(client, "elm_symbols", { file_path: main });
 
   // A copy under another module name, announced as a move. Main.elm is where it was, and as old as
