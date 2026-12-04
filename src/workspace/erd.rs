@@ -5,6 +5,8 @@
 use std::collections::HashSet;
 use tower_lsp::lsp_types::Url;
 
+use super::file_operations::child_of_kind;
+use super::resolve::text;
 use super::Workspace;
 
 // ============================================================================
@@ -16,8 +18,6 @@ use super::Workspace;
 pub struct ErdEntity {
     /// The type name (e.g., "BackendModel")
     pub name: String,
-    /// The module where this type is defined
-    pub module: String,
     /// Fields with their type names for display (field_name, type_display)
     pub fields: Vec<(String, String)>,
 }
@@ -73,13 +73,10 @@ impl ErdResult {
             if entity.name == self.root_type {
                 continue;
             }
-            if !seen_entities.contains(entity.name.as_str()) {
-                seen_entities.insert(&entity.name);
+            if seen_entities.insert(&entity.name) {
                 unique_entities.push(entity);
             }
         }
-
-        let entity_names: HashSet<&str> = seen_entities.clone();
 
         // Add entities with their fields (deduplicated, skip root type)
         for entity in &unique_entities {
@@ -102,7 +99,7 @@ impl ErdResult {
             }
             let sanitized_to = Self::sanitize_type_name(&rel.to);
             // Skip if target is empty or not an actual entity
-            if sanitized_to.is_empty() || !entity_names.contains(sanitized_to.as_str()) {
+            if sanitized_to.is_empty() || !seen_entities.contains(sanitized_to.as_str()) {
                 continue;
             }
             let cardinality_label = match rel.cardinality {
@@ -113,10 +110,9 @@ impl ErdResult {
 
             // Deduplicate by (from, to, field_name)
             let rel_key = format!("{}:{}:{}", rel.from, sanitized_to, rel.field_name);
-            if seen_relationships.contains(&rel_key) {
+            if !seen_relationships.insert(rel_key) {
                 continue;
             }
-            seen_relationships.insert(rel_key);
 
             output.push_str(&format!(
                 "    {} ||--|| {} : \"{} {}\"\n",
@@ -151,7 +147,6 @@ impl Workspace {
         let mut visited: HashSet<String> = HashSet::new();
         let mut entities: Vec<ErdEntity> = Vec::new();
         let mut relationships: Vec<ErdRelationship> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
 
         // Find the starting module from the file URI
         let starting_module = self.get_module_name_from_uri(file_uri);
@@ -163,7 +158,6 @@ impl Workspace {
             &mut visited,
             &mut entities,
             &mut relationships,
-            &mut warnings,
         );
 
         if entities.is_empty() {
@@ -177,7 +171,7 @@ impl Workspace {
             root_type: type_name.to_string(),
             entities,
             relationships,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 
@@ -189,37 +183,21 @@ impl Workspace {
         visited: &mut HashSet<String>,
         entities: &mut Vec<ErdEntity>,
         relationships: &mut Vec<ErdRelationship>,
-        warnings: &mut Vec<String>,
     ) {
         // Create qualified name for tracking
         let qualified_name = format!("{}.{}", module_hint, type_name);
 
-        // Skip if already visited
-        if visited.contains(&qualified_name) {
+        // Skip types that are never entities, and those already visited
+        if self.is_erd_scalar_type(type_name) || !visited.insert(qualified_name) {
             return;
         }
-
-        // Skip primitive types
-        if self.is_erd_primitive_type(type_name) {
-            return;
-        }
-
-        // Skip wrapper types
-        if self.is_erd_wrapper_type(type_name) {
-            return;
-        }
-
-        visited.insert(qualified_name.clone());
 
         // Find the type alias across all modules
         if let Some((module_name, fields)) = self.find_type_alias_fields(type_name, module_hint) {
-            // Create entity
-            let entity = ErdEntity {
+            entities.push(ErdEntity {
                 name: type_name.to_string(),
-                module: module_name.clone(),
-                fields: fields.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
-            };
-            entities.push(entity);
+                fields: fields.clone(),
+            });
 
             // Process each field for relationships
             for (field_name, field_type_str) in &fields {
@@ -231,7 +209,6 @@ impl Workspace {
                     visited,
                     entities,
                     relationships,
-                    warnings,
                 );
             }
         }
@@ -243,59 +220,21 @@ impl Workspace {
         type_name: &str,
         module_hint: &str,
     ) -> Option<(String, Vec<(String, String)>)> {
-        // Collect all URIs first to avoid borrowing issues
-        let uris: Vec<String> = self
-            .type_checker
-            .indexed_files()
-            .map(|s| s.to_string())
-            .collect();
-
-        // First try to find in the hinted module
-        for uri in &uris {
-            let tree = match self.type_checker.get_tree(uri) {
-                Some(t) => t,
-                None => continue,
-            };
-            let source = match self.type_checker.get_source(uri) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let module_name = self.get_module_name_from_source(source, tree);
-
-            // Check if this is the module we're looking for (or any module if no hint)
-            let is_target_module = module_name == module_hint
-                || module_name.ends_with(&format!(".{}", module_hint))
-                || module_hint.is_empty();
-
-            if !is_target_module {
-                continue;
-            }
-
-            if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
-                return Some((module_name, fields));
-            }
-        }
-
-        // If not found in hinted module, search all modules
-        for uri in &uris {
-            let tree = match self.type_checker.get_tree(uri) {
-                Some(t) => t,
-                None => continue,
-            };
-            let source = match self.type_checker.get_source(uri) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let module_name = self.get_module_name_from_source(source, tree);
-
-            if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
-                return Some((module_name, fields));
-            }
-        }
-
-        None
+        // The hinted module first, then all of them
+        let nested = format!(".{}", module_hint);
+        self.modules
+            .values()
+            .filter(|module| {
+                module.module_name == module_hint || module.module_name.ends_with(&nested)
+            })
+            .chain(self.modules.values())
+            .find_map(|module| {
+                let uri = Url::from_file_path(&module.path).ok()?;
+                let tree = self.type_checker.get_tree(uri.as_str())?;
+                let source = self.type_checker.get_source(uri.as_str())?;
+                let fields = self.find_type_fields_in_tree(tree, source, type_name)?;
+                Some((module.module_name.clone(), fields))
+            })
     }
 
     /// Find fields for a type in a parsed tree - handles both type aliases and custom types with record constructors
@@ -307,74 +246,38 @@ impl Workspace {
     ) -> Option<Vec<(String, String)>> {
         let root = tree.root_node();
         let mut cursor = root.walk();
-
-        for child in root.children(&mut cursor) {
-            // Check type alias declarations: type alias Foo = { ... }
-            if child.kind() == "type_alias_declaration" {
-                let alias_name = child
+        let record = root
+            .children(&mut cursor)
+            .filter(|child| {
+                child
                     .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-
-                if alias_name == Some(type_name) {
-                    if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                        if let Some(record_type) = self.find_record_type_node_erd(type_expr) {
-                            return Some(self.extract_record_fields_erd(record_type, source));
-                        }
-                    }
+                    .is_some_and(|name| text(name, source) == type_name)
+            })
+            .find_map(|child| match child.kind() {
+                // type alias Foo = { ... }
+                "type_alias_declaration" => {
+                    self.find_record_type_node_erd(child.child_by_field_name("typeExpression")?)
                 }
-            }
-
-            // Check custom type declarations: type Foo = Foo { ... }
-            if child.kind() == "type_declaration" {
-                let custom_type_name = child
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-
-                if custom_type_name == Some(type_name) {
-                    // Look for a single constructor with a record argument
-                    if let Some(fields) = self.extract_custom_type_record_fields(child, source) {
-                        return Some(fields);
-                    }
+                // type Foo = Foo { ... }, with no other constructor
+                "type_declaration" => {
+                    let mut cursor = child.walk();
+                    let mut variants = child.children_by_field_name("unionVariant", &mut cursor);
+                    let only = variants.next().filter(|_| variants.next().is_none())?;
+                    child_of_kind(only, "record_type")
                 }
-            }
-        }
+                _ => None,
+            })?;
 
-        None
-    }
-
-    /// Extract record fields from a custom type with a single constructor containing a record
-    /// e.g., type Group = Group { ownerId : Id UserId, name : GroupName, ... }
-    fn extract_custom_type_record_fields(
-        &self,
-        type_decl: tree_sitter::Node,
-        source: &str,
-    ) -> Option<Vec<(String, String)>> {
-        let mut cursor = type_decl.walk();
-        let mut variants: Vec<tree_sitter::Node> = Vec::new();
-
-        // Collect all union variants
-        for child in type_decl.children(&mut cursor) {
-            if child.kind() == "union_variant" {
-                variants.push(child);
-            }
-        }
-
-        // Only process if there's exactly one variant (opaque type pattern)
-        if variants.len() != 1 {
-            return None;
-        }
-
-        let variant = variants[0];
-        let mut variant_cursor = variant.walk();
-
-        // Look for a record type in the variant's arguments
-        for child in variant.children(&mut variant_cursor) {
-            if child.kind() == "record_type" {
-                return Some(self.extract_record_fields_erd(child, source));
-            }
-        }
-
-        None
+        let mut cursor = record.walk();
+        let fields = record
+            .children_by_field_name("fieldType", &mut cursor)
+            .filter_map(|field| {
+                let name = field.child_by_field_name("name")?;
+                let ty = field.child_by_field_name("typeExpression")?;
+                Some((text(name, source).to_string(), text(ty, source).to_string()))
+            })
+            .collect();
+        Some(fields)
     }
 
     /// Find a record_type node within a type expression
@@ -394,55 +297,6 @@ impl Workspace {
         None
     }
 
-    /// Extract field names and types from a record_type node (ERD version)
-    fn extract_record_fields_erd(
-        &self,
-        record_type: tree_sitter::Node,
-        source: &str,
-    ) -> Vec<(String, String)> {
-        let mut fields = Vec::new();
-        let mut cursor = record_type.walk();
-
-        for child in record_type.children(&mut cursor) {
-            if child.kind() == "field_type" {
-                let field_name = child
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                    .map(|s| s.to_string());
-
-                let field_type = child
-                    .child_by_field_name("typeExpression")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-                    .map(|s| s.to_string());
-
-                if let (Some(name), Some(ty)) = (field_name, field_type) {
-                    fields.push((name, ty));
-                }
-            }
-        }
-
-        fields
-    }
-
-    /// Get module name from source code (used by ERD)
-    fn get_module_name_from_source(&self, source: &str, tree: &tree_sitter::Tree) -> String {
-        let mut cursor = tree.root_node().walk();
-        for child in tree.root_node().children(&mut cursor) {
-            if child.kind() == "module_declaration" {
-                if let Some(name) = child.child_by_field_name("name").or_else(|| {
-                    child
-                        .children(&mut child.walk())
-                        .find(|c| c.kind() == "upper_case_qid")
-                }) {
-                    if let Ok(text) = name.utf8_text(source.as_bytes()) {
-                        return text.to_string();
-                    }
-                }
-            }
-        }
-        "Main".to_string()
-    }
-
     /// Process a field type for ERD relationships
     fn process_erd_field(
         &self,
@@ -453,7 +307,6 @@ impl Workspace {
         visited: &mut HashSet<String>,
         entities: &mut Vec<ErdEntity>,
         relationships: &mut Vec<ErdRelationship>,
-        warnings: &mut Vec<String>,
     ) {
         // Detect container and cardinality
         let (cardinality, inner_type) = self.detect_erd_cardinality(field_type_str);
@@ -479,20 +332,13 @@ impl Workspace {
                 visited,
                 entities,
                 relationships,
-                warnings,
             );
             return;
         }
 
         // Extract the entity type name from inner_type
         if let Some(entity_name) = self.extract_erd_entity_type(&inner_type) {
-            // Skip primitive types
-            if self.is_erd_primitive_type(&entity_name) {
-                return;
-            }
-
-            // Skip wrapper types
-            if self.is_erd_wrapper_type(&entity_name) {
+            if self.is_erd_scalar_type(&entity_name) {
                 return;
             }
 
@@ -511,7 +357,6 @@ impl Workspace {
                 visited,
                 entities,
                 relationships,
-                warnings,
             );
         }
     }
@@ -652,8 +497,8 @@ impl Workspace {
         }
     }
 
-    /// Check if a type is a primitive (shouldn't be an entity)
-    fn is_erd_primitive_type(&self, type_name: &str) -> bool {
+    /// Check if a type is a primitive or a wrapper such as Id (shouldn't be an entity)
+    fn is_erd_scalar_type(&self, type_name: &str) -> bool {
         matches!(
             type_name,
             "String"
@@ -682,14 +527,8 @@ impl Workspace {
                 | "Result"
                 | "Http"
                 | "Error"
-        )
-    }
-
-    /// Check if a type is a wrapper type (Id, Name, etc.)
-    fn is_erd_wrapper_type(&self, type_name: &str) -> bool {
-        matches!(
-            type_name,
-            "Id" | "Name"
+                | "Id"
+                | "Name"
                 | "Description"
                 | "EmailAddress"
                 | "GroupName"
