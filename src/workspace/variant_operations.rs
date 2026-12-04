@@ -9,9 +9,9 @@ use tower_lsp::lsp_types::*;
 use super::file_operations::child_of_kind;
 use super::move_function::collect_kind;
 use super::resolve::{
-    holder_of, range_of, variant_names, ModuleUsesOfEach, Namespace, Target, CORE_VARIANTS,
+    holder_of, range_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target,
 };
-use super::{ExposingInfo, ImportInfo, RemoveVariantResult, UsageType, VariantUsage, Workspace};
+use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
 
 impl Workspace {
     /// Remove a variant from a custom type. Where the tool cannot make the
@@ -103,14 +103,6 @@ impl Workspace {
         if variants.len() < 2 {
             return Ok(Err("Cannot remove the only variant from a type".to_string()));
         }
-        let targets: Vec<Target> = variants
-            .iter()
-            .map(|name| Target {
-                module: &source_module,
-                name,
-                namespace: Namespace::Constructor,
-            })
-            .collect();
         let remaining: Vec<String> = variants
             .iter()
             .filter(|name| *name != variant_name)
@@ -124,7 +116,7 @@ impl Workspace {
         };
 
         let mut removal = VariantRemoval::default();
-        for module in self.uses_of_each(&targets)? {
+        for module in self.uses_of_each(&constructors(&source_module, &variants))? {
             let home = module.module_name == source_module;
             let edits = match self.removal_in_module(&module, &variant, home, &mut removal) {
                 Ok(edits) => edits,
@@ -162,37 +154,18 @@ impl Workspace {
 
         // The constructors in patterns that are the type's variants, by where
         // their names begin, and the uses of the removed one
-        let mut in_patterns: HashMap<usize, String> = HashMap::new();
-        let mut pattern_uses = Vec::new();
-        let mut value_uses = Vec::new();
-        for (index, range, is_declaration) in &module.places {
-            if *is_declaration {
-                continue;
-            }
-            let Some(qid) = holder_of(&module.tree, range) else {
-                continue;
-            };
-            let Some(holder) = qid.parent() else {
-                continue;
-            };
-            match holder.kind() {
-                "union_pattern" | "nullary_constructor_argument_pattern" => {
-                    in_patterns.insert(qid.start_byte(), variant.variants[*index].clone());
-                    if *index == variant.removed {
-                        pattern_uses.push(qid);
-                    }
-                }
-                "value_expr" if *index == variant.removed => value_uses.push(holder),
-                "value_expr" => {}
-                _ => {}
-            }
-        }
+        let (value_uses, pattern_uses) = uses_in(module);
+        let in_patterns: HashMap<usize, String> = pattern_uses
+            .iter()
+            .map(|(index, name)| (name.start_byte(), variant.variants[*index].clone()))
+            .collect();
+        let of_removed = |(index, _): &&(usize, _)| *index == variant.removed;
 
         // Each pattern that names the variant has to be the pattern of a
         // branch. Elsewhere it would take the type apart, which Elm does not
         // allow for a type with another variant.
         let mut doomed: HashSet<usize> = HashSet::new();
-        for qid in &pattern_uses {
+        for (_, qid) in pattern_uses.iter().filter(of_removed) {
             let Some(branch) = branch_of(*qid) else {
                 return Err(format!(
                     "at {} a pattern outside a case names {}, and no branch can go for it",
@@ -215,22 +188,6 @@ impl Workspace {
         // ones where a branch can go. Those inside a branch that goes, go with it.
         let mut cases = Vec::new();
         collect_kind(root, "case_of_expr", &mut cases);
-        // The variants of a type of the project come from the resolver, and
-        // those of a type of the core library that every module sees by name
-        let variants_of = |constructor: tree_sitter::Node| {
-            let name = constructor.child(constructor.child_count().checked_sub(1)?)?;
-            if let Some(variants) = module.variants_of.get(&to_position(name.start_position())) {
-                return Some(variants.clone());
-            }
-            let written = &content[constructor.byte_range()];
-            let (qualifier, name) = written.rsplit_once('.').unwrap_or(("", written));
-            CORE_VARIANTS
-                .iter()
-                .find(|(module, variants)| {
-                    (qualifier.is_empty() || qualifier == *module) && variants.contains(&name)
-                })
-                .map(|(_, variants)| variants.iter().map(|v| v.to_string()).collect())
-        };
         let mut gone: Vec<tree_sitter::Node> = Vec::new();
         for case in cases {
             if gone.iter().any(|branch| contains_node(*branch, case)) {
@@ -239,15 +196,10 @@ impl Workspace {
             let mut cursor = case.walk();
             let branches: Vec<tree_sitter::Node> =
                 case.children_by_field_name("branch", &mut cursor).collect();
-            let names_one = branches.iter().any(|branch| {
-                branch
-                    .child_by_field_name("pattern")
-                    .is_some_and(|pattern| {
-                        in_patterns
-                            .keys()
-                            .any(|at| pattern.start_byte() <= *at && *at < pattern.end_byte())
-                    })
-            });
+            let names_one = branches
+                .iter()
+                .filter_map(|branch| branch.child_by_field_name("pattern"))
+                .any(|pattern| names_one(pattern, &in_patterns));
             if !names_one {
                 continue;
             }
@@ -266,22 +218,18 @@ impl Workspace {
                 };
                 let row = vec![read_pattern(
                     pattern,
-                    content,
+                    module,
                     &in_patterns,
                     variant.remaining,
-                    &variants_of,
                 )];
-                let mut steps = MOST_STEPS;
-                let surely = useful(&kept, &row, true, &mut steps);
-                let maybe = useful(&kept, &row, false, &mut steps);
-                if steps == 0 {
+                let Some(usefulness) = usefulness(&kept, &row) else {
                     return Err(format!(
                         "the case at {} has too many branches to tell which of them still match a value once {} is gone",
                         place(case),
                         removed_name
                     ));
-                }
-                match (surely, maybe) {
+                };
+                match usefulness {
                     (true, _) => kept.push(row),
                     (false, false) => {
                         going.push(index);
@@ -320,7 +268,8 @@ impl Workspace {
         // Every other use of the variant becomes Debug.todo. An application
         // goes with its arguments, which can hold another use.
         let mut replaced: Vec<tree_sitter::Node> = Vec::new();
-        for value in value_uses {
+        for (_, name) in value_uses.iter().filter(of_removed) {
+            let value = name.parent().unwrap_or(*name);
             if gone.iter().any(|branch| contains_node(*branch, value)) {
                 continue;
             }
@@ -464,22 +413,21 @@ impl Workspace {
             ));
         }
 
-        // Another module can name the variants only where this one exposes them
-        let exposes_variants = match self.extract_exposing(&tree, &content) {
-            ExposingInfo::All => true,
-            ExposingInfo::Explicit(exposed) => exposed.contains(&format!("{}(..)", type_name)),
-        };
+        // The places come in the order of the files' paths and of the cases in
+        // each file, so that the index of a branch's code means the same case
+        // on every start of the server
+        let modules =
+            match self.uses_of_each(&constructors(&module.module_name, &existing_variants)) {
+                Ok(modules) => modules,
+                Err(e) => return super::PrepareAddVariantResult::error(&e.to_string()),
+            };
+        let mut extended = existing_variants.clone();
+        extended.push(new_variant_name.to_string());
         let mut case_expressions = Vec::new();
         let mut unhandled = Vec::new();
-        self.collect_cases_on_type(
-            uri,
-            &module.module_name,
-            type_name,
-            &existing_variants,
-            exposes_variants,
-            &mut case_expressions,
-            &mut unhandled,
-        );
+        for module in &modules {
+            cases_in_module(module, &extended, &mut case_expressions, &mut unhandled);
+        }
 
         let cases_needing_branch = case_expressions.iter().filter(|c| !c.has_wildcard).count();
 
@@ -507,133 +455,6 @@ impl Workspace {
             case_expressions,
             cases_needing_branch,
             unhandled,
-        }
-    }
-
-    /// Collect the case expressions on the variants of a type, in the order of
-    /// the files' paths and of the cases in each file, so that the index of a
-    /// branch's code means the same case on every start of the server. A file
-    /// can name the variants where it declares the type, or where it imports
-    /// the module and the module exposes them. Each place where the compiler
-    /// would ask for a branch that this tool cannot write goes to `unhandled`.
-    #[allow(clippy::too_many_arguments)]
-    fn collect_cases_on_type(
-        &self,
-        source_uri: &Url,
-        source_module: &str,
-        type_name: &str,
-        variants: &[String],
-        exposes_variants: bool,
-        cases: &mut Vec<super::CaseExpressionInfo>,
-        unhandled: &mut Vec<String>,
-    ) {
-        let mut files: Vec<(&super::ElmModule, Url)> = self
-            .iter_non_evergreen_modules()
-            .filter(|(module, uri)| {
-                uri == source_uri
-                    || (exposes_variants
-                        && module
-                            .imports
-                            .iter()
-                            .any(|import| import.module_name == source_module))
-            })
-            .collect();
-        files.sort_by(|(one, _), (other, _)| one.path.cmp(&other.path));
-
-        for (module, uri) in files {
-            let Some((content, tree)) = self.read_and_parse(&uri) else {
-                unhandled.push(format!("{} cannot be read", module.path.display()));
-                continue;
-            };
-            let names = if uri == *source_uri {
-                VariantNames {
-                    variants,
-                    bare: true,
-                    qualifiers: Vec::new(),
-                    shadowed: Vec::new(),
-                }
-            } else {
-                let imports: Vec<ImportInfo> = self
-                    .extract_imports(&tree, &content)
-                    .into_iter()
-                    .filter(|import| import.module_name == source_module)
-                    .collect();
-                VariantNames {
-                    variants,
-                    bare: imports.iter().any(|import| match &import.exposing {
-                        ExposingInfo::All => true,
-                        ExposingInfo::Explicit(exposed) => {
-                            exposed.contains(&format!("{}(..)", type_name))
-                        }
-                    }),
-                    qualifiers: imports
-                        .iter()
-                        .map(|import| import.alias.clone().unwrap_or(source_module.to_string()))
-                        .collect(),
-                    // A variant of the file's own type takes the bare name
-                    shadowed: own_variant_names(&tree, &content),
-                }
-            };
-            let variants_of = |written: &str| self.variants_alongside(&tree, &content, written);
-            cases_in_file(
-                &tree,
-                &content,
-                &names,
-                &variants_of,
-                &uri,
-                &module.module_name,
-                cases,
-                unhandled,
-            );
-        }
-    }
-
-    /// All the variants of the type of a variant that a file writes, as in
-    /// [Just, Nothing] for "Maybe.Just": of a type of the core library, of
-    /// one that the file declares, or of one in a module that it imports.
-    /// None where no such type has it, or more than one does.
-    fn variants_alongside(
-        &self,
-        tree: &tree_sitter::Tree,
-        content: &str,
-        written: &str,
-    ) -> Option<Vec<String>> {
-        const CORE: [&[&str]; 4] = [
-            &["True", "False"],
-            &["Just", "Nothing"],
-            &["Ok", "Err"],
-            &["LT", "EQ", "GT"],
-        ];
-        let name = written.rsplit('.').next()?;
-        let mut found: Vec<Vec<String>> = CORE
-            .iter()
-            .filter(|variants| variants.contains(&name))
-            .map(|variants| variants.iter().map(|v| v.to_string()).collect())
-            .collect();
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        found.extend(
-            root.children(&mut cursor)
-                .filter(|declaration| declaration.kind() == "type_declaration")
-                .map(|declaration| variant_names(declaration, content)),
-        );
-        for import in self.extract_imports(tree, content) {
-            if let Some(module) = self.modules.get(&import.module_name) {
-                found.extend(
-                    module
-                        .symbols
-                        .iter()
-                        .filter(|symbol| symbol.kind == SymbolKind::ENUM)
-                        .map(|symbol| symbol.variants.iter().map(|v| v.name.clone()).collect()),
-                );
-            }
-        }
-        found.retain(|variants| variants.iter().any(|v| v == name));
-        found.sort();
-        found.dedup();
-        match found.as_slice() {
-            [variants] => Some(variants.clone()),
-            _ => None,
         }
     }
 
@@ -851,143 +672,112 @@ impl Workspace {
     }
 }
 
-/// How the code of one file names the variants of a type
-struct VariantNames<'a> {
-    variants: &'a [String],
-    /// Whether the name of a variant alone means it, as where the file
-    /// declares the type or imports it with its variants
-    bare: bool,
-    /// The names that the file qualifies the variants with, the alias of the
-    /// type's module or the module's name
-    qualifiers: Vec<String>,
-    /// The variants of the file's own types, which a bare name means there
-    shadowed: Vec<String>,
+/// The variants of a type of the module, as the resolver looks for them
+fn constructors<'a>(module: &'a str, variants: &'a [String]) -> Vec<Target<'a>> {
+    variants
+        .iter()
+        .map(|name| Target {
+            module,
+            name,
+            namespace: Namespace::Constructor,
+        })
+        .collect()
 }
 
-impl VariantNames<'_> {
-    /// Whether a constructor as the code writes it, as in "Route.Home", is
-    /// one of the variants
-    fn mean_one(&self, written: &str) -> bool {
-        let is_variant = |name: &str| self.variants.iter().any(|variant| variant == name);
-        match written.rsplit_once('.') {
-            Some((qualifier, name)) => {
-                self.qualifiers.iter().any(|q| q == qualifier) && is_variant(name)
-            }
-            None => self.bare && is_variant(written) && !self.shadowed.iter().any(|s| s == written),
-        }
-    }
+/// The places of a module that use a variant as a value, and those that name
+/// one in a pattern, each with the index of the variant
+type Uses<'t> = Vec<(usize, tree_sitter::Node<'t>)>;
+
+fn uses_in(module: &ModuleUsesOfEach) -> (Uses<'_>, Uses<'_>) {
+    module
+        .places
+        .iter()
+        .filter(|(_, _, is_declaration)| !is_declaration)
+        .filter_map(|(index, range, _)| Some((*index, holder_of(&module.tree, range)?)))
+        .partition(|(_, name)| {
+            name.parent()
+                .is_some_and(|holder| holder.kind() == "value_expr")
+        })
 }
 
-/// One step from a pattern into a part of it
-#[derive(Debug, Clone, PartialEq)]
-enum Step {
-    /// The item at `index` of a tuple of `arity` items
-    Item { arity: usize, index: usize },
-    /// The argument at `index` of a variant, written `name`, that takes `arity` of them
-    Argument {
-        name: String,
-        arity: usize,
-        index: usize,
-    },
+/// One step from a pattern into a part of it: the part at `index` of a
+/// tuple of `arity` items, or of the arguments of the variant written `name`
+#[derive(Clone, PartialEq)]
+struct Step {
+    name: Option<String>,
+    arity: usize,
+    index: usize,
 }
 
-/// How the pattern of a branch meets the values that have the new variant
-/// at the end of a path
-#[derive(Debug, PartialEq)]
-enum Meets {
-    /// It takes none of them
-    None,
-    /// It takes some of them, because another part of it asks for more
-    Some,
-    /// It takes all of them
-    All,
-}
-
-/// The case expressions in one file that branch on the variants. Each gets
-/// the patterns of the branches that the new variant needs. A case where
-/// this tool cannot tell those, and a pattern outside a case that takes
-/// the type apart, go to `unhandled`.
-fn cases_in_file(
-    tree: &tree_sitter::Tree,
-    content: &str,
-    names: &VariantNames,
-    variants_of: &dyn Fn(&str) -> Option<Vec<String>>,
-    uri: &Url,
-    module_name: &str,
+/// The case expressions in one module that branch on the variants, the last of
+/// which is new. Each gets the patterns of the branches that the new variant
+/// needs. A case where this tool cannot tell those, and a pattern outside a
+/// case that takes the type apart, go to `unhandled`.
+fn cases_in_module(
+    module: &ModuleUsesOfEach,
+    variants: &[String],
     cases: &mut Vec<super::CaseExpressionInfo>,
     unhandled: &mut Vec<String>,
 ) {
+    let content = module.source.as_str();
+    let line_of = |node: tree_sitter::Node| {
+        let line = content.lines().nth(node.start_position().row);
+        line.unwrap_or("").trim().to_string()
+    };
     let place = |node: tree_sitter::Node| {
-        let line = content
-            .lines()
-            .nth(node.start_position().row)
-            .unwrap_or("")
-            .trim();
         format!(
             "{}:{} `{}`",
-            module_name,
+            module.module_name,
             node.start_position().row + 1,
-            line
+            line_of(node)
         )
     };
+    let (_, pattern_uses) = uses_in(module);
+    let in_patterns: HashMap<usize, String> = pattern_uses
+        .iter()
+        .map(|(index, name)| (name.start_byte(), variants[*index].clone()))
+        .collect();
 
     let mut case_nodes = Vec::new();
-    collect_kind(tree.root_node(), "case_of_expr", &mut case_nodes);
+    collect_kind(module.tree.root_node(), "case_of_expr", &mut case_nodes);
     for case_node in case_nodes {
         let mut cursor = case_node.walk();
         let branches: Vec<tree_sitter::Node> = case_node
-            .children(&mut cursor)
-            .filter(|child| child.kind() == "case_of_branch")
+            .children_by_field_name("branch", &mut cursor)
             .collect();
         let patterns: Vec<tree_sitter::Node> = branches
             .iter()
-            .filter_map(|branch| child_of_kind(*branch, "pattern"))
+            .filter_map(|branch| branch.child_by_field_name("pattern"))
             .collect();
 
+        // Each path to a place of the variants, with the index of a pattern that has it
         let mut paths = Vec::new();
-        let mut readable = true;
-        for pattern in &patterns {
-            readable &= variant_paths(*pattern, content, names, &mut Vec::new(), &mut paths);
+        let mut found_in = Vec::new();
+        let mut tellable = true;
+        for (index, pattern) in patterns.iter().enumerate() {
+            tellable &= variant_paths(*pattern, content, &in_patterns, &mut Vec::new(), &mut paths);
+            found_in.resize(paths.len(), index);
         }
-        if paths.is_empty() && readable {
+        if paths.is_empty() && tellable {
             continue;
         }
 
-        let catch_all = patterns.iter().any(|pattern| is_catch_all(*pattern));
         let mut new_patterns = Vec::new();
-        if !catch_all {
-            if !readable {
-                unhandled.push(place(case_node));
-                continue;
-            }
-            let mut tellable = true;
-            for (path, qualifier) in &paths {
-                let meetings: Vec<Meets> = patterns
-                    .iter()
-                    .map(|pattern| meets(*pattern, content, path))
-                    .collect();
-                if meetings.contains(&Meets::All) {
-                    continue;
-                }
-                // The branches that take some of the values can take them
-                // all together, as ( True, _ ) and ( False, _ ) do
-                if meetings.contains(&Meets::Some) {
-                    let partial: Vec<tree_sitter::Node> = patterns
-                        .iter()
-                        .zip(&meetings)
-                        .filter(|(_, meeting)| **meeting == Meets::Some)
-                        .map(|(pattern, _)| *pattern)
-                        .collect();
-                    match coverage(&partial, content, path, names.variants, variants_of) {
-                        Coverage::All => continue,
-                        Coverage::Missing => {}
-                        Coverage::Unknown => {
-                            tellable = false;
-                            break;
-                        }
+        if !patterns.iter().any(|pattern| is_catch_all(*pattern)) {
+            let mut rows: Vec<Vec<Pat>> = patterns
+                .iter()
+                .map(|pattern| vec![read_pattern(*pattern, module, &in_patterns, variants)])
+                .collect();
+            for ((path, qualifier), index) in paths.iter().zip(found_in) {
+                let row = vec![with_new_variant(&rows[index][0], path, variants)];
+                match usefulness(&rows, &row) {
+                    Some((true, _)) => {
+                        rows.push(row);
+                        new_patterns.push(branch_pattern(path, qualifier.clone()));
                     }
+                    Some((false, false)) => {}
+                    _ => tellable = false,
                 }
-                new_patterns.push(branch_pattern(path, qualifier.clone()));
             }
             if !tellable {
                 unhandled.push(place(case_node));
@@ -1006,15 +796,11 @@ fn cases_in_file(
             " ".repeat(last_branch.map_or(8, |branch| branch.start_position().column));
 
         cases.push(super::CaseExpressionInfo {
-            uri: uri.to_string(),
+            uri: module.uri.to_string(),
             line: case_node.start_position().row as u32,
             character: case_node.start_position().column as u32,
-            context: content
-                .lines()
-                .nth(case_node.start_position().row)
-                .map(|l| l.trim().to_string())
-                .unwrap_or_default(),
-            module_name: module_name.to_string(),
+            context: line_of(case_node),
+            module_name: module.module_name.clone(),
             has_wildcard: new_patterns.is_empty(),
             insert_range,
             indentation,
@@ -1025,22 +811,9 @@ fn cases_in_file(
     // A pattern outside a case, of a function's argument, a lambda's or a
     // let, takes the type apart where the type has one variant. A second
     // one makes it incomplete, and no branch can complete it.
-    let mut pending = vec![tree.root_node()];
-    while let Some(node) = pending.pop() {
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
-        let is_constructor = node.kind() == "upper_case_qid"
-            && node.parent().is_some_and(|parent| {
-                matches!(
-                    parent.kind(),
-                    "union_pattern" | "nullary_constructor_argument_pattern"
-                )
-            });
-        if !is_constructor || !names.mean_one(&content[node.byte_range()]) {
-            continue;
-        }
-        if branch_of(node).is_none() {
-            unhandled.push(place(node));
+    for (_, name) in pattern_uses {
+        if branch_of(name).is_none() {
+            unhandled.push(place(name));
         }
     }
 }
@@ -1068,95 +841,47 @@ fn branch_of(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
 fn variant_paths(
     pattern: tree_sitter::Node,
     content: &str,
-    names: &VariantNames,
+    in_patterns: &HashMap<usize, String>,
     path: &mut Vec<Step>,
     found: &mut Vec<(Vec<Step>, Option<String>)>,
 ) -> bool {
     let node = bare_pattern(pattern);
-    let walk_into = |parts: &[tree_sitter::Node],
-                     step: &dyn Fn(usize) -> Step,
-                     path: &mut Vec<Step>,
-                     found: &mut Vec<(Vec<Step>, Option<String>)>| {
-        let mut readable = true;
-        for (index, part) in parts.iter().enumerate() {
-            path.push(step(index));
-            readable &= variant_paths(*part, content, names, path, found);
-            path.pop();
-        }
-        readable
-    };
-    match node.kind() {
+    let (name, parts) = match node.kind() {
         "union_pattern" | "nullary_constructor_argument_pattern" => {
-            let parts = code_children(node);
-            let Some((constructor, arguments)) = parts.split_first() else {
+            let mut parts = code_children(node).into_iter();
+            let Some(constructor) = parts.next() else {
                 return true;
             };
             let written = &content[constructor.byte_range()];
-            if names.mean_one(written) && !found.iter().any(|(known, _)| known == path) {
+            if in_patterns.contains_key(&constructor.start_byte())
+                && !found.iter().any(|(known, _)| known == path)
+            {
                 let qualifier = written.rsplit_once('.').map(|(q, _)| q.to_string());
                 found.push((path.clone(), qualifier));
             }
-            let arity = arguments.len();
-            let step = |index| Step::Argument {
-                name: written.to_string(),
-                arity,
-                index,
-            };
-            walk_into(arguments, &step, path, found)
+            (Some(written.to_string()), parts.collect())
         }
-        "tuple_pattern" => {
-            let items = tuple_items(node);
-            let arity = items.len();
-            walk_into(&items, &|index| Step::Item { arity, index }, path, found)
-        }
-        _ => !mentions_one(node, content, names),
+        "tuple_pattern" => (None, tuple_items(node)),
+        _ => return !names_one(node, in_patterns),
+    };
+    let mut readable = true;
+    for (index, part) in parts.iter().enumerate() {
+        path.push(Step {
+            name: name.clone(),
+            arity: parts.len(),
+            index,
+        });
+        readable &= variant_paths(*part, content, in_patterns, path, found);
+        path.pop();
     }
+    readable
 }
 
-/// How a pattern meets the values with the new variant at the end of `path`
-fn meets(pattern: tree_sitter::Node, content: &str, path: &[Step]) -> Meets {
-    let node = bare_pattern(pattern);
-    if is_catch_all(node) {
-        return Meets::All;
-    }
-    // Where the new variant goes, a pattern that is no catch-all names
-    // another variant or a constant
-    let Some((step, rest)) = path.split_first() else {
-        return Meets::None;
-    };
-    let (parts, index) = match step {
-        Step::Item { arity, index } if node.kind() == "tuple_pattern" => {
-            let items = tuple_items(node);
-            if items.len() != *arity {
-                return Meets::None;
-            }
-            (items, *index)
-        }
-        Step::Argument { name, arity, index } if node.kind() == "union_pattern" => {
-            let parts = code_children(node);
-            let Some((constructor, arguments)) = parts.split_first() else {
-                return Meets::None;
-            };
-            // "Just" and "Maybe.Just" are one variant in one place of a pattern
-            let unqualified = |written: &str| written.rsplit('.').next().unwrap_or("").to_string();
-            if unqualified(&content[constructor.byte_range()]) != unqualified(name)
-                || arguments.len() != *arity
-            {
-                return Meets::None;
-            }
-            (arguments.to_vec(), *index)
-        }
-        _ => return Meets::None,
-    };
-    let others_take_all = parts
-        .iter()
-        .enumerate()
-        .all(|(at, part)| at == index || takes_everything(*part));
-    match meets(parts[index], content, rest) {
-        Meets::None => Meets::None,
-        Meets::All if others_take_all => Meets::All,
-        _ => Meets::Some,
-    }
+/// Whether a pattern names one of the variants anywhere in it
+fn names_one(pattern: tree_sitter::Node, in_patterns: &HashMap<usize, String>) -> bool {
+    in_patterns
+        .keys()
+        .any(|at| pattern.byte_range().contains(at))
 }
 
 /// The pattern of a new branch with the new variant at the end of `path`
@@ -1167,26 +892,23 @@ fn branch_pattern(path: &[Step], qualifier: Option<String>) -> super::BranchPatt
     let mut text = HOLE.to_string();
     let mut is_application = false;
     for step in path.iter().rev() {
-        let (arity, index) = match step {
-            Step::Item { arity, index } | Step::Argument { arity, index, .. } => (*arity, *index),
-        };
         let inner = if is_application {
             format!("({})", text)
         } else {
             text.clone()
         };
-        let parts: Vec<String> = (0..arity)
+        let parts: Vec<String> = (0..step.arity)
             .map(|at| {
-                if at == index {
+                if at == step.index {
                     inner.clone()
                 } else {
                     "_".to_string()
                 }
             })
             .collect();
-        (text, is_application) = match step {
-            Step::Item { .. } => (format!("( {} )", parts.join(", ")), false),
-            Step::Argument { name, .. } => (format!("{} {}", name, parts.join(" ")), true),
+        (text, is_application) = match &step.name {
+            None => (format!("( {} )", parts.join(", ")), false),
+            Some(name) => (format!("{} {}", name, parts.join(" ")), true),
         };
     }
     let (before, after) = text.split_once(HOLE).unwrap_or(("", ""));
@@ -1194,7 +916,7 @@ fn branch_pattern(path: &[Step], qualifier: Option<String>) -> super::BranchPatt
         before: before.to_string(),
         qualifier,
         after: after.to_string(),
-        in_argument: matches!(path.last(), Some(Step::Argument { .. })),
+        in_argument: path.last().is_some_and(|step| step.name.is_some()),
     }
 }
 
@@ -1222,179 +944,6 @@ fn is_catch_all(pattern: tree_sitter::Node) -> bool {
         bare_pattern(pattern).kind(),
         "anything_pattern" | "lower_pattern"
     )
-}
-
-/// What branches that each take some of the values with the new variant at
-/// the end of a path take together
-#[derive(Debug, PartialEq)]
-enum Coverage {
-    /// All of them, so the case needs no branch there
-    All,
-    /// Not one value at least, so a branch there is needed and takes some
-    Missing,
-    /// The tool cannot tell
-    Unknown,
-}
-
-/// The most combinations of the other places' variants that `coverage` tries
-const MOST_COMBINATIONS: usize = 256;
-
-/// What the patterns take together of the values with the new variant at
-/// the end of `path`, from the variants of the types in the other places.
-/// It tries each combination of those variants, and the new variant where
-/// a place holds the type that gets it. A pattern takes one where
-/// each of its places is a catch-all or that variant with catch-alls for
-/// arguments, and misses it where one of its places is another variant.
-fn coverage(
-    patterns: &[tree_sitter::Node],
-    content: &str,
-    path: &[Step],
-    extended: &[String],
-    variants_of: &dyn Fn(&str) -> Option<Vec<String>>,
-) -> Coverage {
-    // The other places of each pattern, by depth and index, that are no catch-all
-    let places: Vec<Vec<((usize, usize), tree_sitter::Node)>> = patterns
-        .iter()
-        .map(|pattern| other_places(*pattern, path))
-        .collect();
-    let mut keys: Vec<(usize, usize)> = places.iter().flatten().map(|(key, _)| *key).collect();
-    keys.sort();
-    keys.dedup();
-
-    // Every variant of the type in each place, found through the variants written there
-    let mut choices: Vec<Vec<String>> = Vec::new();
-    for key in &keys {
-        let written = places
-            .iter()
-            .flatten()
-            .filter(|(at, _)| at == key)
-            .find_map(|(_, part)| constructor_of(*part, content));
-        let Some(mut variants) = written.and_then(|written| variants_of(&written)) else {
-            return Coverage::Unknown;
-        };
-        // The type that gets the new variant has it in the other places too,
-        // where no pattern names it yet
-        if variants == extended {
-            variants.push(String::new());
-        }
-        choices.push(variants);
-    }
-    let combinations = choices
-        .iter()
-        .try_fold(1usize, |count, variants| count.checked_mul(variants.len()));
-    if !combinations.is_some_and(|count| count <= MOST_COMBINATIONS) {
-        return Coverage::Unknown;
-    }
-
-    let unqualified = |written: &str| written.rsplit('.').next().unwrap_or("").to_string();
-    let mut all_taken = true;
-    for combination in 0..combinations.unwrap_or(0) {
-        let mut rest = combination;
-        let chosen: Vec<&String> = choices
-            .iter()
-            .map(|variants| {
-                let variant = &variants[rest % variants.len()];
-                rest /= variants.len();
-                variant
-            })
-            .collect();
-        let variant_at = |key: &(usize, usize)| chosen[keys.iter().position(|k| k == key).unwrap()];
-        let mut taken = false;
-        let mut missed_by_all = true;
-        for pattern_places in &places {
-            let mut takes = true;
-            let mut misses = false;
-            for (key, part) in pattern_places {
-                let wanted = variant_at(key);
-                match constructor_of(*part, content) {
-                    Some(written) if unqualified(&written) != *wanted => misses = true,
-                    Some(_)
-                        if code_children(bare_pattern(*part))
-                            .iter()
-                            .skip(1)
-                            .all(|argument| takes_everything(*argument)) => {}
-                    _ => takes = false,
-                }
-            }
-            taken |= takes && !misses;
-            missed_by_all &= misses;
-        }
-        if missed_by_all {
-            return Coverage::Missing;
-        }
-        all_taken &= taken;
-    }
-    if all_taken {
-        Coverage::All
-    } else {
-        Coverage::Unknown
-    }
-}
-
-/// The places of a pattern beside the path, each by its depth on the path
-/// and its index there, that do not take everything
-fn other_places<'t>(
-    pattern: tree_sitter::Node<'t>,
-    path: &[Step],
-) -> Vec<((usize, usize), tree_sitter::Node<'t>)> {
-    let mut places = Vec::new();
-    let mut node = bare_pattern(pattern);
-    for (depth, step) in path.iter().enumerate() {
-        if is_catch_all(node) {
-            break;
-        }
-        let (parts, index) = match step {
-            Step::Item { index, .. } => (tuple_items(node), *index),
-            Step::Argument { index, .. } => (code_children(node).split_off(1), *index),
-        };
-        for (at, part) in parts.iter().enumerate() {
-            if at != index && !takes_everything(*part) {
-                places.push(((depth, at), *part));
-            }
-        }
-        let Some(next) = parts.get(index) else {
-            break;
-        };
-        node = bare_pattern(*next);
-    }
-    places
-}
-
-/// The variant that a pattern names at its top, as the code writes it
-fn constructor_of(pattern: tree_sitter::Node, content: &str) -> Option<String> {
-    let node = bare_pattern(pattern);
-    if !matches!(
-        node.kind(),
-        "union_pattern" | "nullary_constructor_argument_pattern"
-    ) {
-        return None;
-    }
-    let constructor = *code_children(node).first()?;
-    Some(content[constructor.byte_range()].to_string())
-}
-
-/// Whether a pattern takes every value of its type. A variant can be the
-/// only one of its type, which this tool does not know, so it counts as
-/// taking fewer.
-fn takes_everything(pattern: tree_sitter::Node) -> bool {
-    let node = bare_pattern(pattern);
-    match node.kind() {
-        "anything_pattern" | "lower_pattern" | "record_pattern" | "unit_expr" => true,
-        "tuple_pattern" => tuple_items(node).into_iter().all(takes_everything),
-        _ => false,
-    }
-}
-
-/// Whether a part of a pattern names one of the variants anywhere in it
-fn mentions_one(node: tree_sitter::Node, content: &str, names: &VariantNames) -> bool {
-    if node.kind() == "upper_case_qid" && names.mean_one(&content[node.byte_range()]) {
-        return true;
-    }
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .any(|child| mentions_one(child, content, names));
-    found
 }
 
 /// The items of a tuple pattern
@@ -1469,18 +1018,6 @@ fn type_declaration<'t>(
                 .is_some_and(|name| &content[name.byte_range()] == type_name)
     });
     found
-}
-
-/// The variants of every custom type that a file declares
-fn own_variant_names(tree: &tree_sitter::Tree, content: &str) -> Vec<String> {
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let names = root
-        .children(&mut cursor)
-        .filter(|declaration| declaration.kind() == "type_declaration")
-        .flat_map(|declaration| variant_names(declaration, content))
-        .collect();
-    names
 }
 
 /// The edit that puts a new variant behind the last one of a type. It takes
@@ -1698,17 +1235,15 @@ const MOST_STEPS: usize = 100_000;
 
 /// A pattern of a branch for the check. `in_patterns` has the variants of
 /// the type that loses one, by where their names begin, and their type
-/// keeps `remaining`. `variants_of` gives the variants of the type of any
-/// other variant, by the node of its name as the pattern writes it.
+/// then has `variants`. The resolver gives those of any other variant's type.
 fn read_pattern(
     node: tree_sitter::Node,
-    content: &str,
+    module: &ModuleUsesOfEach,
     in_patterns: &HashMap<usize, String>,
-    remaining: &[String],
-    variants_of: &dyn Fn(tree_sitter::Node) -> Option<Vec<String>>,
+    variants: &[String],
 ) -> Pat {
-    let read =
-        |part: tree_sitter::Node| read_pattern(part, content, in_patterns, remaining, variants_of);
+    let content = module.source.as_str();
+    let read = |part: tree_sitter::Node| read_pattern(part, module, in_patterns, variants);
     let list = || Sig::Finite(vec!["[]".to_string(), "::".to_string()]);
     let node = bare_pattern(node);
     let single = |name: String, args: Vec<Pat>| Pat::Con {
@@ -1735,14 +1270,16 @@ fn read_pattern(
             match in_patterns.get(&constructor.start_byte()) {
                 Some(name) => Pat::Con {
                     name: name.clone(),
-                    sig: Sig::Finite(remaining.to_vec()),
+                    sig: Sig::Finite(variants.to_vec()),
                     args,
                 },
                 None => {
-                    let written = &content[constructor.byte_range()];
+                    let name =
+                        split_qid(*constructor, content).map_or(*constructor, |(_, name)| name);
+                    let known = module.variants_of.get(&range_of(name).start);
                     Pat::Con {
-                        name: written.rsplit('.').next().unwrap_or(written).to_string(),
-                        sig: variants_of(*constructor).map_or(Sig::Unknown, Sig::Finite),
+                        name: content[name.byte_range()].to_string(),
+                        sig: known.cloned().map_or(Sig::Unknown, Sig::Finite),
                         args,
                     }
                 }
@@ -1780,6 +1317,42 @@ fn read_pattern(
             args: Vec::new(),
         },
     }
+}
+
+/// `pattern` with the last of the variants at the end of `path`, and with
+/// parts that take every value beside it
+fn with_new_variant(pattern: &Pat, path: &[Step], variants: &[String]) -> Pat {
+    match (pattern, path.split_first()) {
+        (Pat::Con { name, sig, args }, Some((step, rest))) => Pat::Con {
+            name: name.clone(),
+            sig: sig.clone(),
+            args: args
+                .iter()
+                .enumerate()
+                .map(|(at, part)| {
+                    if at == step.index {
+                        with_new_variant(part, rest, variants)
+                    } else {
+                        Pat::Any
+                    }
+                })
+                .collect(),
+        },
+        _ => Pat::Con {
+            name: variants.last().cloned().unwrap_or_default(),
+            sig: Sig::Finite(variants.to_vec()),
+            args: Vec::new(),
+        },
+    }
+}
+
+/// Whether a value surely matches `row` and none of `rows`, and whether one
+/// may. None where the check takes too many steps.
+fn usefulness(rows: &[Vec<Pat>], row: &[Pat]) -> Option<(bool, bool)> {
+    let mut steps = MOST_STEPS;
+    let surely = useful(rows, row, true, &mut steps);
+    let maybe = useful(rows, row, false, &mut steps);
+    (steps > 0).then_some((surely, maybe))
 }
 
 /// Whether a value matches `row` and none of `rows`, by Maranget's check of
@@ -2291,7 +1864,7 @@ any lang =
 
     #[test]
     fn test_branches_that_take_part_of_the_values_get_a_branch_where_they_miss_one() {
-        let words = r#"module Words exposing (both, flagged, paced, polite)
+        let words = r#"module Words exposing (both, counted, flagged, paced, polite)
 
 import Lang exposing (Lang(..))
 
@@ -2315,6 +1888,25 @@ both pair =
 
         ( _, De ) ->
             1
+
+
+counted : ( Lang, Lang, Int ) -> Int
+counted triple =
+    case triple of
+        ( En, En, _ ) ->
+            0
+
+        ( _, _, 0 ) ->
+            1
+
+        ( En, _, _ ) ->
+            2
+
+        ( Fr, _, _ ) ->
+            3
+
+        ( De, _, _ ) ->
+            4
 
 
 flagged : Maybe Int -> Lang -> Int
@@ -2370,6 +1962,7 @@ polite pair =
             )
         };
         // ( _, En ) and its like miss ( It, It ), and nothing takes ( _, It ).
+        // In counted ( It, _, _ ) takes all that ( _, It, _ ) would.
         // ( Just _, _ ) misses ( Nothing, It ), and ( _, True ) misses
         // ( It, False ). ( Slow, _ ) and ( Fast, _ ) take every Speed.
         assert_eq!(
@@ -2381,6 +1974,13 @@ polite pair =
                         "        ( _, De ) ->\n            1{}{}\n",
                         branch("( It, _ )"),
                         branch("( _, It )")
+                    )
+                )
+                .replace(
+                    "        ( De, _, _ ) ->\n            4\n",
+                    &format!(
+                        "        ( De, _, _ ) ->\n            4{}\n",
+                        branch("( It, _, _ )")
                     )
                 )
                 .replace(
@@ -2399,10 +1999,11 @@ polite pair =
 
     #[test]
     fn test_a_case_whose_new_branch_the_tool_cannot_tell_changes_nothing() {
-        // Whether ( _, 0 ) takes all of ( It, _ ) depends on every Int
-        let partly = "module Words exposing (greet)\n\nimport Lang exposing (Lang(..))\n\n\ngreet : ( Lang, Int ) -> String\ngreet pair =\n    case pair of\n        ( En, _ ) ->\n            \"Hi\"\n\n        ( Fr, _ ) ->\n            \"Salut\"\n\n        ( _, 0 ) ->\n            \"None\"\n\n        ( De, _ ) ->\n            \"Hallo\"\n";
+        // Whether ( _, Http.Timeout ) takes all of ( It, _ ) depends on the
+        // variants of Http.Error, which the tool does not know
+        let partly = "module Words exposing (greet)\n\nimport Http\nimport Lang exposing (Lang(..))\n\n\ngreet : ( Lang, Http.Error ) -> String\ngreet pair =\n    case pair of\n        ( En, _ ) ->\n            \"Hi\"\n\n        ( Fr, _ ) ->\n            \"Salut\"\n\n        ( _, Http.Timeout ) ->\n            \"None\"\n\n        ( De, _ ) ->\n            \"Hallo\"\n";
         let listed = "module Words exposing (first)\n\nimport Lang exposing (Lang(..))\n\n\nfirst : List Lang -> String\nfirst langs =\n    case langs of\n        [] ->\n            \"\"\n\n        En :: _ ->\n            \"en\"\n\n        Fr :: _ ->\n            \"fr\"\n\n        De :: _ ->\n            \"de\"\n";
-        for (words, line) in [(partly, 8), (listed, 8)] {
+        for (words, line) in [(partly, 9), (listed, 8)] {
             let message = add(
                 &[("Lang.elm", LANG), ("Words.elm", words)],
                 "Lang.elm",

@@ -34,6 +34,17 @@ pub(super) const CORE_VARIANTS: [(&str, &[&str]); 4] = [
     ("Basics", &["LT", "EQ", "GT"]),
 ];
 
+/// All the variants of the core library's type that has this variant, in the
+/// module where the name says which one declares it
+fn core_variants(module: Option<&str>, variant: &str) -> Option<Vec<String>> {
+    CORE_VARIANTS
+        .iter()
+        .find(|(home, variants)| {
+            module.is_none_or(|module| module == *home) && variants.contains(&variant)
+        })
+        .map(|(_, variants)| variants.iter().map(|v| v.to_string()).collect())
+}
+
 /// A top-level declaration of a module, which a rename starts from.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
@@ -442,8 +453,8 @@ pub struct ModuleUsesOfEach {
     /// Each place, the index of the target that it names, and whether it is
     /// the name in that target's declaration
     pub places: Vec<(usize, Range, bool)>,
-    /// For each variant that the module names and the project declares, by
-    /// where its name begins, all the variants of its type
+    /// For each variant that the module names and the project or the core
+    /// library declares, by where its name begins, all the variants of its type
     pub variants_of: BTreeMap<Position, Vec<String>>,
 }
 
@@ -785,12 +796,14 @@ impl Workspace {
                     return;
                 }
                 let module = self.resolve_occurrence(&declared, &view, &occurrence, bound);
-                let variants = module
-                    .filter(|_| is_constructor)
-                    .and_then(|module| declared.get(module))
-                    .and_then(|own| own.variants_alongside(occurrence.name));
-                if let Some(variants) = variants {
-                    variants_of.insert(occurrence.range.start, variants.clone());
+                if is_constructor {
+                    let variants = match module.and_then(|module| declared.get(module)) {
+                        Some(own) => own.variants_alongside(occurrence.name).cloned(),
+                        None => core_variants(module.or(occurrence.qualifier), occurrence.name),
+                    };
+                    if let Some(variants) = variants {
+                        variants_of.insert(occurrence.range.start, variants);
+                    }
                 }
                 if let Some(&index) = target.filter(|at| module == Some(targets[**at].module)) {
                     let is_declaration = is_declared_at(&view.tree, &occurrence.range);
