@@ -203,7 +203,7 @@ fn let_binders<'s>(node: tree_sitter::Node, source: &'s str, out: &mut Vec<&'s s
 }
 
 /// A qualified or unqualified name: the qualifier, if any, and the last part.
-fn split_qid<'s>(
+pub(super) fn split_qid<'s>(
     qid: tree_sitter::Node<'s>,
     source: &'s str,
 ) -> Option<(Option<&'s str>, tree_sitter::Node<'s>)> {
