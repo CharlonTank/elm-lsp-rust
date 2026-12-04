@@ -1,5 +1,5 @@
 import { spawn, execSync } from "child_process";
-import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, rmSync, readdirSync, statSync, renameSync } from "fs";
+import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, rmSync, readdirSync, renameSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
@@ -110,7 +110,6 @@ class LSPClient {
   }
 
   async prepareRemoveVariant(path, line, char) {
-    trackTool("elm_prepare_remove_variant");
     return this.send("workspace/executeCommand", {
       command: "elm.prepareRemoveVariant",
       arguments: [`file://${path}`, line, char]
@@ -118,7 +117,6 @@ class LSPClient {
   }
 
   async removeVariant(path, line, char) {
-    trackTool("elm_remove_variant");
     const result = await this.send("workspace/executeCommand", {
       command: "elm.removeVariant",
       arguments: [`file://${path}`, line, char]
@@ -173,7 +171,6 @@ class LSPClient {
   }
 
   async renameFile(path, newName) {
-    trackTool("elm_rename_file");
     const result = await this.send("workspace/executeCommand", {
       command: "elm.renameFile",
       arguments: [`file://${path}`, newName]
@@ -223,7 +220,6 @@ class LSPClient {
   }
 
   async moveFile(path, targetPath) {
-    trackTool("elm_move_file");
     const result = await this.send("workspace/executeCommand", {
       command: "elm.moveFile",
       arguments: [`file://${path}`, targetPath]
@@ -276,8 +272,7 @@ class LSPClient {
     return result;
   }
 
-  async rename(path, line, char, newName, toolName = null) {
-    if (toolName) trackTool(toolName);
+  async rename(path, line, char, newName) {
     return this.send("textDocument/rename", {
       textDocument: { uri: `file://${path}` },
       position: { line, character: char },
@@ -286,7 +281,6 @@ class LSPClient {
   }
 
   async references(path, line, char) {
-    trackTool("elm_references");
     return this.send("textDocument/references", {
       textDocument: { uri: `file://${path}` },
       position: { line, character: char },
@@ -295,7 +289,6 @@ class LSPClient {
   }
 
   async definition(path, line, char) {
-    trackTool("elm_definition");
     return this.send("textDocument/definition", {
       textDocument: { uri: `file://${path}` },
       position: { line, character: char }
@@ -303,14 +296,12 @@ class LSPClient {
   }
 
   async documentSymbol(path) {
-    trackTool("elm_symbols");
     return this.send("textDocument/documentSymbol", {
       textDocument: { uri: `file://${path}` }
     });
   }
 
   async format(path) {
-    trackTool("elm_format");
     const content = readFileSync(path, "utf-8");
     return this.send("textDocument/formatting", {
       textDocument: { uri: `file://${path}`, text: content },
@@ -319,7 +310,6 @@ class LSPClient {
   }
 
   async diagnostics(path) {
-    trackTool("elm_diagnostics");
     return this.send("workspace/executeCommand", {
       command: "elm.diagnostics",
       arguments: [`file://${path}`]
@@ -327,7 +317,6 @@ class LSPClient {
   }
 
   async codeActions(path, startLine, startChar, endLine, endChar) {
-    trackTool("elm_code_actions");
     return this.send("textDocument/codeAction", {
       textDocument: { uri: `file://${path}` },
       range: {
@@ -352,7 +341,6 @@ class LSPClient {
   }
 
   async renameVariant(path, line, char, newName) {
-    trackTool("elm_rename_variant");
     await this.syncWithDisk();
     const result = await this.send("workspace/executeCommand", {
       command: "elm.renameVariant",
@@ -401,7 +389,6 @@ class LSPClient {
    * Resolves with success and the tool's text, or with the reason it refused.
    */
   async moveFunction(srcPath, targetPath, funcName) {
-    trackTool("elm_move_function");
     // The tool finds the function by one of its lines
     const line = readFileSync(srcPath, "utf-8")
       .split("\n")
@@ -532,7 +519,7 @@ function compileMeetdown() {
     if (existsSync(elmStuff)) {
       rmSync(elmStuff, { recursive: true });
     }
-    const output = execSync(`cd ${MEETDOWN} && lamdera make src/Backend.elm src/Frontend.elm 2>&1`, {
+    execSync(`cd ${MEETDOWN} && lamdera make src/Backend.elm src/Frontend.elm 2>&1`, {
       encoding: 'utf8',
       timeout: 120000
     });
@@ -556,20 +543,7 @@ const BOLD = "\x1b[1m";
 let passed = 0;
 let failed = 0;
 
-// Coverage tracking
-let currentTestNum = 0;
-const toolCoverage = {}; // { "Test N: name": Set<toolName> }
-
-function trackTool(toolName) {
-  const testKey = `Test ${currentTestNum}`;
-  if (!toolCoverage[testKey]) {
-    toolCoverage[testKey] = new Set();
-  }
-  toolCoverage[testKey].add(toolName);
-}
-
 function startTest(num, description) {
-  currentTestNum = num;
   console.log(`${CYAN}Test ${num}: ${description}${RESET}`);
 }
 
@@ -1354,7 +1328,7 @@ async function main() {
     logTest("Original has function body", originalHasFunctionBody);
 
     // Rename newEvent to createEvent (line 69, 0-indexed = function definition)
-    const renameResult = await client.rename(eventFile, 69, 0, "createEvent", "elm_rename_function");
+    const renameResult = await client.rename(eventFile, 69, 0, "createEvent");
     logTest("Rename returned result", renameResult !== null);
 
     if (renameResult?.changes) {
@@ -1441,7 +1415,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(descFile, defLine, 0, "display", "elm_rename_function");
+      const renameResult = await client.rename(descFile, defLine, 0, "display");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1496,7 +1470,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(groupFile, defLine, 0, "getGroupName", "elm_rename_function");
+      const renameResult = await client.rename(groupFile, defLine, 0, "getGroupName");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1549,7 +1523,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(routeFile, defLine, 0, "encodeRoute", "elm_rename_function");
+      const renameResult = await client.rename(routeFile, defLine, 0, "encodeRoute");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1604,7 +1578,7 @@ async function main() {
 
       // STEP 1: Rename cryptoHashToString → idToString
       console.log(`     → STEP 1: Renaming cryptoHashToString → idToString`);
-      const result1 = await client.rename(idFile, defLine, 0, "idToString", "elm_rename_function");
+      const result1 = await client.rename(idFile, defLine, 0, "idToString");
 
       if (result1?.changes) {
         await applyEdits(result1.changes, client);
@@ -1613,7 +1587,7 @@ async function main() {
 
         // STEP 2: Rename back
         console.log(`     → STEP 2: Renaming idToString → cryptoHashToString`);
-        const result2 = await client.rename(idFile, defLine, 0, "cryptoHashToString", "elm_rename_function");
+        const result2 = await client.rename(idFile, defLine, 0, "cryptoHashToString");
         if (result2?.changes) {
           await applyEdits(result2.changes, client);
           const compile2 = compileMeetdown();
@@ -1653,7 +1627,7 @@ async function main() {
     logTest("Found references in multiple files", refsBeforeCount > 5);
 
     // Now test rename (same position: line 7, column 11)
-    const renameResult = await client.rename(frontendUserFile, 7, 11, "AppUser", "elm_rename_type");
+    const renameResult = await client.rename(frontendUserFile, 7, 11, "AppUser");
 
     if (renameResult?.changes) {
       const filesChanged = Object.keys(renameResult.changes).length;
@@ -1697,7 +1671,7 @@ async function main() {
     console.log(`     → Model occurrences in GroupPage.elm: ${modelCount}`);
 
     // Rename Model to PageModel (line 81, 0-indexed = 80, "type alias Model =" column 11)
-    const renameResult = await client.rename(groupPageFile, 80, 11, "PageModel", "elm_rename_type");
+    const renameResult = await client.rename(groupPageFile, 80, 11, "PageModel");
 
     if (renameResult?.changes) {
       const groupPageUri = `file://${groupPageFile}`;
@@ -1777,7 +1751,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(groupFile, defLine, 5, "GroupEventId", "elm_rename_type");
+      const renameResult = await client.rename(groupFile, defLine, 5, "GroupEventId");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1830,7 +1804,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(typesFile, defLine, 5, "UserLoginStatus", "elm_rename_type");
+      const renameResult = await client.rename(typesFile, defLine, 5, "UserLoginStatus");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1883,7 +1857,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(routeFile, defLine, 5, "AppRoute", "elm_rename_type");
+      const renameResult = await client.rename(routeFile, defLine, 5, "AppRoute");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -2910,7 +2884,7 @@ async function main() {
       // FrontendUser has: name, description, profileImage (line 9: { name : Name)
       // name field is on line 9, column 6 (0-indexed: line 8, char 6)
       console.log(`     → Renaming 'name' field to 'userName' in FrontendUser`);
-      const renameResult = await client.rename(frontendUserFile, 8, 6, "userName", "elm_rename_field");
+      const renameResult = await client.rename(frontendUserFile, 8, 6, "userName");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -2959,7 +2933,7 @@ async function main() {
 
       // ownerId field is on line 45: { ownerId : Id UserId (0-indexed: line 44, char 10)
       console.log(`     → Renaming 'ownerId' field to 'creatorId' in Group`);
-      const renameResult = await client.rename(groupFile, 44, 10, "creatorId", "elm_rename_field");
+      const renameResult = await client.rename(groupFile, 44, 10, "creatorId");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -2999,7 +2973,7 @@ async function main() {
 
       // visibility field is on line 49: , visibility : GroupVisibility (0-indexed: line 48, char 10)
       console.log(`     → Renaming 'visibility' field to 'groupVisibility' in Group`);
-      const renameResult = await client.rename(groupFile, 48, 10, "groupVisibility", "elm_rename_field");
+      const renameResult = await client.rename(groupFile, 48, 10, "groupVisibility");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -3038,7 +3012,7 @@ async function main() {
 
       // LoginForm.email is on line 108: { email : String (0-indexed: line 107, char 6)
       console.log(`     → Renaming 'email' field to 'userEmail' in LoginForm`);
-      const renameResult = await client.rename(typesFile, 107, 6, "userEmail", "elm_rename_field");
+      const renameResult = await client.rename(typesFile, 107, 6, "userEmail");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -3080,7 +3054,7 @@ async function main() {
 
       // description field is on line 10: , description : Description (0-indexed: line 9, char 6)
       console.log(`     → STEP 1: Renaming 'description' → 'bio'`);
-      const result1 = await client.rename(frontendUserFile, 9, 6, "bio", "elm_rename_field");
+      const result1 = await client.rename(frontendUserFile, 9, 6, "bio");
 
       // DEBUG: Log the changes returned
       if (result1?.changes) {
@@ -3102,7 +3076,7 @@ async function main() {
 
         // STEP 2: Rename back
         console.log(`     → STEP 2: Renaming 'bio' → 'description'`);
-        const result2 = await client.rename(frontendUserFile, 9, 6, "description", "elm_rename_field");
+        const result2 = await client.rename(frontendUserFile, 9, 6, "description");
         if (result2?.changes) {
           await applyEdits(result2.changes, client);
           const compile2 = compileMeetdown();
@@ -3386,15 +3360,6 @@ async function main() {
   console.log(`  ${GREEN}Passed: ${passed}${RESET}`);
   console.log(`  ${failed > 0 ? RED : GREEN}Failed: ${failed}${RESET}`);
   console.log(`  Total:  ${passed + failed}\n`);
-
-  // Output coverage data as JSON for the master test runner
-  const coverageData = {};
-  for (const [testName, tools] of Object.entries(toolCoverage)) {
-    coverageData[testName] = Array.from(tools);
-  }
-  console.log(`\n__COVERAGE_JSON_START__`);
-  console.log(JSON.stringify({ suite: "meetdown", passed, failed, coverage: coverageData }));
-  console.log(`__COVERAGE_JSON_END__`);
 
   client.stop();
   stopClients();

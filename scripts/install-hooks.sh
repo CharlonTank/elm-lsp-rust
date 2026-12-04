@@ -1,51 +1,27 @@
 #!/bin/bash
-# Install git hooks for elm-lsp-rust development
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-HOOKS_DIR="$PROJECT_ROOT/.git/hooks"
-
-echo "Installing git hooks..."
-
-# Create pre-commit hook
-cat > "$HOOKS_DIR/pre-commit" << 'EOF'
-#!/bin/bash
-# elm-lsp-rust pre-commit hook
-# Runs all tests and updates coverage before allowing commit
+# Install a pre-commit hook that runs every suite and stops the commit when one fails
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# In a git worktree .git is a file, and the hooks are the main checkout's
+HOOK="$(git rev-parse --git-common-dir)/hooks/pre-commit"
 
-echo "Running elm-lsp-rust test suite..."
-echo ""
+cat > "$HOOK" << 'EOF'
+#!/bin/bash
+# elm-lsp-rust pre-commit hook. Git starts it at the top of the checkout that commits.
 
-# Run the master test suite
-if ! node "$PROJECT_ROOT/tests/run_all_tests.mjs"; then
-    echo ""
-    echo "❌ Tests failed! Commit aborted."
-    echo ""
-    echo "Fix the failing tests before committing."
-    exit 1
-fi
+set -e
 
-# Stage the updated COVERAGE.md if it was modified
-if git diff --name-only "$PROJECT_ROOT/tests/COVERAGE.md" | grep -q COVERAGE.md; then
-    git add "$PROJECT_ROOT/tests/COVERAGE.md"
-    echo ""
-    echo "📝 Updated and staged tests/COVERAGE.md"
-fi
+# Git says with these variables which repository commits. The tests make repositories of their own.
+unset $(git rev-parse --local-env-vars)
 
-echo ""
-echo "✅ All tests passed! Proceeding with commit."
+cargo build --release --locked
+cargo test --release --locked
+node tests/run_tests.mjs
+node tests/test_meetdown_comprehensive.mjs
+node --test tests/*.test.mjs
 EOF
 
-chmod +x "$HOOKS_DIR/pre-commit"
-
-echo "✅ Pre-commit hook installed!"
-echo ""
-echo "The hook will:"
-echo "  - Run all tests before each commit"
-echo "  - Update tests/COVERAGE.md with test results"
-echo "  - Block commits if tests fail"
+chmod +x "$HOOK"
+echo "Installed $HOOK. It runs every suite before each commit and stops the commit when one fails."
