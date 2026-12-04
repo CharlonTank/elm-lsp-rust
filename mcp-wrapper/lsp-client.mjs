@@ -64,7 +64,6 @@ export class ElmLspClient {
     // all. The server takes its messages in order, so until then it answers none that came after it.
     this.lateCompile = null;
     this.buffer = Buffer.alloc(0);
-    this.documentVersions = {};
     // Settles once the handshake is over. Set by start().
     this.started = null;
     this.idleTimer = null;
@@ -226,14 +225,9 @@ export class ElmLspClient {
   }
 
   notifyFileChanged(uri, content) {
-    // Increment version for tracking changes
-    this.documentVersions[uri] = (this.documentVersions[uri] || 1) + 1;
-
     return this.sendNotification("textDocument/didChange", {
-      textDocument: {
-        uri,
-        version: this.documentVersions[uri],
-      },
+      // The server takes the changes as they arrive and reads no version
+      textDocument: { uri, version: 1 },
       contentChanges: [{ text: content }],
     });
   }
@@ -296,10 +290,13 @@ export class ElmLspClient {
   }
 
   async executeCommand(command, args) {
-    return this.sendRequest("workspace/executeCommand", {
+    const result = await this.sendRequest("workspace/executeCommand", {
       command,
       arguments: args,
     });
+    // A server built before the command existed does not know it
+    if (result?.error?.startsWith("Unknown command")) throw new ToolError(OLDER_BINARY);
+    return result;
   }
 
   /**
@@ -311,10 +308,8 @@ export class ElmLspClient {
    */
   async syncWithDisk() {
     const result = await this.executeCommand("elm.syncWithDisk", []);
-    if (result?.synced === true) return;
-    // The server says why it has no index, for instance an elm.json it cannot
-    // read. A server built before this command existed answers something else.
-    throw new ToolError(result?.synced === false ? result.error : OLDER_BINARY);
+    // The server says why it has no index, for instance an elm.json it cannot read
+    if (!result?.synced) throw new ToolError(result?.error);
   }
 
   /**
@@ -324,11 +319,9 @@ export class ElmLspClient {
    * wrong place.
    */
   async getUnreadRanges(uri) {
-    const result = await this.executeCommand("elm.unreadRanges", [uri]);
-    if (Array.isArray(result?.ranges)) return result.ranges;
-    // A server built before this command existed answers that it does not know it
-    const unknown = !result?.error || result.error.startsWith("Unknown command");
-    throw new ToolError(unknown ? OLDER_BINARY : result.error);
+    const { ranges, error } = await this.executeCommand("elm.unreadRanges", [uri]);
+    if (error) throw new ToolError(error);
+    return ranges;
   }
 
   // Start the idle countdown again. Called for every use of the client.
