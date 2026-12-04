@@ -32,7 +32,7 @@ import { runGroup } from "./process.mjs";
 const OUTPUT_TAIL = 2000;
 
 /**
- * Run git to completion. Resolves with its exit status and output whether it
+ * Run git in `dir` to completion. Resolves with its exit status and output whether it
  * succeeds or fails, and only rejects when it cannot be started.
  *
  * It runs in a process group of its own. Ctrl-C in a terminal goes to every
@@ -41,10 +41,9 @@ const OUTPUT_TAIL = 2000;
  * written and nothing left to come back for it. The benchmark's git commands
  * are short, and an interrupt lets each of them finish.
  */
-function run(argv) {
-  const [command, ...args] = argv;
+function run(dir, ...args) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { detached: true, env: ownEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("git", ["-C", dir, ...OWN_SETTINGS, ...args], { detached: true, env: ownEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
     const chunks = { stdout: [], stderr: [] };
     child.stdout.on("data", (chunk) => chunks.stdout.push(chunk));
     child.stderr.on("data", (chunk) => chunks.stderr.push(chunk));
@@ -93,7 +92,7 @@ const PLAIN_DIFF = [
 ];
 
 async function git(repo, ...args) {
-  const result = await run(["git", "-C", repo, ...OWN_SETTINGS, ...args]);
+  const result = await run(repo, ...args);
   if (!result.ok) {
     throw new Error(`git ${args.join(" ")} failed in ${repo}: ${result.stderr.trim()}`);
   }
@@ -138,18 +137,11 @@ async function linksOutOf(dir) {
 
 /**
  * Check out `codebase.ref` into a new worktree at `dir` and link the
- * untracked paths the build needs, such as node_modules.
+ * untracked paths the build needs, such as node_modules. Git refuses a
+ * `dir` that holds anything, and openCheckout hands it one that is not there yet.
  * @returns {Promise<{ dir: string, elmRoot: string, commit: string }>}
  */
 export async function createWorktree(codebase, dir) {
-  if (existsSync(dir)) {
-    // A run that was interrupted leaves its worktree behind. Anything else at this path is not the benchmark's to delete.
-    if (!(await isWorktreeOf(codebase.repo, dir))) {
-      throw new Error(`${dir} exists and is not a worktree of ${codebase.repo}. Remove it yourself, or use another --out.`);
-    }
-    await removeWorktree(codebase, dir);
-  }
-  mkdirSync(dirname(dir), { recursive: true });
   // --force lets git reuse the record of a worktree whose directory is gone
   const add = () => git(codebase.repo, "worktree", "add", "--force", "--detach", dir, codebase.ref);
   // Another benchmark on the same repository takes no turns with this one. A second try gets past its remove.
@@ -210,7 +202,7 @@ export async function removeWorktree(codebase, dir) {
     }
   }
   await inTurn(codebase.repo, async () => {
-    const removed = await run(["git", "-C", codebase.repo, ...OWN_SETTINGS, "worktree", "remove", "--force", dir]);
+    const removed = await run(codebase.repo, "worktree", "remove", "--force", dir);
     if (removed.ok) return;
     // A checkout that lost its tie to the repository, or its directory, while git still lists it. A
     // sound one is put in its place and removed, which leaves no record behind and prunes nothing.
@@ -412,7 +404,7 @@ const isScaffolding = (path, codebase, sources) =>
 // elm.json of the starting commit lists, which a session cannot change, and the tests beside
 // them. None where that file cannot be read, which a build will have said by then.
 async function sourceDirectoriesOf(worktree) {
-  const elmJson = await run(["git", "-C", worktree.elmRoot, ...OWN_SETTINGS, "cat-file", "--filters", `${worktree.commit}:./elm.json`]);
+  const elmJson = await run(worktree.elmRoot, "cat-file", "--filters", `${worktree.commit}:./elm.json`);
   try {
     return projectDirectories(JSON.parse(elmJson.stdout), worktree.elmRoot);
   } catch {
@@ -517,7 +509,7 @@ export async function patchOf(worktree, files) {
       // A new file is compared with nothing. git reports "they differ" through its exit status here.
       // It is named from the top of the checkout, as the other files of the patch are.
       const fromTop = relative(top, join(realRootOf(worktree), file));
-      const { stdout } = await run(["git", "-C", top, ...OWN_SETTINGS, ...shown(file), "--no-index", "--", "/dev/null", fromTop]);
+      const { stdout } = await run(top, ...shown(file), "--no-index", "--", "/dev/null", fromTop);
       parts.push(stdout);
     } else {
       parts.push(await git(root, ...shown(file), worktree.commit, "--", file));
@@ -543,7 +535,7 @@ export async function originalsOf(worktree, files, before = new Map()) {
       originals.set(file, before.get(file));
       continue;
     }
-    const written = await run(["git", "-C", worktree.elmRoot, ...OWN_SETTINGS, "cat-file", "--filters", `${worktree.commit}:./${file}`]);
+    const written = await run(worktree.elmRoot, "cat-file", "--filters", `${worktree.commit}:./${file}`);
     originals.set(file, written.ok ? written.stdout : null);
   }
   return originals;
@@ -598,8 +590,5 @@ export function filesThroughLinks(worktree, files) {
  */
 export function filesOutside(worktree, files) {
   const root = realpathSync(worktree.elmRoot);
-  return files.filter((file) => {
-    const real = realpathSync(join(worktree.elmRoot, file));
-    return !real.startsWith(`${root}/`);
-  });
+  return files.filter((file) => !realpathSync(join(worktree.elmRoot, file)).startsWith(`${root}/`));
 }

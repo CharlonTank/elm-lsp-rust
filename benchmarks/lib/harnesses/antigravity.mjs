@@ -9,7 +9,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { homedir } from "os";
 import { dirname, join, relative, resolve } from "path";
 import { SERVER_NAME } from "../../../mcp-wrapper/harnesses.mjs";
-import { agentNamer, EFFORTS, figuresOf, FORBIDDEN_GIT, LSP_PREFIX, lostTheApi, mcpTool, namesOfPlaces, serversOf, sessionEnvironment, statusIn, tokens, versionOf } from "../harness.mjs";
+import { figuresOf, FORBIDDEN_GIT, LSP_PREFIX, lostTheApi, mcpTool, namesOfPlaces, serversOf, sessionEnvironment, statusIn, tokens, versionOf } from "../harness.mjs";
 
 // The tools that Antigravity CLI 1.5.13 has for reading, editing and running commands. It searches
 // with commands: it calls the older search tools deprecated and leaves them out of an agent that names them.
@@ -242,7 +242,6 @@ export const antigravity = {
   name: "Antigravity CLI",
   executable: "agy",
   defaultModel: null,
-  efforts: EFFORTS,
   tools: TOOLS,
   reportsCost: false,
   countsTokens: true,
@@ -280,7 +279,6 @@ export const antigravity = {
   },
   answer: (events) => events.find((event) => event.event === "result")?.result?.response ?? "",
   version: versionOf,
-  agentName: agentNamer("Antigravity CLI"),
   // The agent is written before the benchmark takes the checkout's state, so it is no change of the session's
   prepareCheckout: writeAgent,
   // Every directory from the one a session starts in up to the root of its repository counts

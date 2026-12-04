@@ -94,13 +94,6 @@ const SENTENCES = {
   "not-judged": ["not-judged", "the result could not be judged: {error}"],
 };
 
-const KNOWN = new Set(PROBLEM_KINDS.map(({ id }) => id));
-for (const [id, [kind]] of Object.entries(SENTENCES)) {
-  for (const each of typeof kind === "string" ? [kind] : Object.values(kind)) {
-    if (!KNOWN.has(each)) throw new Error(`The problem "${id}" is of the kind "${each}", which PROBLEM_KINDS does not have`);
-  }
-}
-
 // A whole string or character literal, with its quotes, as a token of Elm holds it. A read of an older record
 // takes a difference for a changed literal only where both sides of "became" are one.
 const LITERAL = String.raw`"""[^]*?"""|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\]|\\.)*'`;

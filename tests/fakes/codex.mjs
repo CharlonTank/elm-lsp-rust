@@ -8,7 +8,6 @@
  *
  *   FAKE_AGENT=solve        carry out a "Rename the function" prompt, with a shell command or the language server's tool
  *   FAKE_AGENT=idle         change nothing
- *   FAKE_AGENT=break        leave a file the stand-in compiler rejects
  *   FAKE_AGENT=unreachable  get no answer to the first request, after Codex asked again
  *   FAKE_AGENT=limited      start to work, and reach the usage limit of the subscription
  *   FAKE_AGENT=overloaded   start to work, ask the API again five times, and fail the turn on what it said
@@ -165,10 +164,10 @@ if (mode === "relogin") {
 if (mode === "refused" && lsp) toolCall("item_4", "failed")({ error: { message: "tool call failed" } });
 if (["solve", "refresh", "unrecorded"].includes(mode) && lsp) {
   const answer = toolCall("item_2", "completed");
-  work(prompt, mode === "break" ? "break" : "solve");
+  work(prompt);
   answer({ result: { content: [{ type: "text", text: "Renamed" }] } });
-} else if (["solve", "break", "flaky", "serverless", "deferring", "refused", "refresh", "unrecorded"].includes(mode)) {
-  work(prompt, mode === "break" ? "break" : "solve");
+} else if (["solve", "flaky", "serverless", "deferring", "refused", "refresh", "unrecorded"].includes(mode)) {
+  work(prompt);
   emit({ type: "item.completed", item: { id: "item_2", type: "file_change", changes: [{ path: "src/Main.elm", kind: "update" }], status: "completed" } });
 }
 said("item_3", "Done.");

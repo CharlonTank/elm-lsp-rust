@@ -8,17 +8,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, writeFileSync } from "fs";
-import { join } from "path";
-import { scanSource } from "../benchmarks/lib/elm-source.mjs";
 import { removedFrom, withoutTodoMessages } from "../benchmarks/lib/remove.mjs";
-import { TASK_TYPES, unmetExpectations } from "../benchmarks/lib/tasks.mjs";
-import { tempDir } from "./support.mjs";
-import { left } from "./benchmark-support.mjs";
-
-const taskType = (id) => TASK_TYPES.find((type) => type.id === id);
-
-const project = (sources) => Object.entries(sources).map(([file, text]) => scanSource(file, text));
+import { judging, project, taskType } from "./benchmark-support.mjs";
 
 const lines = (...each) => `${each.join("\n")}\n`;
 
@@ -176,20 +167,6 @@ test("the plan reads what follows a use of the variant as Elm does, and leaves t
   // A file that names no variant of the type is the same afterwards
   assert.equal(removedFrom(removal, "src/Words.elm", LIGHTS["src/Words.elm"]), LIGHTS["src/Words.elm"]);
 });
-
-// The files of a project written into a directory, with what a session changed of them, judged
-function judging(t, sources, expect) {
-  const elmRoot = tempDir(t);
-  const write = (file, text) => {
-    mkdirSync(join(elmRoot, file, ".."), { recursive: true });
-    writeFileSync(join(elmRoot, file), text);
-  };
-  return (changes) => {
-    for (const [file, text] of Object.entries({ ...sources, ...changes })) write(file, text);
-    const changed = Object.keys(changes);
-    return unmetExpectations(elmRoot, expect, left({ changed, originals: new Map(changed.map((file) => [file, sources[file] ?? null])), committed: new Set(Object.keys(sources)) }));
-  };
-}
 
 test("a variant's removal is judged by the plan's own, with any message and the brackets free", (t) => {
   const [walk] = taskType("remove-variant").candidates(project(LIGHTS)).filter((candidate) => candidate.variant === "Walk");

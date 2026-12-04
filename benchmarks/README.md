@@ -424,7 +424,7 @@ The page shows four parts, with no problem text and no names from any codebase:
 
 ## The probe
 
-A tool-only pass calls the language server's refactoring tools directly on many targets of each task type, with no agent, and judges each result with `unmetExpectations` and the codebase's check command. A session that repairs a tool's mistake by hand still solves its task, so an agent run shows a tool fault only as extra cost and time. `probe` finds those faults directly and costs nothing:
+A tool-only pass calls the language server's refactoring tools directly on many targets of each task type, with no agent, and judges each result with `unmetProblems` and the codebase's check command. A session that repairs a tool's mistake by hand still solves its task, so an agent run shows a tool fault only as extra cost and time. `probe` finds those faults directly and costs nothing:
 
 ```bash
 node benchmarks/bench.mjs probe --config benchmarks/out/config.json --out benchmarks/out

@@ -7,9 +7,10 @@
  * codebase.
  */
 
+import { isDeepStrictEqual } from "util";
 import { ARMS } from "./arms.mjs";
 import { escapeHtml, failureTables, FORMAT, htmlPage, isSolved, SAVED, savingCell, savingsNote, serverUseTables, solvedByTask, tableOf, toolTables } from "./report.mjs";
-import { plural } from "./tasks.mjs";
+import { listed, plural } from "./tasks.mjs";
 import { signTest } from "./stats.mjs";
 
 // What decides where a session of a task starts and how it is judged, with the words that say it differs in an error
@@ -22,37 +23,23 @@ const CODEBASE_FIGURES = {
   link: "other linked paths",
 };
 
-// The first entry, by `key`, that one list has and the other does not, or that differs in one of `figures`
-function firstDifference(firsts, others, key, figures) {
-  const [one, other] = [firsts, others].map((list) => new Map(list.map((entry) => [entry[key], entry])));
-  const lacking = [...one.keys()].find((id) => !other.has(id));
-  if (lacking !== undefined) return { id: lacking, lacking: "other" };
-  const extra = [...other.keys()].find((id) => !one.has(id));
-  if (extra !== undefined) return { id: extra, lacking: "first" };
-  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-  for (const [id, entry] of one) {
-    const figure = Object.keys(figures).find((name) => !same(entry[name], other.get(id)[name]));
-    if (figure !== undefined) return { id, figure: figures[figure] };
+// The first way in which the codebases or the tasks of two plans differ, in words that name no value, or null. `key`
+// names an entry, and `figures` has what decides a session of it.
+function firstDifference(what, key, figures, first, other) {
+  const [ours, theirs] = [first, other].map(({ plan }) => new Map(plan[`${what}s`].map((entry) => [entry[key], entry])));
+  const lacking = [...ours.keys()].find((id) => !theirs.has(id));
+  if (lacking !== undefined) return `${other.dir} has no ${what} ${lacking}, which ${first.dir} has`;
+  const extra = [...theirs.keys()].find((id) => !ours.has(id));
+  if (extra !== undefined) return `${other.dir} has a ${what} ${extra}, which ${first.dir} does not have`;
+  for (const [id, entry] of ours) {
+    const figure = Object.keys(figures).find((name) => !isDeepStrictEqual(entry[name], theirs.get(id)[name]));
+    if (figure !== undefined) return `the ${what} ${id} has ${figures[figure]} in ${other.dir} than in ${first.dir}`;
   }
   return null;
 }
 
-/**
- * The first way in which two plans differ in what decides a session's
- * starting point and its judging, in words that name no value, or null.
- */
-function planDifference(first, other) {
-  const differences = [
-    ["codebase", firstDifference(first.plan.codebases, other.plan.codebases, "label", CODEBASE_FIGURES)],
-    ["task", firstDifference(first.plan.tasks, other.plan.tasks, "id", TASK_FIGURES)],
-  ];
-  const [what, difference] = differences.find(([, found]) => found !== null) ?? [];
-  if (difference === undefined) return null;
-  const { id, lacking, figure } = difference;
-  if (lacking === "other") return `${other.dir} has no ${what} ${id}, which ${first.dir} has`;
-  if (lacking === "first") return `${other.dir} has a ${what} ${id}, which ${first.dir} does not have`;
-  return `the ${what} ${id} has ${figure} in ${other.dir} than in ${first.dir}`;
-}
+// The first way in which two plans differ in what decides a session's starting point and its judging
+const planDifference = (first, other) => firstDifference("codebase", "label", CODEBASE_FIGURES, first, other) ?? firstDifference("task", "id", TASK_FIGURES, first, other);
 
 // A run as the comparison names it: its model, the effort it ran at where it named one, and its harness
 const runName = (summary) =>
@@ -101,8 +88,6 @@ export function checkedNotes(notes, summaries) {
   }
   return keyed;
 }
-
-const solvedOf = (group) => ({ solved: group.solved, sessions: group.sessions });
 
 // The sessions of an arm in a run, by the round of a task that both arms of the run did
 const roundsOf = (summary, arm) => new Map(summary.runs.filter((run) => run.arm === arm).map((run) => [`${run.task} #${run.repetition}`, run]));
@@ -161,7 +146,7 @@ export function compareRuns(given) {
     model: summary.model,
     harness: summary.harness,
     costReported: summary.costReported,
-    solved: Object.fromEntries(summary.arms.map(({ id }) => [id, solvedOf(summary.overall[id])])),
+    solved: Object.fromEntries(summary.arms.map(({ id }) => [id, { solved: summary.overall[id].solved, sessions: summary.overall[id].sessions }])),
     savings: summary.savings,
     activity: summary.activity,
     // Null for a run without the lsp arm
@@ -196,9 +181,6 @@ const SETUP = [
   { title: "Token limit", value: (setup) => (setup.maxTokens === null ? "none" : FORMAT.tokens(setup.maxTokens)) },
   { title: "Benchmark's code", value: (setup) => (setup.benchmark === null ? "not recorded" : shortHashes(setup.benchmark)) },
 ];
-
-// "a", "a and b", "a, b and c"
-const listed = (items) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`);
 
 /** How each run was set up, and a sentence that names what differs between the runs. */
 function setupSection(runs) {

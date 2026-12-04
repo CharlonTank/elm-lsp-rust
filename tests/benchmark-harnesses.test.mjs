@@ -15,11 +15,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { assertIsolated } from "../benchmarks/lib/isolation.mjs";
-import { lostTheApi, statusIn } from "../benchmarks/lib/harness.mjs";
+import { lostTheApi, statusIn, TOO_MUCH } from "../benchmarks/lib/harness.mjs";
 import { HARNESSES } from "../benchmarks/lib/harnesses/index.mjs";
 import { summarize } from "../benchmarks/lib/report.mjs";
 import { copyFixture, REPO, runNode, tempDir } from "./support.mjs";
-import { BENCH, FAKE_COMPILER, gitRepository } from "./benchmark-support.mjs";
+import { BENCH, gitRepository, planned as plannedCodebase, readJson } from "./benchmark-support.mjs";
 
 const STAND_INS = { codex: join(REPO, "tests/fakes/codex.mjs"), antigravity: join(REPO, "tests/fakes/agy.mjs") };
 
@@ -33,11 +33,7 @@ async function planned(t, harness, { committed = () => {}, untracked = () => {},
   committed(repo);
   gitRepository(repo);
   untracked(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check, ...codebase }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
+  const { out, config } = await plannedCodebase(t, repo, codebase);
   const home = tempDir(t);
   mkdirSync(join(home, ".codex"));
   writeFileSync(join(home, ".codex", "auth.json"), "{}\n");
@@ -50,7 +46,7 @@ async function planned(t, harness, { committed = () => {}, untracked = () => {},
   const run = (mode, more = [], variables = {}) => runNode(BENCH, args(...more), { env: env(mode, variables) });
   const records = () =>
     existsSync(join(out, "runs"))
-      ? Object.fromEntries(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json")).map((file) => [file.replace(".json", ""), JSON.parse(readFileSync(join(out, "runs", file), "utf-8"))]))
+      ? Object.fromEntries(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json")).map((file) => [file.replace(".json", ""), readJson(out, "runs", file)]))
       : {};
   const started = () => (existsSync(notes) ? readFileSync(notes, "utf-8").trim().split("\n").map((line) => JSON.parse(line)) : []);
   return { repo, out, config, home, run, args, env, records, started };
@@ -114,7 +110,7 @@ test("a Codex session of each arm solves its task in a home of its own, which li
     [{ command_execution: 1, "mcp__elm-lsp__elm_rename_function": 1 }, 1, "connected", 2, "passed"]
   );
   // The run is held to how the server's tools were handed over, as to the server
-  const settings = JSON.parse(readFileSync(join(out, "run.json"), "utf-8"));
+  const settings = readJson(out, "run.json");
   assert.deepEqual(
     [settings.harness, settings.agent, settings.maxBudgetUsd, settings.serverSettings],
     ["codex", "Codex CLI 0.171.0", null, 'omit_tools_from = ["code_mode","deferred"]']
@@ -159,7 +155,7 @@ test("a Codex session of each arm solves its task in a home of its own, which li
 
   // The report names the harness and shows tokens where it has no cost
   assert.equal((await runNode(BENCH, ["report", "--out", out])).code, 0);
-  const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf-8"));
+  const summary = readJson(out, "summary.json");
   assert.deepEqual([summary.harness, summary.costReported, summary.overall.lsp.inputTokens, summary.overall.lsp.withoutTokens], ["Codex CLI", false, 22216, 0]);
   // Codex counts tokens only at the end of a turn, so a session of it cannot run out of them
   assert.deepEqual(Object.keys(summary.overall.lsp.endings), ["passed", "wrong-result", "does-not-compile", "time-limit", "error", "server-failed"]);
@@ -291,7 +287,7 @@ test("the isolation check of Codex reads its own view of a session's prompt befo
   const notes = join(tempDir(t), "started.jsonl");
   const check = (mode, more = {}) => {
     set({ FAKE_AGENT: mode, HOME: home, FAKE_AGENT_STARTED: notes, ...more });
-    return assertIsolated({ harness: HARNESSES.codex, agentCommand: [process.execPath, STAND_INS.codex], model: "stand-in", timeoutMs: 30000 });
+    return assertIsolated({ harness: HARNESSES.codex, agentCommand: [process.execPath, STAND_INS.codex], model: "stand-in", timeoutMs: 30000, workDir: tempDir(t) });
   };
   const sessions = () => (existsSync(notes) ? readFileSync(notes, "utf-8").trim().split("\n").length : 0);
   delete process.env.CODEX_HOME;
@@ -392,7 +388,7 @@ test("an Antigravity session of each arm solves its task as an agent of the chec
     for (const name of ["AGY_CLI_AUTO_COMPACT_OVERRIDE", "ANTIGRAVITY_GEMINI_DIR"]) assert.ok(!session.variables.includes(name), name);
   }
   for (const { args } of tasks) assert.deepEqual(args.slice(args.indexOf("--effort"), args.indexOf("--effort") + 2), ["--effort", "low"]);
-  assert.equal(JSON.parse(readFileSync(join(out, "run.json"), "utf-8")).agent, "Antigravity CLI 1.5.13");
+  assert.equal(readJson(out, "run.json").agent, "Antigravity CLI 1.5.13");
   assert.equal((await runNode(BENCH, ["report", "--out", out])).code, 0);
   const page = readFileSync(join(out, "report.html"), "utf-8");
   assert.match(page, /"API retries" is empty where Antigravity CLI does not say when it asks the API again\./);
@@ -478,7 +474,7 @@ test("the isolation check of Antigravity plants rules and reads the log of its s
   const set = withEnvironment(t);
   const check = (mode, more = {}) => {
     set({ FAKE_AGENT: mode, ...more });
-    return assertIsolated({ harness: HARNESSES.antigravity, agentCommand: [process.execPath, STAND_INS.antigravity], model: "stand-in", timeoutMs: 30000 });
+    return assertIsolated({ harness: HARNESSES.antigravity, agentCommand: [process.execPath, STAND_INS.antigravity], model: "stand-in", timeoutMs: 30000, workDir: tempDir(t) });
   };
   assert.equal(await check("idle", { FAKE_AGENT_VERSION: "1.5.13" }), "1.5.13");
   const places =
@@ -579,7 +575,7 @@ test("a Codex session that ran out of time before its turn ended has no tokens, 
   const [record] = Object.values(records());
   assert.deepEqual([record.failure, record.inputTokens, record.cacheReadInputTokens, record.outputTokens], ["time-limit", null, null, null]);
   assert.equal((await runNode(BENCH, ["report", "--out", out])).code, 0);
-  const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf-8"));
+  const summary = readJson(out, "summary.json");
   assert.deepEqual([summary.overall.baseline.withoutTokens, summary.overall.baseline.inputTokens], [1, null]);
 });
 
@@ -634,6 +630,8 @@ test("Antigravity counts the tokens of finished steps, and tells how a turn ende
 });
 
 test("an API's trouble is told by the status or the words of the harness, and the session's own failure is not", () => {
+  // Claude Code has more than one way to say that a request holds too much
+  for (const text of ["Prompt is too long", "input is too long for requested model", "input length and `max_tokens` exceed context limit: 199000 + 8192 > 200000"]) assert.match(text, TOO_MUCH);
   // A status in brackets behind a word, as Gemini's errors give it
   assert.equal(statusIn("RESOURCE_EXHAUSTED (429): You have exhausted your quota on this model."), 429);
   assert.equal(statusIn("exceeded retry limit, last status: 503 Service Unavailable"), 503);
