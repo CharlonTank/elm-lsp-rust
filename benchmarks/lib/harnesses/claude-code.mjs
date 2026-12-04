@@ -7,7 +7,7 @@ import { homedir } from "os";
 import { join, resolve } from "path";
 import { SERVER_NAME } from "../../../mcp-wrapper/harnesses.mjs";
 import { ARMS } from "../arms.mjs";
-import { agentNamer, EFFORTS, FORBIDDEN_GIT, LSP_PREFIX, namesOfPlaces, sessionEnvironment, tokens } from "../harness.mjs";
+import { countCalls, FORBIDDEN_GIT, LSP_PREFIX, namesOfPlaces, sessionEnvironment, tokens } from "../harness.mjs";
 
 // The same built-in tools for both arms, named when a session starts: what it reads, searches and edits files with
 export const BUILT_IN_TOOLS = ["Bash", "Read", "Edit", "Write", "Grep", "Glob"];
@@ -97,25 +97,14 @@ const isInit = (event) => event.type === "system" && event.subtype === "init";
 export function summarizeTranscript(events, given = BUILT_IN_TOOLS, arm) {
   const init = events.find(isInit);
   const result = events.find((event) => event.type === "result");
-  const toolCalls = {};
-  let replies = 0;
-  for (const event of events) {
-    if (event.type !== "assistant" || isOwnWords(event)) continue;
-    replies++;
-    for (const block of event.message?.content ?? []) {
-      if (block.type === "tool_use") {
-        toolCalls[block.name] = (toolCalls[block.name] ?? 0) + 1;
-      }
-    }
-  }
+  const isReply = (event) => event.type === "assistant" && !isOwnWords(event);
+  const replies = events.filter(isReply);
+  const calls = replies.flatMap((event) => event.message?.content ?? []).filter((block) => block.type === "tool_use").map((block) => block.name);
 
   // Claude Code 2.1.311 ends a session over its budget with is_error and the subtype "error_max_budget_usd".
   // Its other subtypes that begin with "error_" are not known to come with is_error, so those count on their own.
   const failed = result?.is_error === true || /^error_/.test(result?.subtype ?? "");
   const usage = result?.usage ?? {};
-  const lspCalls = Object.entries(toolCalls)
-    .filter(([name]) => name.startsWith(LSP_PREFIX))
-    .reduce((total, [, count]) => total + count, 0);
   return {
     finished: result !== undefined && !failed,
     stopReason: result?.subtype ?? "no result",
@@ -126,10 +115,10 @@ export function summarizeTranscript(events, given = BUILT_IN_TOOLS, arm) {
     // How often Claude Code had to ask the API again, which tells a session that waited from one that worked slowly
     apiRetries: events.filter(isRetry).length,
     // True when the session's last request was never answered: Claude Code asked again, and no word of the model followed
-    waitingForApi: events.findLastIndex(isRetry) > events.findLastIndex((event) => event.type === "assistant" && !isOwnWords(event)),
+    waitingForApi: events.findLastIndex(isRetry) > events.findLastIndex(isReply),
     // What Claude Code said about a session that ended on an error, as far as it said anything
     failureText: failed && typeof result.result === "string" && result.result !== "" ? result.result : null,
-    replies,
+    replies: replies.length,
     agentVersion: init?.claude_code_version ?? null,
     // The first event names the memory directories the session loads from. The
     // field is not part of Claude Code's documented output: without it, the
@@ -163,8 +152,8 @@ export function summarizeTranscript(events, given = BUILT_IN_TOOLS, arm) {
             output: usage.output_tokens,
           }
     ),
-    toolCalls,
-    lspCalls,
+    toolCalls: countCalls(calls),
+    lspCalls: calls.filter((name) => name.startsWith(LSP_PREFIX)).length,
   };
 }
 
@@ -188,21 +177,16 @@ export const claudeCode = {
   name: "Claude Code",
   executable: "claude",
   defaultModel: "claude-opus-5-5",
-  efforts: EFFORTS,
   reportsTurns: true,
   reportsRetries: true,
   tools: BUILT_IN_TOOLS,
   reportsCost: true,
   countsTokens: false,
   environment,
-  async start({ prompt, model, effort, arm, tools, maxBudgetUsd }) {
-    return { args: claudeArguments({ prompt, model, effort, arm, tools, maxBudgetUsd }), env: environment(effort), finish: () => null };
-  },
+  start: async (options) => ({ args: claudeArguments(options), env: environment(options.effort) }),
   describesSetup: isInit,
   read: (events, { arm, tools }) => summarizeTranscript(events, tools, arm),
   answer: (events) => events.find((event) => event.type === "result")?.result ?? "",
-  // Claude Code names its version in the first event of a session
-  agentName: agentNamer("Claude Code"),
   isolation: {
     planted: PLANTED,
     settings: "Claude Code setup",

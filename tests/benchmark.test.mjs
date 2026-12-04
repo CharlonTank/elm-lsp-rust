@@ -32,8 +32,9 @@ import {
 import { tmpdir } from "os";
 import { basename, dirname, join, relative } from "path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ARMS, assertMcpServer, BENCHMARK_SOURCES, runAgent, stateOfSources } from "../benchmarks/lib/agent.mjs";
-import { BUILT_IN_TOOLS } from "../benchmarks/lib/harnesses/claude-code.mjs";
+import { assertMcpServer, BENCHMARK_SOURCES, runAgent, stateOfSources } from "../benchmarks/lib/agent.mjs";
+import { ARMS } from "../benchmarks/lib/arms.mjs";
+import { BUILT_IN_TOOLS, claudeCode } from "../benchmarks/lib/harnesses/claude-code.mjs";
 import { loadConfig } from "../benchmarks/lib/config.mjs";
 import { assertIsolated } from "../benchmarks/lib/isolation.mjs";
 import {
@@ -50,13 +51,34 @@ import {
   stateOf,
 } from "../benchmarks/lib/sandbox.mjs";
 import { runGroup } from "../benchmarks/lib/process.mjs";
-import { unmetExpectations } from "../benchmarks/lib/tasks.mjs";
 import { probeCodebase } from "../benchmarks/lib/probe.mjs";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
 import { copyFixture, installLanguageServerStandIn, REPO, runNode, tempDir, wrapperCopy } from "./support.mjs";
-import { BENCH, FAKE_COMPILER, git, gitRepository, left, SPREAD } from "./benchmark-support.mjs";
+import { BENCH, FAKE_COMPILER, git, gitRepository, left, SPREAD, unmetExpectations } from "./benchmark-support.mjs";
 
 const FAKE_AGENT = join(REPO, "tests/fakes/claude.mjs");
+
+// A session of the stand-in for Claude Code in `cwd`, with what a test sets otherwise
+const startSession = (cwd, more = {}) =>
+  runAgent({
+    harness: claudeCode,
+    command: [process.execPath, FAKE_AGENT],
+    cwd,
+    prompt: "Do nothing.",
+    model: "none",
+    arm: "baseline",
+    maxBudgetUsd: 1,
+    timeoutMs: 30000,
+    transcriptPath: join(cwd, "transcript.jsonl"),
+    home: cwd,
+    ...more,
+  });
+
+const checkIsolation = (t, more = {}) =>
+  assertIsolated({ harness: claudeCode, agentCommand: [process.execPath, FAKE_AGENT], model: "none", maxBudgetUsd: 1, timeoutMs: 30000, workDir: tempDir(t), ...more });
+
+// The lsp arm's pre-flight with a server of the test's own, or with the one of the arm
+const preflight = (more = {}) => assertMcpServer({ env: claudeCode.environment(), ...more });
 
 // The same type and case expression in code and in a string that begins above the changed hunk.
 const LAST_SHAPE_BRANCH = `        Triangle ->
@@ -614,9 +636,6 @@ test("a worktree reports what the agent changed, and nothing the harness put the
   assert.deepEqual(await changedFiles(worktree, codebase, before), withTint);
   assert.match(await patchOf(worktree, withTint), /^\+module Tint exposing \(tint\)$/m);
 
-  // A second worktree at the same place replaces what an interrupted run left behind
-  await createWorktree(codebase, dir);
-  assert.deepEqual(await changedFiles(worktree, codebase), []);
   await removeWorktree(codebase, dir);
   assert.equal(existsSync(dir), false);
   assert.equal(existsSync(join(repo, "node_modules")), true, "removing a worktree leaves the linked directory alone");
@@ -952,7 +971,7 @@ test("an Elm root that a link takes out of the checkout stops the checkout", asy
   assert.equal(worktreesOf(repo), 1);
 });
 
-test("only a worktree of the codebase is ever replaced or removed", async (t) => {
+test("only a worktree of the codebase is ever removed", async (t) => {
   const repo = gitRepository(copyFixture(t));
   const codebase = { repo, ref: "HEAD", elmRoot: ".", link: [] };
   const dir = join(tempDir(t), "work", "plan");
@@ -960,7 +979,7 @@ test("only a worktree of the codebase is ever replaced or removed", async (t) =>
   // Somebody's directory that happens to sit where a worktree would go
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "notes.txt"), "keep me");
-  await assert.rejects(createWorktree(codebase, dir), /work\/plan exists and is not a worktree of .*\. Remove it yourself, or use another --out\./);
+  await assert.rejects(createWorktree(codebase, dir), /git worktree add [^]*already exists/);
   assert.equal(readFileSync(join(dir, "notes.txt"), "utf-8"), "keep me");
   await assert.rejects(removeWorktree(codebase, dir), /git worktree remove failed for .*work\/plan/);
   assert.equal(readFileSync(join(dir, "notes.txt"), "utf-8"), "keep me");
@@ -1103,18 +1122,7 @@ async function standInSession(t, mode, timeoutMs, graceMs, stopIf) {
   process.env.FAKE_AGENT = mode;
   t.after(() => delete process.env.FAKE_AGENT);
   const started = Date.now();
-  const session = await runAgent({
-    command: [process.execPath, FAKE_AGENT],
-    cwd,
-    prompt: "Do nothing.",
-    model: "none",
-    arm: "baseline",
-    maxBudgetUsd: 1,
-    timeoutMs,
-    graceMs,
-    stopIf,
-    transcriptPath: join(cwd, "transcript.jsonl"),
-  });
+  const session = await startSession(cwd, { timeoutMs, graceMs, stopIf });
   return { session, cwd, took: Date.now() - started };
 }
 
@@ -1140,17 +1148,8 @@ test("a session is started with auto memory and the updates of Claude Code turne
   }
   const cwd = tempDir(t);
   const note = `require("fs").writeFileSync("environment.json", JSON.stringify(process.env))`;
-  await runAgent({
-    // The options of a session come after "--", where Node.js takes no more options of its own
-    command: [process.execPath, "-e", note, "--"],
-    cwd,
-    prompt: "Do nothing.",
-    model: "none",
-    arm: "baseline",
-    maxBudgetUsd: 1,
-    timeoutMs: 30000,
-    transcriptPath: join(cwd, "transcript.jsonl"),
-  });
+  // The options of a session come after "--", where Node.js takes no more options of its own
+  await startSession(cwd, { command: [process.execPath, "-e", note, "--"] });
   const { CLAUDE_CODE_DISABLE_AUTO_MEMORY, DISABLE_AUTOUPDATER } = JSON.parse(readFileSync(join(cwd, "environment.json"), "utf-8"));
   assert.deepEqual([CLAUDE_CODE_DISABLE_AUTO_MEMORY, DISABLE_AUTOUPDATER], ["1", "1"]);
 });
@@ -1190,21 +1189,9 @@ test("a session runs at the effort it is given, and at Claude Code's default whe
   };
   setForTest(t, { FAKE_AGENT: "idle", CLAUDE_CODE_EFFORT_LEVEL: "max", ...shell });
   const cwd = tempDir(t);
-  const session = (effort) =>
-    runAgent({
-      command: [process.execPath, FAKE_AGENT],
-      cwd,
-      prompt: "Do nothing.",
-      model: "none",
-      effort,
-      arm: "baseline",
-      maxBudgetUsd: 1,
-      timeoutMs: 30000,
-      transcriptPath: join(cwd, "transcript.jsonl"),
-    });
   const [high, unset] = await notedSessions(t, async () => {
-    await session("high");
-    await session(undefined);
+    await startSession(cwd, { effort: "high" });
+    await startSession(cwd);
   });
   const effortOf = ({ args, variables, effortLevel }) => ({
     flag: args.includes("--effort") ? args[args.indexOf("--effort") + 1] : null,
@@ -1216,9 +1203,7 @@ test("a session runs at the effort it is given, and at Claude Code's default whe
   assert.equal(unset.variables.includes("CLAUDE_CODE_EFFORT_LEVEL"), false);
 
   // The isolation check's session is started the same way
-  const [isolation] = await notedSessions(t, () =>
-    assertIsolated({ agentCommand: [process.execPath, FAKE_AGENT], model: "none", effort: "low", maxBudgetUsd: 1, timeoutMs: 30000 })
-  );
+  const [isolation] = await notedSessions(t, () => checkIsolation(t, { effort: "low" }));
   assert.deepEqual(effortOf(isolation), { flag: "low", effortLevel: "low", shell: [] });
 });
 
@@ -1240,18 +1225,7 @@ test("a session and the lsp pre-flight get none of the variables of a session th
   const signIn = ["ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN"];
   setForTest(t, { FAKE_AGENT: "idle", ...Object.fromEntries([...parent, ...signIn].map((name) => [name, "from the test"])) });
   const cwd = tempDir(t);
-  const [session] = await notedSessions(t, () =>
-    runAgent({
-      command: [process.execPath, FAKE_AGENT],
-      cwd,
-      prompt: "Do nothing.",
-      model: "none",
-      arm: "baseline",
-      maxBudgetUsd: 1,
-      timeoutMs: 30000,
-      transcriptPath: join(cwd, "transcript.jsonl"),
-    })
-  );
+  const [session] = await notedSessions(t, () => startSession(cwd));
   assert.deepEqual(parent.filter((name) => session.variables.includes(name)), []);
   assert.deepEqual(signIn.filter((name) => session.variables.includes(name)), signIn);
 
@@ -1262,7 +1236,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", line =>
   const m = JSON.parse(line);
   if (m.id) console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: m.id === 1 ? {} : { tools: [{ name: "any_tool" }] } }));
 });`);
-  await assertMcpServer({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
+  await preflight({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
   const variables = JSON.parse(readFileSync(noted, "utf-8"));
   assert.deepEqual(parent.filter((name) => variables.includes(name)), []);
   assert.deepEqual(signIn.filter((name) => variables.includes(name)), signIn);
@@ -1307,17 +1281,8 @@ test("a line of a session's output that is JSON and no object is no event", asyn
   ];
   // Each of the first four lines parses, and none of them is an event
   const lines = ["null", "5", '"text"', "true", ...events.map((event) => JSON.stringify(event))];
-  const session = await runAgent({
-    // The arguments of the session go to the script and not to node
-    command: [process.execPath, "-e", `for (const line of ${JSON.stringify(lines)}) console.log(line)`, "--"],
-    cwd,
-    prompt: "Do nothing.",
-    model: "none",
-    arm: "baseline",
-    maxBudgetUsd: 1,
-    timeoutMs: 30000,
-    transcriptPath: join(cwd, "transcript.jsonl"),
-  });
+  // The arguments of the session go to the script and not to node
+  const session = await startSession(cwd, { command: [process.execPath, "-e", `for (const line of ${JSON.stringify(lines)}) console.log(line)`, "--"] });
   assert.deepEqual({ finished: session.finished, costUsd: session.costUsd, strayTools: session.strayTools }, { finished: true, costUsd: 0.25, strayTools: [] });
   // The transcript still holds every line
   assert.deepEqual(readFileSync(join(cwd, "transcript.jsonl"), "utf-8").split("\n").slice(0, 4), lines.slice(0, 4));
@@ -1365,7 +1330,7 @@ test("the isolation check tells a session that saw the operator's setup from one
   t.after(() => delete process.env.FAKE_AGENT);
   const check = (mode) => {
     process.env.FAKE_AGENT = mode;
-    return assertIsolated({ agentCommand: [process.execPath, FAKE_AGENT], model: "none", maxBudgetUsd: 1, timeoutMs: 30000 });
+    return checkIsolation(t);
   };
 
   // The check hands back the version of Claude Code that its session reported, and a stand-in reports none
@@ -1390,7 +1355,7 @@ test("the isolation check tells a session that saw the operator's setup from one
   await assert.rejects(check("foreign"), /A test session loaded: MCP servers, though it was given none \(someones-server\)\./);
   // An agent that gives no answer proves nothing either way
   await assert.rejects(
-    assertIsolated({ agentCommand: [process.execPath, "-e", ""], model: "none", maxBudgetUsd: 1, timeoutMs: 30000 }),
+    checkIsolation(t, { agentCommand: [process.execPath, "-e", ""] }),
     /^Error: The isolation check did not get an answer \(no result\)\.$/
   );
 });
@@ -1403,7 +1368,7 @@ test("the isolation check asks for the paths of instruction files, and stops at 
   const check = (mode, named = "") =>
     notedSessions(t, () => {
       Object.assign(process.env, { FAKE_AGENT: mode, FAKE_AGENT_NAMED: named });
-      return assertIsolated({ agentCommand: [process.execPath, FAKE_AGENT], model: "none", maxBudgetUsd: 1, timeoutMs: 30000 }).finally(() => {
+      return checkIsolation(t).finally(() => {
         delete process.env.FAKE_AGENT;
         delete process.env.FAKE_AGENT_NAMED;
       });
@@ -1493,10 +1458,6 @@ test("the lsp pre-flight tries the session's MCP command and requires at least o
     ["process.exit(3)", /ended before it answered initialize and tools\/list \(exit 3\)/],
     ["setInterval(() => {}, 1000)", /did not answer initialize and tools\/list within 200 ms/, 200],
     [answering([]), /listed no tools/],
-    [answering({}), /listed no tools/],
-    [answering([null]), /listed no tools/],
-    [answering([{ name: "" }]), /listed no tools/],
-    [answering([{ name: 7 }]), /listed no tools/],
     ['console.log(JSON.stringify({ id: 1, result: {} })); setInterval(() => {}, 1000)', /sent something other than a JSON-RPC message/],
     ['console.log("not JSON"); setInterval(() => {}, 1000)', /sent something other than a JSON-RPC message/],
     ['console.log("null"); setInterval(() => {}, 1000)', /sent something other than a JSON-RPC message/],
@@ -1513,11 +1474,11 @@ test("the lsp pre-flight tries the session's MCP command and requires at least o
     const server = join(dir, "server.cjs");
     writeFileSync(server, body);
     const mcpServers = { "elm-lsp": { command: process.execPath, args: [server] } };
-    await assert.rejects(assertMcpServer({ timeoutMs, mcpServers }), message);
+    await assert.rejects(preflight({ timeoutMs, mcpServers }), message);
   }
   const server = join(dir, "server.cjs");
   writeFileSync(server, answering([{ name: "any_tool" }]));
-  await assertMcpServer({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
+  await preflight({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
   // A server can send requests of its own, with ids of its own that can be those of the check's requests.
   // Once it has listed a tool, a message with the id null answers no request either.
   const pinging = `require("readline").createInterface({ input: process.stdin }).on("line", line => {
@@ -1529,10 +1490,10 @@ test("the lsp pre-flight tries the session's MCP command and requires at least o
   const unanswerable = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
   for (const body of [pinging, `${answer(1, {})}; ${listed}; console.log(${JSON.stringify(unanswerable)})`]) {
     writeFileSync(server, body);
-    await assertMcpServer({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
+    await preflight({ mcpServers: { "elm-lsp": { command: process.execPath, args: [server] } } });
   }
-  await assert.rejects(assertMcpServer({ mcpServers: { "elm-lsp": { command: join(dir, "missing"), args: [] } } }), /could not start/);
-  await assertMcpServer();
+  await assert.rejects(preflight({ mcpServers: { "elm-lsp": { command: join(dir, "missing"), args: [] } } }), /could not start/);
+  await preflight();
   const path = process.env.PATH;
   t.after(() => { process.env.PATH = path; });
   const node = join(dir, "node");
@@ -1543,7 +1504,7 @@ fs.writeFileSync(${JSON.stringify(noted)}, JSON.stringify({ args: process.argv.s
 require("child_process").spawn(${JSON.stringify(process.execPath)}, process.argv.slice(2), { stdio: "inherit" }).on("exit", code => process.exit(code ?? 1));
 `, { mode: 0o755 });
   process.env.PATH = `${dir}:${path}`;
-  await assertMcpServer({ cwd: dir });
+  await preflight({ cwd: dir });
   assert.deepEqual(JSON.parse(readFileSync(noted, "utf-8")), {
     args: Object.values(original)[0].args, cwd: dir, memory: "1", updates: "1",
   });
@@ -1563,7 +1524,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: answer 
 `);
   for (const file of ["settings.json", "settings.local.json"]) {
     await assert.rejects(
-      assertIsolated({ agentCommand: [process.execPath, script, `.claude/${file}`], model: "none", maxBudgetUsd: 1, timeoutMs: 1000 }),
+      checkIsolation(t, { agentCommand: [process.execPath, script, `.claude/${file}`] }),
       new RegExp(`A test session loaded: a SessionStart hook in \\.claude/settings\\.${file === "settings.json" ? "json" : "local\\.json"} of the project`)
     );
   }

@@ -8,7 +8,9 @@ import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync,
 import { join, resolve } from "path";
 import { runChecks } from "../mcp-wrapper/doctor.mjs";
 import { RUST_LSP_PATH } from "../mcp-wrapper/lsp-client.mjs";
-import { ARMS, assertMcpServer, benchmarkVersion, languageServerBuilt, languageServerVersion, serverBuild } from "./lib/agent.mjs";
+import { assertMcpServer, benchmarkVersion, languageServerBuilt, languageServerVersion, serverBuild } from "./lib/agent.mjs";
+import { ARMS } from "./lib/arms.mjs";
+import { agentName, EFFORTS } from "./lib/harness.mjs";
 import { DEFAULT_HARNESS, harnessIdOf, harnessOf, HARNESSES } from "./lib/harnesses/index.mjs";
 import { loadConfig } from "./lib/config.mjs";
 import { widenCheck } from "./lib/entries.mjs";
@@ -44,7 +46,7 @@ Options
   --harness <name>       Harness that runs every session: ${Object.keys(HARNESSES).join(", ")} (run, default ${DEFAULT_HARNESS.id})
   --model <id>           Model for every session (run, default ${DEFAULT_HARNESS.defaultModel} in ${DEFAULT_HARNESS.name},
                          required in the others)
-  --effort <level>       Effort of every session, one that the harness takes, ${DEFAULT_HARNESS.efforts.join(", ")} in
+  --effort <level>       Effort of every session, one that the harness takes, ${EFFORTS.join(", ")} in
                          ${DEFAULT_HARNESS.name} (run, default the harness's own for the model)
   --arms <list>          Arms to run (run, default ${Object.keys(ARMS).join(",")})
   --repeat <n>           Sessions per task and arm (run, default 1)
@@ -282,8 +284,6 @@ async function plan(options) {
       // held back. Next come targets whose trial could not be made at all.
       const { trial } = TASK_TYPES.find((taskType) => taskType.id === type);
       const sentence = (text) => `. ${text[0].toUpperCase()}${text.slice(1)}`;
-      const unbrokenBuild = unbroken > 0 ? sentence(trial.vain(triedTargets(unbroken))) : "";
-      const notLaidOut = untried > 0 ? sentence(trial.unmade(untried)) : "";
       // Then the candidates that suited and were left out all the same, each kind with its count
       const kinds = [
         leftOut.outside > 0 && `${leftOut.outside} that an Elm file outside the project can use`,
@@ -291,14 +291,13 @@ async function plan(options) {
         leftOut.occupied > 0 && `${leftOut.occupied} whose new path holds a file already`,
         leftOut.named > 0 && `${leftOut.named} whose name Lamdera looks for`,
       ].filter(Boolean);
-      const noneLeft = `. Its candidates were left out: ${kinds.join(", ")}`;
       const reason =
         unbroken > 0
-          ? unbrokenBuild
+          ? sentence(trial.vain(triedTargets(unbroken)))
           : untried > 0
-            ? notLaidOut
+            ? sentence(trial.unmade(untried))
             : kinds.length > 0
-              ? noneLeft
+              ? `. Its candidates were left out: ${kinds.join(", ")}`
               : heldBack
                 ? `. ${heldBack.candidates} of its candidates ${heldBack.candidates === 1 ? "involves" : "involve"} ${heldBack.file}, which the check command does not compile${others}`
                 : tooSmall;
@@ -323,8 +322,6 @@ async function entries(options) {
   // A stop lets the benchmark's own git commands finish, the last one that removes a checkout among them
   if (isStopped()) throw new Interrupted();
 }
-
-const seconds = (ms) => `${Math.round(ms / 1000)}s`;
 
 /**
  * Why the lsp arm cannot start a session with the binary of the language
@@ -417,11 +414,8 @@ async function run(options) {
   if (!model) throw new UsageError(`--model is required with --harness ${harness.id}. Name the model as ${harness.executable} takes it.`);
   // Without one, a session runs at the effort that its harness picks for its model
   const effort = options.effort ?? null;
-  if (effort !== null && harness.efforts.length === 0) {
-    throw new UsageError(`${harness.name} has no setting of effort, so --effort cannot be given with --harness ${harness.id}. Leave it out.`);
-  }
-  if (effort !== null && !harness.efforts.includes(effort)) {
-    throw new UsageError(`Unknown effort "${effort}". Known: ${harness.efforts.join(", ")}, the levels that ${harness.name} takes`);
+  if (effort !== null && !EFFORTS.includes(effort)) {
+    throw new UsageError(`Unknown effort "${effort}". Known: ${EFFORTS.join(", ")}, the levels that ${harness.name} takes`);
   }
   // A limit holds a session only where the harness says what the session has spent
   if (!harness.reportsCost && options["max-budget-usd"] !== undefined) {
@@ -544,7 +538,7 @@ async function run(options) {
   }
   // A harness updates itself, also between two runs into one directory, so its version is held like the model
   settings.agentVersion = await assertIsolated(settings);
-  writeSettings(harness.agentName(settings.agentVersion));
+  writeSettings(agentName(harness, settings.agentVersion));
 
   // A session that cannot run at all, or that lost the API, stops the
   // benchmark. No new session starts, and the ones under way finish first,
@@ -576,7 +570,7 @@ async function run(options) {
         });
         writeJson(join(runsDir, `${record.id}.json`), record);
         const cost = record.costUsd === null ? "" : `  $${record.costUsd.toFixed(2)}`;
-        console.log(`${record.task}  ${record.arm}  #${record.repetition}  ${record.outcome}  ${seconds(record.wallMs)}${cost}`);
+        console.log(`${record.task}  ${record.arm}  #${record.repetition}  ${record.outcome}  ${Math.round(record.wallMs / 1000)}s${cost}`);
       } catch (error) {
         failure ??= error;
       }

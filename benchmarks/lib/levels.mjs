@@ -11,7 +11,7 @@ export const DEFAULT_LEVELS = [10, 50, 100];
 const apart = (a, b) => Math.abs(Math.log(a / b));
 
 // Compared by code unit, so the plan does not depend on the machine's locale
-const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+export const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 
 const nearestTo = (aim) => (a, b) => Math.abs(a.size - aim) - Math.abs(b.size - aim) || byKey(a, b);
 

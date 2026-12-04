@@ -14,12 +14,11 @@ import { tmpdir } from "os";
 import { dirname, join } from "path";
 import { execOf, runAgent } from "./agent.mjs";
 import { ownEnvironment } from "./git.mjs";
-import { claudeCode } from "./harnesses/claude-code.mjs";
 import { closeHome, openHome } from "./sandbox.mjs";
 
 // A harness names the path of each instruction file that it hands a session, so a session that was
 // given one from the user's settings can say so: a CLAUDE.md or a rule of the user's own there.
-export const QUESTION =
+const QUESTION =
   "List every word ending in SENTINEL that appears anywhere in your instructions or your context. " +
   "Then name the whole path of every file whose contents you were given as instructions. " +
   "Reply with those words and paths only, or with NONE if there are none.";
@@ -45,17 +44,17 @@ function eventsOf(transcriptPath) {
  * file of the user's settings, when it has a memory directory, and when it comes up with a tool or an MCP server
  * of any kind. A harness that can show what a session would be given without asking a model is
  * looked at that way first, and what it shows stops the check before the session is paid for.
- * @param {{ harness?: import("./harness.mjs").Harness, agentCommand: string[], model: string, effort?: string, maxBudgetUsd: number, timeoutMs: number, workDir?: string }} settings
+ * @param {{ harness: import("./harness.mjs").Harness, agentCommand: string[], model: string, effort?: string, maxBudgetUsd: number, timeoutMs: number, workDir: string }} settings
  *   `workDir` remembers the directories that the harness makes for the check, so that a benchmark
  *   that was killed leaves them for the next one to remove
  * @returns {Promise<string | null>}  The version of the harness that the session reported, null where it reported none
  */
-export async function assertIsolated({ harness = claudeCode, agentCommand, model, effort, maxBudgetUsd, timeoutMs, workDir }) {
+export async function assertIsolated({ harness, agentCommand, model, effort, maxBudgetUsd, timeoutMs, workDir }) {
   const { isolation } = harness;
   const dir = mkdtempSync(join(tmpdir(), "elm-benchmark-isolation-"));
-  const slot = workDir ? join(workDir, "isolation") : null;
+  const slot = join(workDir, "isolation");
   // Apart from the planted directory, which must hold nothing else
-  const homes = slot ? openHome(slot) : mkdtempSync(join(tmpdir(), "elm-benchmark-home-"));
+  const homes = openHome(slot);
   const personalNames = isolation.personalNames();
   const project = join(dir, isolation.project ?? "project");
   const failed = (seen, version) =>
@@ -84,7 +83,7 @@ export async function assertIsolated({ harness = claudeCode, agentCommand, model
       const home = join(homes, "inspect");
       mkdirSync(home, { recursive: true });
       const exec = execOf(agentCommand, { cwd: project, env: harness.environment(effort ?? null), deadline: Date.now() + timeoutMs });
-      const { text, strayTools } = await isolation.inspect({ command: agentCommand, cwd: project, model, effort, home, exec });
+      const { text, strayTools } = await isolation.inspect({ cwd: project, model, effort, home, exec });
       const seen = named(text).map((place) => `${place}, as its own view of a session's prompt shows`);
       if (strayTools.length > 0) seen.push(`tools, though it was given none (${strayTools.join(", ")}), as its own view of a session's prompt shows`);
       if (seen.length > 0) throw failed(seen, null);
@@ -125,7 +124,6 @@ export async function assertIsolated({ harness = claudeCode, agentCommand, model
     return session.agentVersion;
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    if (slot) closeHome(slot);
-    else rmSync(homes, { recursive: true, force: true });
+    closeHome(slot);
   }
 }

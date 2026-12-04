@@ -6,7 +6,7 @@ import { rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { runAgent } from "./agent.mjs";
 import { scanProject } from "./elm-source.mjs";
-import { resumesAt, TOO_MUCH } from "./harness.mjs";
+import { agentName, resumesAt, TOO_MUCH } from "./harness.mjs";
 import { Interrupted, isStopped } from "./process.mjs";
 import { problem } from "./problems.mjs";
 import {
@@ -26,7 +26,7 @@ import {
   stateOf,
   takeAway,
 } from "./sandbox.mjs";
-import { unmetProblems } from "./tasks.mjs";
+import { listed, unmetProblems } from "./tasks.mjs";
 
 /**
  * How a run ended, from best to worst:
@@ -83,7 +83,7 @@ function wrongSetup(harness, arm, agent, version, ended = false) {
   // A harness can update itself while a run is under way, and another version is another agent. A session
   // that has not come to its first event has reported nothing yet.
   if (version !== undefined && agent.memoryOff !== null && agent.agentVersion !== version) {
-    return `it ran in ${harness.agentName(agent.agentVersion)}, and this run began with ${harness.agentName(version)}`;
+    return `it ran in ${agentName(harness, agent.agentVersion)}, and this run began with ${agentName(harness, version)}`;
   }
   if (arm !== "lsp" && agent.lspStatus !== null && agent.lspStatus !== "absent") return "it had the language server";
   if (agent.strayTools?.length > 0) return `it had tools that its arm is not given: ${agent.strayTools.join(", ")}`;
@@ -132,11 +132,10 @@ export async function judge(worktree, codebase, task, before) {
       originals: await originalsOf(worktree, changed, before),
       committed: await committedFiles(worktree),
     };
-    // One expectation at a time, so that each problem keeps the kind of the expectation it says does not hold
-    const unmet = task.expect.flatMap((expectation) => unmetProblems(realRootOf(worktree), [expectation], left).map((found) => ({ expectation: expectation.kind, found })));
+    const unmet = unmetProblems(realRootOf(worktree), task.expect, left);
     const found = [
       ...(after.ok ? [] : [{ text: after.problem, kind: after.kind }]),
-      ...unmet.map(({ found }) => found),
+      ...unmet,
       // Its changes are judged all the same, since they are compared with the commit the session started from
       ...((await isOnItsCommit(worktree)) ? [] : [problem("commit")]),
     ];
@@ -174,7 +173,7 @@ export async function executeRun({ task, codebase, arm, repetition, options, aft
     // What of the commit the harness hands every session whatever it is started with goes before the check
     // or the session sees the checkout, in both arms alike
     const handed = harness.handedOn?.(worktree.elmRoot, worktree.dir) ?? [];
-    const named = handed.length > 1 ? `${handed.slice(0, -1).join(", ")} and ${handed.at(-1)}` : handed[0];
+    const named = listed(handed);
     if (handed.length > 0) {
       const refused = await takeAway(worktree, handed);
       if (refused) {

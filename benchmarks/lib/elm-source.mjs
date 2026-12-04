@@ -26,7 +26,6 @@ const MODULE_NAME = `${UPPER_NAME}(?:\\.${UPPER_NAME})*`;
 // The head of a declaration: its first word in column 0, and its name behind any space, also on
 // a line below. The colon of a type annotation can stand on a line below the name as well.
 const MODULE_LINE = new RegExp(`^(?:port\\s+|effect\\s+)?module\\s+(${MODULE_NAME})`, "mu");
-const IMPORT_LINE = new RegExp(`^import\\s+(${MODULE_NAME})`, "gmu");
 const IMPORT_HEAD = new RegExp(`^import\\s+(${MODULE_NAME})`, "u");
 const ANNOTATION = new RegExp(`^(${LOWER_NAME})\\s*:`, "gmu");
 const TYPE_HEAD = new RegExp(`^type\\s+(alias\\s+)?(${UPPER_NAME})`, "u");
@@ -406,7 +405,7 @@ export function scanSource(file, text) {
     module,
     text,
     code,
-    imports: [...code.matchAll(IMPORT_LINE)].map((match) => match[1]),
+    imports: [...imported.keys()],
     imported,
     codeWithoutImports: code.replace(/^import\b[^\n]*(?:\n(?!\S)[^\n]*)*/gm, ""),
     functions,

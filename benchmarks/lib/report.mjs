@@ -177,26 +177,24 @@ const toolOf = (name) => (name.startsWith(LSP_PREFIX) ? SERVER_TOOLS : name);
 // A session called the server where the server answered a call. A call that the harness reports as failed was only tried.
 const calledServer = (record) => record.lspCalls > 0;
 
-// The calls of a group of sessions to each tool, the server's as one, in the order of `tools`
-function toolCallsOf(records, tools) {
-  const calls = Object.fromEntries(tools.map((tool) => [tool, 0]));
+// How often a group of sessions called each tool, by the name that `named` gives it
+function callsBy(records, named) {
+  const calls = {};
   for (const record of records) {
-    for (const [name, count] of Object.entries(record.toolCalls)) calls[toolOf(name)] += count;
+    for (const [name, count] of Object.entries(record.toolCalls)) calls[named(name)] = (calls[named(name)] ?? 0) + count;
   }
-  return tools.map((tool) => ({ tool, calls: calls[tool], perSession: records.length === 0 ? null : calls[tool] / records.length }));
+  return calls;
 }
 
 // What the sessions of each arm did, in means and medians per session
 function activityOf(records, armIds) {
   // The server first, then the harness's own tools by how often the run called them
-  const totals = {};
-  for (const record of records) {
-    for (const [name, count] of Object.entries(record.toolCalls)) totals[toolOf(name)] = (totals[toolOf(name)] ?? 0) + count;
-  }
+  const totals = callsBy(records, toolOf);
   const tools = [SERVER_TOOLS, ...Object.keys(totals).filter((tool) => tool !== SERVER_TOOLS).sort((a, b) => totals[b] - totals[a] || byName(a, b))];
   return Object.fromEntries(
     armIds.map((arm) => {
       const ofArm = records.filter((record) => record.arm === arm);
+      const calls = callsBy(ofArm, toolOf);
       return [
         arm,
         {
@@ -207,7 +205,7 @@ function activityOf(records, armIds) {
           // Ended before their harness counted their tokens, and so in no figure of tokens. A record of a run made
           // before records held tokens has none of the field, and is no such session.
           withoutTokens: ofArm.filter((record) => record.outputTokens === null).length,
-          tools: toolCallsOf(ofArm, tools),
+          tools: tools.map((tool) => ({ tool, calls: calls[tool] ?? 0, perSession: ofArm.length === 0 ? null : (calls[tool] ?? 0) / ofArm.length })),
         },
       ];
     })
@@ -219,12 +217,6 @@ function serverUseOf(records) {
   const ofArm = records.filter((record) => record.arm === "lsp");
   const [called, notCalled] = [ofArm.filter(calledServer), ofArm.filter((record) => !calledServer(record))];
   const solved = (group) => group.filter(isSolved).length;
-  const calls = {};
-  for (const record of ofArm) {
-    for (const [name, count] of Object.entries(record.toolCalls)) {
-      if (name.startsWith(LSP_PREFIX)) calls[name.slice(LSP_PREFIX.length)] = (calls[name.slice(LSP_PREFIX.length)] ?? 0) + count;
-    }
-  }
   return {
     sessions: ofArm.length,
     called: called.length,
@@ -238,9 +230,10 @@ function serverUseOf(records) {
       const ofType = ofArm.filter((record) => record.type === type.id);
       return { id: type.id, sessions: ofType.length, called: ofType.filter(calledServer).length };
     }),
-    tools: Object.entries(calls)
+    tools: Object.entries(callsBy(ofArm, (name) => name))
+      .filter(([name]) => name.startsWith(LSP_PREFIX))
       .sort(([a, one], [b, other]) => other - one || byName(a, b))
-      .map(([tool, count]) => ({ tool, calls: count })),
+      .map(([name, count]) => ({ tool: name.slice(LSP_PREFIX.length), calls: count })),
   };
 }
 
@@ -392,6 +385,13 @@ const MISSING = "n/a";
 
 // "1 session", "2 sessions"
 const count = (number, noun) => plural(number, noun, `${noun}s`);
+
+// How many sessions of each arm `left` counts, as a note names those left out of a median. Empty where it counts none.
+const leftOut = (arms, left) =>
+  arms
+    .filter((arm) => left(arm.id) > 0)
+    .map((arm) => `${count(left(arm.id), "session")} ${arm.title.toLowerCase()}`)
+    .join(", ");
 
 export const FORMAT = {
   solved: (group) => `${group.solved} of ${group.sessions}`,
@@ -676,20 +676,16 @@ function taskChart(summary) {
   }).join("");
 
   // A session that had to be killed reports no cost, and it is likely the arm's most expensive one
-  const costless = arms
-    .filter((arm) => summary.overall[arm.id].withoutCost > 0)
-    .map((arm) => `${count(summary.overall[arm.id].withoutCost, "session")} ${arm.title.toLowerCase()}`);
+  const costless = leftOut(arms, (arm) => summary.overall[arm].withoutCost);
   // And one that the harness counts only at the end of a turn has no tokens either, when it did not get there
-  const tokenless = arms
-    .filter((arm) => summary.overall[arm.id].withoutTokens > 0)
-    .map((arm) => `${count(summary.overall[arm.id].withoutTokens, "session")} ${arm.title.toLowerCase()}`);
+  const tokenless = leftOut(arms, (arm) => summary.overall[arm].withoutTokens);
   const caption =
     "Each kind of task across all codebases. Medians include the sessions that did not solve their task." +
     (!summary.costReported
       ? ` ${summary.harness} reports no cost, so the page shows tokens in its place.` +
-        (tokenless.length > 0 ? ` Ended before ${summary.harness} counted their tokens, and left out of the token medians: ${tokenless.join(", ")}.` : "")
-      : costless.length > 0
-        ? ` Ended without reporting a cost, and left out of the cost medians: ${costless.join(", ")}.`
+        (tokenless ? ` Ended before ${summary.harness} counted their tokens, and left out of the token medians: ${tokenless}.` : "")
+      : costless
+        ? ` Ended without reporting a cost, and left out of the cost medians: ${costless}.`
         : "");
   return (
     `<figure class="card chart"><h2>By kind of task</h2><figcaption>${caption}</figcaption>` +
@@ -973,12 +969,10 @@ export function toolTables(summary, { short = false } = {}) {
     activity[arms[0].id].tools.map(({ tool }, at) => [tool, ...arms.flatMap((arm) => [String(activity[arm.id].tools[at].calls), FORMAT.mean(activity[arm.id].tools[at].perSession)])])
   );
   const tools = `<h3>Tool calls by tool, all of the server's as one</h3>${byTool}`;
-  const tokenless = arms.filter((arm) => activity[arm.id].withoutTokens > 0).map((arm) => `${count(activity[arm.id].withoutTokens, "session")} ${arm.title.toLowerCase()}`);
-  const note = tokenless.length === 0 ? "" : `<p class="note">${escapeHtml(`Ended before ${summary.harness} counted their tokens, and left out of the output tokens: ${tokenless.join(", ")}.`)}</p>`;
+  const tokenless = leftOut(arms, (arm) => activity[arm].withoutTokens);
+  const note = tokenless && `<p class="note">${escapeHtml(`Ended before ${summary.harness} counted their tokens, and left out of the output tokens: ${tokenless}.`)}</p>`;
   return short ? tools : `<h3>Per session</h3>${perSession}${note}${tools}`;
 }
-
-const typeTitle = (id) => TASK_TYPES.find((type) => type.id === id)?.title ?? id;
 
 /**
  * How the sessions with the server used it, overall and by kind of task, and
@@ -997,7 +991,7 @@ export function serverUseTables(summary, { short = false } = {}) {
       : "");
   const byType = tableOf(
     ["Kind of task", "Sessions", "Called the server"],
-    use.taskTypes.map(({ id, sessions, called }) => [typeTitle(id), String(sessions), String(called)])
+    use.taskTypes.map(({ id, sessions, called }) => [TASK_TYPES.find((type) => type.id === id).title, String(sessions), String(called)])
   );
   const tried = use.tools.reduce((total, { calls }) => total + calls, 0);
   // A harness can count a call that it reports as failed, which is no answer of the server

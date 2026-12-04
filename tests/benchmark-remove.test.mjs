@@ -12,9 +12,9 @@ import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { scanSource } from "../benchmarks/lib/elm-source.mjs";
 import { removedFrom, withoutTodoMessages } from "../benchmarks/lib/remove.mjs";
-import { TASK_TYPES, unmetExpectations } from "../benchmarks/lib/tasks.mjs";
+import { TASK_TYPES } from "../benchmarks/lib/tasks.mjs";
 import { tempDir } from "./support.mjs";
-import { left } from "./benchmark-support.mjs";
+import { left, unmetExpectations } from "./benchmark-support.mjs";
 
 const taskType = (id) => TASK_TYPES.find((type) => type.id === id);
 

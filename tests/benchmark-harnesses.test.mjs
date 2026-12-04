@@ -291,7 +291,7 @@ test("the isolation check of Codex reads its own view of a session's prompt befo
   const notes = join(tempDir(t), "started.jsonl");
   const check = (mode, more = {}) => {
     set({ FAKE_AGENT: mode, HOME: home, FAKE_AGENT_STARTED: notes, ...more });
-    return assertIsolated({ harness: HARNESSES.codex, agentCommand: [process.execPath, STAND_INS.codex], model: "stand-in", timeoutMs: 30000 });
+    return assertIsolated({ harness: HARNESSES.codex, agentCommand: [process.execPath, STAND_INS.codex], model: "stand-in", timeoutMs: 30000, workDir: tempDir(t) });
   };
   const sessions = () => (existsSync(notes) ? readFileSync(notes, "utf-8").trim().split("\n").length : 0);
   delete process.env.CODEX_HOME;
@@ -478,7 +478,7 @@ test("the isolation check of Antigravity plants rules and reads the log of its s
   const set = withEnvironment(t);
   const check = (mode, more = {}) => {
     set({ FAKE_AGENT: mode, ...more });
-    return assertIsolated({ harness: HARNESSES.antigravity, agentCommand: [process.execPath, STAND_INS.antigravity], model: "stand-in", timeoutMs: 30000 });
+    return assertIsolated({ harness: HARNESSES.antigravity, agentCommand: [process.execPath, STAND_INS.antigravity], model: "stand-in", timeoutMs: 30000, workDir: tempDir(t) });
   };
   assert.equal(await check("idle", { FAKE_AGENT_VERSION: "1.5.13" }), "1.5.13");
   const places =

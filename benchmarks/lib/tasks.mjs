@@ -63,7 +63,7 @@ const LEAVE_THE_REST = "Leave every other function, variable and import as it is
  * @property {string} id
  * @property {string} title
  * @property {(project: import("./elm-source.mjs").ElmFile[], entries: string[]) => Target[]} candidates
- * @property {(target: Target, check: string, project?: { exposed?: string[] }) => { prompt: string, expect: object[], facts: object }} build
+ * @property {(target: Target, check: string, project?: { exposed?: string[] }) => { prompt: string, expect: object[] }} build
  *   `project.exposed` has the modules that elm.json lists as exposed, where the project is a package
  * @property {Trial} [trial]
  *
@@ -124,7 +124,7 @@ function functionCandidates(project, shared) {
   return candidates;
 }
 
-function buildFunctionRename({ file, module, name, mayChange, namesakes, fields, size }, check) {
+function buildFunctionRename({ file, module, name, mayChange, namesakes, fields }, check) {
   const newName = name + SUFFIX;
   const asides = [
     "",
@@ -145,9 +145,21 @@ function buildFunctionRename({ file, module, name, mayChange, namesakes, fields,
       { kind: "changes-only-in", files: mayChange },
       { kind: "only-elm-files" },
     ],
-    facts: { filesUsingIt: size, namesakes: namesakes.length },
   };
 }
+
+// The trial of removing a variant of a type or a field of an alias: renamed wherever the plan reads a use of it, and then removed
+const trialOfRemoval = (of, owner) => ({
+  edits: (target, read) => removalTrial({ of, ...target }, read, target[of] + SUFFIX),
+  compiles: true,
+  what: (target, index) =>
+    index === 0
+      ? `with the ${of} ${target[of]} of the ${owner} ${target[owner]} in ${target.file} renamed wherever the plan reads a use of it`
+      : `with the ${of} ${target[of]} removed from the ${owner} ${target[owner]} in ${target.file}`,
+  question: "whether the project compiles with the change",
+  vain: (tried) => `the project did not compile once the plan had removed the ${of} of ${tried}, or renamed it wherever the plan reads a use of it`,
+  unmade: (count) => `the plan could not make the removal of ${count === 1 ? "the one target" : `any of the ${count} targets`}`,
+});
 
 /** @type {TaskType[]} */
 export const TASK_TYPES = [
@@ -200,7 +212,7 @@ export const TASK_TYPES = [
       }
       return candidates;
     },
-    build({ file, type, variant, mayChange, namesakes, types, size }, check) {
+    build({ file, type, variant, mayChange, namesakes, types }, check) {
       const newVariant = variant + SUFFIX;
       const aside =
         namesakes.length > 0
@@ -219,7 +231,6 @@ export const TASK_TYPES = [
           { kind: "changes-only-in", files: mayChange },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size, namesakes: namesakes.length },
       };
     },
   },
@@ -262,7 +273,7 @@ export const TASK_TYPES = [
       }
       return candidates;
     },
-    build({ file, alias, field, namesakes, functions, size }, check) {
+    build({ file, alias, field, namesakes, functions }, check) {
       const newField = field + SUFFIX;
       return {
         prompt:
@@ -278,7 +289,6 @@ export const TASK_TYPES = [
           { kind: "renames-only", of: "field", from: field, to: newField },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size, namesakes: namesakes.length },
       };
     },
   },
@@ -306,7 +316,7 @@ export const TASK_TYPES = [
           };
         });
     },
-    build({ file, module, newFile, mayChange, size }, check, { exposed = [] } = {}) {
+    build({ file, module, newFile, mayChange }, check, { exposed = [] } = {}) {
       const newModule = module + SUFFIX;
       // No import leads to the list of modules in a package's elm.json, and a build of one file does not read it
       const listed = exposed.includes(module) ? " The package exposes the module, so change its name in the `exposed-modules` of `elm.json` as well." : "";
@@ -326,7 +336,6 @@ export const TASK_TYPES = [
           { kind: "only-elm-files", except: ["elm.json"] },
           { kind: "elm-json-renames-only", from: module, to: newModule },
         ],
-        facts: { filesImportingIt: size },
       };
     },
   },
@@ -370,7 +379,7 @@ export const TASK_TYPES = [
       }
       return candidates;
     },
-    build({ file, type, mayChange, size }, check) {
+    build({ file, type, mayChange }, check) {
       return {
         prompt:
           `Add a variant \`${NEW_VARIANT}\`, without arguments, as the last variant of the custom type \`${type}\` in \`${file}\`. ` +
@@ -382,7 +391,6 @@ export const TASK_TYPES = [
           { kind: "changes-only-in", files: mayChange },
           { kind: "only-elm-files" },
         ],
-        facts: { filesMatchingOnIt: size },
       };
     },
   },
@@ -417,7 +425,7 @@ export const TASK_TYPES = [
       }
       return candidates;
     },
-    build({ file, name, kind, mayChange, namesakes, variants, size }, check) {
+    build({ file, name, kind, mayChange, namesakes, variants }, check) {
       const newName = name + SUFFIX;
       const own = variants.some((variant) => variant.file === file && variant.type === name);
       const others = variants.length - (own ? 1 : 0);
@@ -442,7 +450,6 @@ export const TASK_TYPES = [
           { kind: "changes-only-in", files: mayChange },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size, namesakes: namesakes.length },
       };
     },
   },
@@ -459,7 +466,7 @@ export const TASK_TYPES = [
       vain: (tried) => `the project did not compile once the plan had moved the function of ${tried}`,
       unmade: (count) => `the plan could not move the function of ${count === 1 ? "the one target" : `any of the ${count} targets`}`,
     },
-    build({ file, module, name, destination, destinationFile, users, bareUsers, calledAtHome, newImports, taken, imports, requalified, mayChange, size }, check) {
+    build({ file, module, name, destination, destinationFile, users, bareUsers, calledAtHome, newImports, taken, imports, requalified, mayChange }, check) {
       const quoted = (names) => listed(names.map((each) => `\`${each}\``));
       const asides = [
         bareUsers.length > 0 || calledAtHome
@@ -492,7 +499,6 @@ export const TASK_TYPES = [
           { kind: "changes-only-in", files: mayChange },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size, newImports: newImports.length },
       };
     },
   },
@@ -501,16 +507,8 @@ export const TASK_TYPES = [
     id: "remove-variant",
     title: "Remove a variant and every branch that matches on it",
     candidates: (project) => variantCandidates(project, REMOVABLE),
-    trial: {
-      edits: ({ file, module, type, variant, users }, read) => removalTrial({ of: "variant", file, module, type, variant, users }, read, variant + SUFFIX),
-      compiles: true,
-      what: ({ file, type, variant }, index) =>
-        index === 0 ? `with the variant ${variant} of the type ${type} in ${file} renamed wherever the plan reads a use of it` : `with the variant ${variant} removed from the type ${type} in ${file}`,
-      question: "whether the project compiles with the change",
-      vain: (tried) => `the project did not compile once the plan had removed the variant of ${tried}, or renamed it wherever the plan reads a use of it`,
-      unmade: (count) => `the plan could not make the removal of ${count === 1 ? "the one target" : `any of the ${count} targets`}`,
-    },
-    build({ file, module, type, variant, users, size }, check) {
+    trial: trialOfRemoval("variant", "type"),
+    build({ file, module, type, variant, users }, check) {
       return {
         prompt:
           `Remove the variant \`${variant}\` from the custom type \`${type}\` in \`${file}\`. ` +
@@ -524,7 +522,6 @@ export const TASK_TYPES = [
           { kind: "removes-only", removal: { of: "variant", file, module, type, variant, users } },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size },
       };
     },
   },
@@ -533,16 +530,8 @@ export const TASK_TYPES = [
     id: "remove-field",
     title: "Remove a record field and replace every read of it",
     candidates: (project) => fieldCandidates(project, REMOVABLE),
-    trial: {
-      edits: ({ file, module, alias, field, fields, users }, read) => removalTrial({ of: "field", file, module, alias, field, fields, users }, read, field + SUFFIX),
-      compiles: true,
-      what: ({ file, alias, field }, index) =>
-        index === 0 ? `with the field ${field} of the alias ${alias} in ${file} renamed wherever the plan reads a use of it` : `with the field ${field} removed from the alias ${alias} in ${file}`,
-      question: "whether the project compiles with the change",
-      vain: (tried) => `the project did not compile once the plan had removed the field of ${tried}, or renamed it wherever the plan reads a use of it`,
-      unmade: (count) => `the plan could not make the removal of ${count === 1 ? "the one target" : `any of the ${count} targets`}`,
-    },
-    build({ file, module, alias, field, fields, users, size }, check) {
+    trial: trialOfRemoval("field", "alias"),
+    build({ file, module, alias, field, fields, users }, check) {
       return {
         prompt:
           `Remove the field \`${field}\` from the record type alias \`${alias}\` in \`${file}\`. ` +
@@ -557,7 +546,6 @@ export const TASK_TYPES = [
           { kind: "removes-only", removal: { of: "field", file, module, alias, field, fields, users } },
           { kind: "only-elm-files" },
         ],
-        facts: { filesUsingIt: size },
       };
     },
   },
@@ -1098,13 +1086,11 @@ function changedLines(patch, elmRoot, patchRoot, originals) {
  * @param {string} [left.patchRoot=elmRoot]  The directory that the patch names its paths from
  * @param {Map<string, string | null>} left.originals  The text of each changed Elm file and of elm.json when the session began, null for a new one
  * @param {Set<string>} left.committed  The files that the starting commit holds
- * @returns {string[]} one sentence per expectation that does not hold
+ * @returns {{ text: string, kind: string, expectation: string }[]}  A problem per expectation that does not hold, with the kind of that
  */
-export function unmetExpectations(elmRoot, expect, left) {
-  return unmetProblems(elmRoot, expect, left).map(({ text }) => text);
-}
-
-/** The same as unmetExpectations, with the kind of each problem beside its sentence, as a record keeps them. */
 export function unmetProblems(elmRoot, expect, left) {
-  return expect.map((expectation) => CHECKS[expectation.kind](expectation, { elmRoot, ...left })).filter(Boolean);
+  return expect.flatMap((expectation) => {
+    const found = CHECKS[expectation.kind](expectation, { elmRoot, ...left });
+    return found === null ? [] : [{ ...found, expectation: expectation.kind }];
+  });
 }

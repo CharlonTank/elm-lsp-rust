@@ -5,6 +5,7 @@
 
 import { execFileSync } from "child_process";
 import { join } from "path";
+import { unmetProblems } from "../benchmarks/lib/tasks.mjs";
 import { REPO } from "./support.mjs";
 
 export const BENCH = join(REPO, "benchmarks/bench.mjs");
@@ -101,3 +102,6 @@ export const SPREAD = [
 
 // What a session left behind, as far as a test says
 export const left = (parts) => ({ changed: [], patch: "", originals: new Map(), committed: new Set(), ...parts });
+
+// What the verdict says of it, one sentence per expectation that does not hold
+export const unmetExpectations = (...judged) => unmetProblems(...judged).map(({ text }) => text);
