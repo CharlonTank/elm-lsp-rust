@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
+use super::file_operations::child_of_kind;
 use super::{ElmModule, ExposingInfo, ImportInfo, SymbolReference, Workspace};
 
 /// The kind of thing a name names. Each kind has names of its own.
@@ -70,13 +71,7 @@ impl Declared {
                         continue;
                     };
                     let name = text(name, source).to_string();
-                    let mut variants = Vec::new();
-                    let mut inner = node.walk();
-                    for variant in node.children_by_field_name("unionVariant", &mut inner) {
-                        if let Some(variant_name) = variant.child_by_field_name("name") {
-                            variants.push(text(variant_name, source).to_string());
-                        }
-                    }
+                    let variants = variant_names(node, source);
                     declared.constructors.extend(variants.iter().cloned());
                     declared.constructors_of.insert(name.clone(), variants);
                     declared.types.insert(name);
@@ -135,11 +130,21 @@ fn is_record_alias(node: tree_sitter::Node) -> bool {
         && record.child_by_field_name("baseRecord").is_none())
 }
 
+/// The names of a custom type's variants
+pub(super) fn variant_names(declaration: tree_sitter::Node, source: &str) -> Vec<String> {
+    let mut cursor = declaration.walk();
+    declaration
+        .children_by_field_name("unionVariant", &mut cursor)
+        .filter_map(|variant| variant.child_by_field_name("name"))
+        .map(|name| text(name, source).to_string())
+        .collect()
+}
+
 pub(super) fn text<'s>(node: tree_sitter::Node, source: &'s str) -> &'s str {
     &source[node.byte_range()]
 }
 
-fn range_of(node: tree_sitter::Node) -> Range {
+pub(super) fn range_of(node: tree_sitter::Node) -> Range {
     let start = node.start_position();
     let end = node.end_position();
     Range {
@@ -208,28 +213,30 @@ fn split_qid<'s>(
     Some((qualifier, last))
 }
 
-/// The first place below `node` that binds the name locally: a parameter,
-/// a variable of a pattern, or a declaration in a `let`
-fn local_binding(node: tree_sitter::Node, source: &str, name: &str) -> Option<Range> {
+/// The first name below `node` that `wanted` accepts of those that are bound
+/// locally: a parameter, a variable of a pattern, or a declaration in a `let`
+pub(super) fn local_binding<'t>(
+    node: tree_sitter::Node<'t>,
+    source: &str,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Option<tree_sitter::Node<'t>> {
     let top_level = node.parent().is_some_and(|parent| parent.kind() == "file");
-    match node.kind() {
-        "lower_pattern" if text(node, source) == name => return Some(range_of(node)),
-        "value_declaration" if !top_level => {
-            let declared = node
-                .child_by_field_name("functionDeclarationLeft")
-                .and_then(|left| left.child(0))
-                .filter(|declared| text(*declared, source) == name);
-            if let Some(declared) = declared {
-                return Some(range_of(declared));
-            }
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find_map(|child| local_binding(child, source, name));
-    found
+    let bound = match node.kind() {
+        "lower_pattern" => Some(node),
+        "value_declaration" if !top_level => node
+            .child_by_field_name("functionDeclarationLeft")
+            .and_then(|left| left.child(0)),
+        _ => None,
+    };
+    bound
+        .filter(|name| wanted(text(*name, source)))
+        .or_else(|| {
+            let mut cursor = node.walk();
+            let found = node
+                .children(&mut cursor)
+                .find_map(|child| local_binding(child, source, wanted));
+            found
+        })
 }
 
 /// Visit every name of a module with the local bindings in force where it
@@ -346,11 +353,7 @@ pub(super) fn walk<'s>(
                         "exposed_type" => (Namespace::Type, "upper_case_identifier"),
                         _ => continue,
                     };
-                    let mut inner = entry.walk();
-                    let name = entry
-                        .children(&mut inner)
-                        .find(|child| child.kind() == kind);
-                    if let Some(name) = name {
+                    if let Some(name) = child_of_kind(entry, kind) {
                         emit(namespace, None, name, site, bound);
                     }
                 }
@@ -413,18 +416,15 @@ pub(super) struct ModuleView<'w> {
     pub(super) source: String,
 }
 
-/// The places in one module that name a target, with the text and the syntax
-/// tree that they were read from.
+/// The places in one module that name a target
 pub struct ModuleUses {
     pub uri: Url,
-    pub module_name: String,
-    pub source: String,
-    pub tree: tree_sitter::Tree,
     /// Each place, and whether it is the name in the target's declaration
     pub places: Vec<(Range, bool)>,
 }
 
-/// The places in one module that name any of several targets
+/// The places in one module that name any of several targets, with the text
+/// and the syntax tree that they were read from
 pub struct ModuleUsesOfEach {
     pub uri: Url,
     pub module_name: String,
@@ -438,25 +438,32 @@ pub struct ModuleUsesOfEach {
     pub variants_of: BTreeMap<Position, Vec<String>>,
 }
 
-/// Whether the name at this place is the one that a top-level declaration
-/// declares, rather than a use or an entry of an exposing list
-fn is_declared_at(tree: &tree_sitter::Tree, range: &Range) -> bool {
+/// The parent of the name at this place
+pub(super) fn holder_of<'t>(
+    tree: &'t tree_sitter::Tree,
+    range: &Range,
+) -> Option<tree_sitter::Node<'t>> {
     let point = |position: Position| {
         tree_sitter::Point::new(position.line as usize, position.character as usize)
     };
     tree.root_node()
-        .descendant_for_point_range(point(range.start), point(range.end))
-        .and_then(|name| name.parent())
-        .is_some_and(|parent| {
-            matches!(
-                parent.kind(),
-                "type_declaration"
-                    | "type_alias_declaration"
-                    | "union_variant"
-                    | "port_annotation"
-                    | "function_declaration_left"
-            )
-        })
+        .descendant_for_point_range(point(range.start), point(range.end))?
+        .parent()
+}
+
+/// Whether the name at this place is the one that a top-level declaration
+/// declares, rather than a use or an entry of an exposing list
+fn is_declared_at(tree: &tree_sitter::Tree, range: &Range) -> bool {
+    holder_of(tree, range).is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            "type_declaration"
+                | "type_alias_declaration"
+                | "union_variant"
+                | "port_annotation"
+                | "function_declaration_left"
+        )
+    })
 }
 
 /// Whether the position lies in the range. Its end counts, so a cursor right
@@ -466,7 +473,7 @@ fn contains(range: &Range, position: Position) -> bool {
 }
 
 /// The top-level names that each module declares, by the module's name
-fn declarations(views: &[ModuleView]) -> BTreeMap<String, Declared> {
+pub(super) fn declarations(views: &[ModuleView]) -> BTreeMap<String, Declared> {
     views
         .iter()
         .map(|view| {
@@ -732,23 +739,16 @@ impl Workspace {
     /// paths. A use that the compiler resolves to something else, such as a
     /// namesake in another module, a local variable or a string, is none.
     pub fn uses_of(&self, target: &Target) -> anyhow::Result<Vec<ModuleUses>> {
-        let views = self.module_views()?;
-        let declared = declarations(&views);
-        let findings = self.resolve_target_in(&views, &declared, target, target.name);
-        Ok(views
+        Ok(self
+            .uses_of_each(std::slice::from_ref(target))?
             .into_iter()
-            .zip(findings)
-            .filter(|(_, found)| !found.uses.is_empty())
-            .map(|(view, found)| ModuleUses {
-                places: found
-                    .uses
-                    .iter()
-                    .map(|range| (*range, is_declared_at(&view.tree, range)))
+            .map(|module| ModuleUses {
+                uri: module.uri,
+                places: module
+                    .places
+                    .into_iter()
+                    .map(|(_, range, is_declaration)| (range, is_declaration))
                     .collect(),
-                uri: view.uri,
-                module_name: view.module.module_name.clone(),
-                source: view.source,
-                tree: view.tree,
             })
             .collect())
     }
@@ -770,21 +770,22 @@ impl Workspace {
             let mut places = Vec::new();
             let mut variants_of = BTreeMap::new();
             let mut visit = |occurrence: Occurrence, bound: &[&str]| {
-                if occurrence.namespace != Namespace::Constructor {
+                let target = wanted.get(&(occurrence.namespace, occurrence.name));
+                let is_constructor = occurrence.namespace == Namespace::Constructor;
+                if target.is_none() && !is_constructor {
                     return;
                 }
                 let module = self.resolve_occurrence(&declared, &view, &occurrence, bound);
                 let variants = module
+                    .filter(|_| is_constructor)
                     .and_then(|module| declared.get(module))
                     .and_then(|own| own.variants_alongside(occurrence.name));
                 if let Some(variants) = variants {
                     variants_of.insert(occurrence.range.start, variants.clone());
                 }
-                let Some(&index) = wanted.get(&(occurrence.namespace, occurrence.name)) else {
-                    return;
-                };
-                if module == Some(targets[index].module) {
-                    places.push((index, occurrence.range));
+                if let Some(&index) = target.filter(|at| module == Some(targets[**at].module)) {
+                    let is_declaration = is_declared_at(&view.tree, &occurrence.range);
+                    places.push((index, occurrence.range, is_declaration));
                 }
             };
             walk(
@@ -797,10 +798,7 @@ impl Workspace {
                 continue;
             }
             modules.push(ModuleUsesOfEach {
-                places: places
-                    .into_iter()
-                    .map(|(index, range)| (index, range, is_declared_at(&view.tree, &range)))
-                    .collect(),
+                places,
                 uri: view.uri,
                 module_name: view.module.module_name.clone(),
                 source: view.source,
@@ -827,15 +825,6 @@ impl Workspace {
             Namespace::Type => "type",
             Namespace::Constructor => "variant",
         };
-        let place = |uri: &Url, range: &Range| {
-            let path = uri.to_file_path().unwrap_or_default();
-            let shown = path
-                .strip_prefix(&self.root_path)
-                .unwrap_or(&path)
-                .to_path_buf();
-            format!("{}:{}", shown.display(), range.start.line + 1)
-        };
-
         for (view, found) in views.iter().zip(findings) {
             let module = view.module;
             let own = declared.get(&module.module_name);
@@ -851,10 +840,11 @@ impl Workspace {
             // Elm takes a local variable of the name of a top-level value of
             // its own module for an error, wherever it stands
             if is_home && target.namespace == Namespace::Value {
-                if let Some(range) = local_binding(view.tree.root_node(), &view.source, new_name) {
+                let root = view.tree.root_node();
+                if let Some(name) = local_binding(root, &view.source, &|name| name == new_name) {
                     return Some(format!(
                         "at {} a local {} would shadow the renamed {}, which Elm does not allow",
-                        place(&view.uri, &range),
+                        self.place(&module.path, &range_of(name)),
                         new_name,
                         what
                     ));
@@ -865,7 +855,7 @@ impl Workspace {
                 {
                     return Some(format!(
                         "at {} a local {} would hide the renamed {}",
-                        place(&view.uri, range),
+                        self.place(&module.path, range),
                         new_name,
                         what
                     ));
@@ -876,7 +866,7 @@ impl Workspace {
                 if declares_new_name {
                     return Some(format!(
                         "at {} {} would name the {} that {} declares",
-                        place(&view.uri, range),
+                        self.place(&module.path, range),
                         new_name,
                         new_name,
                         module.module_name
@@ -889,7 +879,7 @@ impl Workspace {
                 if let Some(other) = other {
                     return Some(format!(
                         "at {} {} would also be the {} that the import of {} exposes",
-                        place(&view.uri, range),
+                        self.place(&module.path, range),
                         new_name,
                         new_name,
                         other.module_name
@@ -908,7 +898,7 @@ impl Workspace {
                 if let Some(range) = found.new_name_uses.first() {
                     return Some(format!(
                         "at {} {} names something else, which the renamed {} would take the place of",
-                        place(&view.uri, range),
+                        self.place(&module.path, range),
                         new_name,
                         what
                     ));

@@ -1870,7 +1870,7 @@ enum Sig {
 
 /// The variants of the custom types of the core library that every module
 /// can name, each with the module that declares it
-const CORE_VARIANTS: [(&str, &[&str]); 4] = [
+pub(super) const CORE_VARIANTS: [(&str, &[&str]); 4] = [
     ("Basics", &["True", "False"]),
     ("Maybe", &["Just", "Nothing"]),
     ("Result", &["Ok", "Err"]),
