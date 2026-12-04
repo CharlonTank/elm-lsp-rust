@@ -111,6 +111,13 @@ test("--args passes arguments that flags cannot express", async (t) => {
   ]);
   assert.equal(again.code, 0, again.stderr);
   assert.match(readFileSync(main, "utf-8"), /Clear ->\n\s+Debug\.todo/);
+
+  // A count of branches that does not fit changes nothing, and the answer lists the cases that need one
+  const text = readFileSync(main, "utf-8");
+  const miscounted = await cli(["elm_add_variant", "--args", JSON.stringify({ ...args, new_variant_name: "Halve", branches: ["AddDebug", "AddDebug"] })]);
+  assert.equal(miscounted.code, 1);
+  assert.match(miscounted.stderr, /^Cannot add variant 'Halve' to type 'Msg'\nReason: Wrong number of branches: got 2 but exactly 1 .*\n\nPrepare info \(casesNeedingBranch: 1\):\n  \[0\] Main: /);
+  assert.equal(readFileSync(main, "utf-8"), text);
 });
 
 test("a tool that fails exits 1 with one line on stderr", async (t) => {
