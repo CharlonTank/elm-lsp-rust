@@ -5,9 +5,8 @@
 use std::collections::HashSet;
 use tower_lsp::lsp_types::Url;
 
-use super::file_operations::child_of_kind;
-use super::resolve::text;
 use super::Workspace;
+use crate::field_inference::{child_of_kind, text};
 
 // ============================================================================
 // ERD Types

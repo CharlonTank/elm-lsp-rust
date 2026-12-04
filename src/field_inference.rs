@@ -268,7 +268,7 @@ struct Module<'t> {
     operators: HashMap<Name, Operator>,
 }
 
-fn text<'s>(node: Node, source: &'s str) -> &'s str {
+pub(crate) fn text<'s>(node: Node, source: &'s str) -> &'s str {
     &source[node.byte_range()]
 }
 
@@ -290,7 +290,7 @@ fn field_children<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
         .collect()
 }
 
-fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     let mut cursor = node.walk();
     let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
     found
@@ -588,21 +588,6 @@ struct PackageModule {
     tree: Tree,
 }
 
-/// The modules that every module imports without asking
-const DEFAULT_MODULES: &[&str] = &[
-    "Basics",
-    "List",
-    "Maybe",
-    "Result",
-    "String",
-    "Char",
-    "Tuple",
-    "Debug",
-    "Platform",
-    "Platform.Cmd",
-    "Platform.Sub",
-];
-
 fn imported_modules(root: Node, source: &str) -> Vec<String> {
     named_children(root)
         .into_iter()
@@ -647,9 +632,9 @@ impl PackageModules {
             }
         }
         // A module of a package that imports a name looks in its own package first
-        let mut wanted: Vec<(Option<usize>, String)> = DEFAULT_MODULES
+        let mut wanted: Vec<(Option<usize>, String)> = default_imports()
             .iter()
-            .map(|m| (None, m.to_string()))
+            .map(|import| (None, import.module.to_string()))
             .chain(
                 project
                     .iter()
@@ -762,6 +747,16 @@ struct TypeVars {
     map: HashMap<Name, Ty>,
     new_vars: NewVars,
     tainted: bool,
+}
+
+impl TypeVars {
+    fn new(new_vars: NewVars) -> Self {
+        TypeVars {
+            map: HashMap::new(),
+            new_vars,
+            tainted: false,
+        }
+    }
 }
 
 const GENERIC: u32 = u32::MAX;
@@ -893,13 +888,7 @@ impl<'t> Inference<'t> {
     // --- variables and slots
 
     fn fresh(&mut self) -> Ty {
-        self.vars.push(VarCell {
-            link: None,
-            level: self.level,
-            rigid: false,
-            name: None,
-        });
-        Ty::Var(self.vars.len() as u32 - 1)
+        Ty::Var(self.new_var(self.level, false, None))
     }
 
     fn new_var(&mut self, level: u32, rigid: bool, name: Option<Name>) -> u32 {
@@ -951,6 +940,12 @@ impl<'t> Inference<'t> {
         if let (Some(&declaration), Some(current)) = (self.declaration_stack.last(), self.current) {
             self.tainted[declaration].get_or_insert(current);
         }
+    }
+
+    /// The type of what the inference cannot type
+    fn unknown(&mut self) -> Ty {
+        self.taint();
+        Ty::Unknown
     }
 
     // --- unification
@@ -1547,11 +1542,7 @@ impl<'t> Inference<'t> {
         self.aliases.insert(key.clone(), None);
         let declaration = *self.modules[m].aliases.get(name)?;
         let source = self.modules[m].source;
-        let mut vars = TypeVars {
-            map: HashMap::new(),
-            new_vars: NewVars::Generic,
-            tainted: false,
-        };
+        let mut vars = TypeVars::new(NewVars::Generic);
         let mut params = Vec::new();
         for param in field_children(declaration, "typeVariable") {
             if let Ty::Var(v) = self.type_variable(text(param, source), &mut vars) {
@@ -1592,11 +1583,7 @@ impl<'t> Inference<'t> {
         self.unions.insert(key.clone(), None);
         let declaration = *self.modules[m].unions.get(name)?;
         let source = self.modules[m].source;
-        let mut vars = TypeVars {
-            map: HashMap::new(),
-            new_vars: NewVars::Generic,
-            tainted: false,
-        };
+        let mut vars = TypeVars::new(NewVars::Generic);
         let mut params = Vec::new();
         for param in field_children(declaration, "typeName") {
             if let Ty::Var(v) = self.type_variable(text(param, source), &mut vars) {
@@ -1676,11 +1663,7 @@ impl<'t> Inference<'t> {
         let value = self.modules[m].values.get(name)?;
         let (annotation, declaration) = (value.annotation, value.declaration);
         if let Some(annotation) = annotation {
-            let mut vars = TypeVars {
-                map: HashMap::new(),
-                new_vars: NewVars::Generic,
-                tainted: false,
-            };
+            let mut vars = TypeVars::new(NewVars::Generic);
             let ty = self.convert(m, annotation, &mut vars, &Owner::Annotation);
             let quantified = vars
                 .map
@@ -1780,8 +1763,7 @@ impl<'t> Inference<'t> {
     /// The type of a function declaration `f x y = body`, or of a value
     fn infer_function(&mut self, m: usize, declaration: Node<'t>) -> Ty {
         let Some(body) = declaration.child_by_field_name("body") else {
-            self.taint();
-            return Ty::Unknown;
+            return self.unknown();
         };
         self.scopes.push(HashMap::new());
         let mut params = Vec::new();
@@ -1859,15 +1841,13 @@ impl<'t> Inference<'t> {
         match node.kind() {
             "value_expr" => {
                 let Some(name) = node.child_by_field_name("name") else {
-                    self.taint();
-                    return Ty::Unknown;
+                    return self.unknown();
                 };
                 self.value_type(m, text(name, source), name)
             }
             "function_call_expr" => {
                 let Some(target) = node.child_by_field_name("target") else {
-                    self.taint();
-                    return Ty::Unknown;
+                    return self.unknown();
                 };
                 let mut ty = self.infer(m, target);
                 for arg in field_children(node, "arg") {
@@ -1882,40 +1862,18 @@ impl<'t> Inference<'t> {
                     node.child_by_field_name("target"),
                     last_child_of_kind(node, "lower_case_identifier"),
                 ) else {
-                    self.taint();
-                    return Ty::Unknown;
+                    return self.unknown();
                 };
                 let target_ty = self.infer(m, target);
-                let field_ty = self.fresh();
-                let slot = self.use_field(m, field, node);
-                let row = self.fresh();
-                let wanted = record(
-                    vec![Field {
-                        name: text(field, source).into(),
-                        ty: field_ty.clone(),
-                        slot,
-                    }],
-                    Some(row),
-                );
+                let (wanted, field_ty) = self.record_with(m, field, node);
                 self.unify_or_taint(&target_ty, &wanted);
                 field_ty
             }
             "field_accessor_function_expr" => {
                 let Some(field) = child_of_kind(node, "lower_case_identifier") else {
-                    self.taint();
-                    return Ty::Unknown;
+                    return self.unknown();
                 };
-                let field_ty = self.fresh();
-                let slot = self.use_field(m, field, node);
-                let row = self.fresh();
-                let taken = record(
-                    vec![Field {
-                        name: text(field, source).into(),
-                        ty: field_ty.clone(),
-                        slot,
-                    }],
-                    Some(row),
-                );
+                let (taken, field_ty) = self.record_with(m, field, node);
                 fun(taken, field_ty)
             }
             "record_expr" => {
@@ -1927,10 +1885,7 @@ impl<'t> Inference<'t> {
                     let slot = self.use_field(m, name, node);
                     let ty = match field.child_by_field_name("expression") {
                         Some(expression) => self.infer(m, expression),
-                        None => {
-                            self.taint();
-                            Ty::Unknown
-                        }
+                        None => self.unknown(),
                     };
                     fields.push(Field {
                         name: text(name, source).into(),
@@ -1967,10 +1922,7 @@ impl<'t> Inference<'t> {
             }
             "parenthesized_expr" => match node.child_by_field_name("expression") {
                 Some(inner) => self.infer(m, inner),
-                None => {
-                    self.taint();
-                    Ty::Unknown
-                }
+                None => self.unknown(),
             },
             "anonymous_function_expr" => {
                 self.scopes.push(HashMap::new());
@@ -1982,10 +1934,7 @@ impl<'t> Inference<'t> {
                 }
                 let mut ty = match node.child_by_field_name("expr") {
                     Some(body) => self.infer(m, body),
-                    None => {
-                        self.taint();
-                        Ty::Unknown
-                    }
+                    None => self.unknown(),
                 };
                 self.scopes.pop();
                 while let Some(param) = params.pop() {
@@ -2010,10 +1959,7 @@ impl<'t> Inference<'t> {
             "case_of_expr" => {
                 let scrutinee = match node.child_by_field_name("expr") {
                     Some(expr) => self.infer(m, expr),
-                    None => {
-                        self.taint();
-                        Ty::Unknown
-                    }
+                    None => self.unknown(),
                 };
                 let result = self.fresh();
                 for branch in field_children(node, "branch") {
@@ -2036,10 +1982,7 @@ impl<'t> Inference<'t> {
                     .rfind(|c| c.kind() != "operator_identifier");
                 match inner {
                     Some(inner) => self.infer(m, inner),
-                    None => {
-                        self.taint();
-                        Ty::Unknown
-                    }
+                    None => self.unknown(),
                 }
             }
             "number_constant_expr" => {
@@ -2054,15 +1997,9 @@ impl<'t> Inference<'t> {
             "unit_expr" => Ty::Unit,
             "operator_as_function_expr" => match node.child_by_field_name("operator") {
                 Some(op) => self.operator_type(m, text(op, source)),
-                None => {
-                    self.taint();
-                    Ty::Unknown
-                }
+                None => self.unknown(),
             },
-            _ => {
-                self.taint();
-                Ty::Unknown
-            }
+            _ => self.unknown(),
         }
     }
 
@@ -2081,15 +2018,11 @@ impl<'t> Inference<'t> {
 
     fn operator_type(&mut self, m: usize, op: &str) -> Ty {
         let Some((target, value, _, _)) = self.resolve_operator(m, op) else {
-            self.taint();
-            return Ty::Unknown;
+            return self.unknown();
         };
         match self.value_scheme(target, &value) {
             Some(scheme) => self.instantiate(&scheme),
-            None => {
-                self.taint();
-                Ty::Unknown
-            }
+            None => self.unknown(),
         }
     }
 
@@ -2154,6 +2087,18 @@ impl<'t> Inference<'t> {
         slot
     }
 
+    /// The type of a record with the field that an access at `node` takes, and that field's type
+    fn record_with(&mut self, m: usize, field: Node<'t>, node: Node<'t>) -> (Ty, Ty) {
+        let ty = self.fresh();
+        let taken = Field {
+            name: text(field, self.modules[m].source).into(),
+            ty: ty.clone(),
+            slot: self.use_field(m, field, node),
+        };
+        let row = self.fresh();
+        (record(vec![taken], Some(row)), ty)
+    }
+
     fn infer_let(&mut self, m: usize, node: Node<'t>) -> Ty {
         let source = self.modules[m].source;
         let mut annotations: HashMap<Name, Node<'t>> = HashMap::new();
@@ -2183,11 +2128,7 @@ impl<'t> Inference<'t> {
             match name.as_ref().and_then(|n| annotations.get(n)) {
                 Some(annotation) => {
                     self.level = level + 1;
-                    let mut vars = TypeVars {
-                        map: HashMap::new(),
-                        new_vars: NewVars::Rigid,
-                        tainted: false,
-                    };
+                    let mut vars = TypeVars::new(NewVars::Rigid);
                     let ty = self.convert(m, *annotation, &mut vars, &Owner::Annotation);
                     self.level = level;
                     if vars.tainted {
@@ -2195,13 +2136,7 @@ impl<'t> Inference<'t> {
                     }
                     let scheme = self.generalize(&ty, vars.tainted);
                     let name = name.expect("an annotated binding has a name");
-                    self.scopes.last_mut().expect("the let's scope").insert(
-                        name,
-                        Local {
-                            scheme: Rc::new(scheme),
-                            binder: None,
-                        },
-                    );
+                    self.bind_local(name, scheme, None);
                     annotated.push((*declaration, ty, vars.map));
                 }
                 None => rest.push(*declaration),
@@ -2216,13 +2151,7 @@ impl<'t> Inference<'t> {
             for &index in &group {
                 if let Some(name) = declared_name(rest[index], source) {
                     let placeholder = self.fresh();
-                    self.scopes.last_mut().expect("the let's scope").insert(
-                        name,
-                        Local {
-                            scheme: Rc::new(Scheme::mono(placeholder.clone())),
-                            binder: None,
-                        },
-                    );
+                    self.bind_local(name, Scheme::mono(placeholder.clone()), None);
                     placeholders.push((index, placeholder));
                 }
             }
@@ -2253,24 +2182,12 @@ impl<'t> Inference<'t> {
             for (index, placeholder) in placeholders {
                 if let Some(name) = declared_name(rest[index], source) {
                     let scheme = self.generalize(&placeholder, false);
-                    self.scopes.last_mut().expect("the let's scope").insert(
-                        name,
-                        Local {
-                            scheme: Rc::new(scheme),
-                            binder: None,
-                        },
-                    );
+                    self.bind_local(name, scheme, None);
                 }
             }
             for (name, local) in bound {
                 let scheme = self.generalize(&local.scheme.ty, false);
-                self.scopes.last_mut().expect("the let's scope").insert(
-                    name,
-                    Local {
-                        scheme: Rc::new(scheme),
-                        binder: local.binder,
-                    },
-                );
+                self.bind_local(name, scheme, local.binder);
             }
         }
 
@@ -2285,10 +2202,7 @@ impl<'t> Inference<'t> {
 
         let ty = match node.child_by_field_name("body") {
             Some(body) => self.infer(m, body),
-            None => {
-                self.taint();
-                Ty::Unknown
-            }
+            None => self.unknown(),
         };
         self.scopes.pop();
         ty
@@ -2296,12 +2210,12 @@ impl<'t> Inference<'t> {
 
     // --- patterns
 
-    fn bind_local(&mut self, name: Name, ty: Ty, binder: Option<usize>) {
+    fn bind_local(&mut self, name: Name, scheme: Scheme, binder: Option<usize>) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(
                 name,
                 Local {
-                    scheme: Rc::new(Scheme::mono(ty)),
+                    scheme: Rc::new(scheme),
                     binder,
                 },
             );
@@ -2322,10 +2236,12 @@ impl<'t> Inference<'t> {
                     self.bind_pattern(m, child, ty);
                 }
                 if let Some(alias) = node.child_by_field_name("patternAs") {
-                    self.bind_local(text(alias, source).into(), ty.clone(), None);
+                    self.bind_local(text(alias, source).into(), Scheme::mono(ty.clone()), None);
                 }
             }
-            "lower_pattern" => self.bind_local(text(node, source).into(), ty.clone(), None),
+            "lower_pattern" => {
+                self.bind_local(text(node, source).into(), Scheme::mono(ty.clone()), None)
+            }
             "anything_pattern" => {}
             "record_pattern" => {
                 let mut fields = Vec::new();
@@ -2337,7 +2253,11 @@ impl<'t> Inference<'t> {
                     let binder =
                         (text(name, source) == &*self.field).then(|| self.occurrences.len() - 1);
                     let field_ty = self.fresh();
-                    self.bind_local(text(name, source).into(), field_ty.clone(), binder);
+                    self.bind_local(
+                        text(name, source).into(),
+                        Scheme::mono(field_ty.clone()),
+                        binder,
+                    );
                     fields.push(Field {
                         name: text(name, source).into(),
                         ty: field_ty,
@@ -2491,35 +2411,31 @@ impl<'t> Inference<'t> {
             format!("Removing the field `{field}` is not possible: {reason}. Nothing was changed.")
         };
         let class = self.one_record(uri, node_id).map_err(refusal)?;
-        let mut calls: Vec<String> = Vec::new();
-        for &i in &class {
-            if let Owner::Alias(module, name) = &self.occurrences[i].owner {
-                for ((target, called), (m, node)) in &self.constructor_calls {
-                    if &self.modules[*target].name == module && called == name {
-                        let place = self.place_of(*m, *node);
-                        if !calls.contains(&place) {
-                            calls.push(place);
-                        }
-                    }
-                }
-            }
-        }
-        calls.sort();
-        if let Some(first) = calls.first() {
-            let alias = class
+        // The record has one type at most
+        let alias = class
+            .iter()
+            .find_map(|i| match &self.occurrences[*i].owner {
+                Owner::Alias(module, name) => Some((module, name)),
+                _ => None,
+            });
+        if let Some((module, name)) = alias {
+            let mut calls: Vec<String> = self
+                .constructor_calls
                 .iter()
-                .find_map(|i| match &self.occurrences[*i].owner {
-                    Owner::Alias(_, name) => Some(name.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            return Err(refusal(format!(
-                "the record alias {alias} is called as a constructor at {first}{}, whose arguments follow its fields",
-                match calls.len() {
-                    1 => String::new(),
-                    n => format!(" and at {} more places", n - 1),
-                }
-            )));
+                .filter(|((m, called), _)| &self.modules[*m].name == module && called == name)
+                .map(|(_, (m, node))| self.place_of(*m, *node))
+                .collect();
+            calls.sort();
+            calls.dedup();
+            if let Some(first) = calls.first() {
+                return Err(refusal(format!(
+                    "the record alias {name} is called as a constructor at {first}{}, whose arguments follow its fields",
+                    match calls.len() {
+                        1 => String::new(),
+                        n => format!(" and at {} more places", n - 1),
+                    }
+                )));
+            }
         }
         let mut removal = self.uses_of(&class);
         sort_edits(&mut removal.fields);
@@ -2533,36 +2449,29 @@ impl<'t> Inference<'t> {
     fn one_record(&mut self, uri: &str, node_id: usize) -> Result<Vec<usize>, String> {
         let class = self.class_of(uri, node_id)?;
         let root = self.find(self.occurrences[class[0]].slot);
-        let package_roots: Vec<(u32, String)> = (0..self.package_slots.len())
-            .map(|i| {
-                let (slot, place) = self.package_slots[i].clone();
-                (self.find(slot), place)
-            })
-            .collect();
-        if let Some((_, place)) = package_roots.iter().find(|(r, _)| *r == root) {
-            return Err(format!(
-                "the record that it belongs to is also a {place} of a package, whose field cannot change"
-            ));
+        for i in 0..self.package_slots.len() {
+            if self.find(self.package_slots[i].0) == root {
+                return Err(format!(
+                    "the record that it belongs to is also a {} of a package, whose field cannot change",
+                    self.package_slots[i].1
+                ));
+            }
         }
-        let mut owners: Vec<(&Owner, usize)> = Vec::new();
+        let mut owners: Vec<(String, usize)> = Vec::new();
         for &i in &class {
-            let owner = &self.occurrences[i].owner;
-            if matches!(owner, Owner::Alias(..) | Owner::Union(..))
-                && !owners.iter().any(|(o, _)| *o == owner)
+            if let Owner::Alias(module, name) | Owner::Union(module, name) =
+                &self.occurrences[i].owner
             {
-                owners.push((owner, i));
+                let owner = format!("{module}.{name}");
+                if !owners.iter().any(|(known, _)| *known == owner) {
+                    owners.push((owner, i));
+                }
             }
         }
         if owners.len() > 1 {
             let named: Vec<String> = owners
                 .iter()
-                .map(|(owner, i)| {
-                    format!(
-                        "{} at {}",
-                        owner_name(owner),
-                        self.place(&self.occurrences[*i])
-                    )
-                })
+                .map(|(owner, i)| format!("{owner} at {}", self.place(&self.occurrences[*i])))
                 .collect();
             let path = self.joined_at(
                 self.occurrences[owners[0].1].slot,
@@ -2594,16 +2503,10 @@ impl<'t> Inference<'t> {
     /// uses is sure
     fn check_sure(&mut self) -> Result<(), String> {
         let roots: Vec<u32> = (0..self.occurrences.len())
-            .map(|i| {
-                let slot = self.occurrences[i].slot;
-                self.find(slot)
-            })
+            .map(|i| self.find(self.occurrences[i].slot))
             .collect();
         let package_roots: Vec<u32> = (0..self.package_slots.len())
-            .map(|i| {
-                let slot = self.package_slots[i].0;
-                self.find(slot)
-            })
+            .map(|i| self.find(self.package_slots[i].0))
             .collect();
         let claimed: HashSet<u32> = (0..self.occurrences.len())
             .filter(|i| self.occurrences[*i].owner != Owner::Use)
@@ -2617,7 +2520,11 @@ impl<'t> Inference<'t> {
                     && o.declaration.is_some_and(|d| self.tainted[d].is_some())
             })
             .collect();
-        unsure.sort_by_key(|i| (self.place_key(*i)));
+        unsure.sort_by_key(|i| {
+            let o = &self.occurrences[*i];
+            let at = o.node.start_position();
+            (self.modules[o.module].uri, at.row, at.column)
+        });
         let Some(first) = unsure.first() else {
             return Ok(());
         };
@@ -2657,10 +2564,7 @@ impl<'t> Inference<'t> {
         let target = self.occurrence_at(uri, node_id)?;
         let root = self.find(self.occurrences[target].slot);
         let class: Vec<usize> = (0..self.occurrences.len())
-            .filter(|i| {
-                let slot = self.occurrences[*i].slot;
-                self.find(slot) == root
-            })
+            .filter(|i| self.find(self.occurrences[*i].slot) == root)
             .collect();
         self.check_sure()?;
         Ok(class)
@@ -2736,16 +2640,6 @@ impl<'t> Inference<'t> {
         places.truncate(3);
         places
     }
-
-    fn place_key(&self, i: usize) -> (String, usize, usize) {
-        let o = &self.occurrences[i];
-        let at = o.node.start_position();
-        (
-            self.modules[o.module].uri.unwrap_or("").to_string(),
-            at.row,
-            at.column,
-        )
-    }
 }
 
 /// In the order of the files and of the places in them, each once
@@ -2758,14 +2652,6 @@ fn sort_edits(edits: &mut Vec<FieldEdit>) {
         ))
     });
     edits.dedup();
-}
-
-fn owner_name(owner: &Owner) -> String {
-    match owner {
-        Owner::Alias(module, name) | Owner::Union(module, name) => format!("{module}.{name}"),
-        Owner::Annotation => "an annotation".to_string(),
-        Owner::Use => "a use".to_string(),
-    }
 }
 
 fn is_type_node(node: Node) -> bool {
@@ -2973,7 +2859,7 @@ fn binds_name(node: Node, source: &str, name: &str) -> bool {
         .any(|c| binds_name(c, source, name))
 }
 
-fn range_of(node: Node) -> Range {
+pub(crate) fn range_of(node: Node) -> Range {
     let (start, end) = (node.start_position(), node.end_position());
     Range {
         start: Position::new(start.row as u32, start.column as u32),

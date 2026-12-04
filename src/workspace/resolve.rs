@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
-use super::file_operations::child_of_kind;
 use super::{ElmModule, ExposingInfo, ImportInfo, SymbolReference, Workspace};
+use crate::field_inference::{child_of_kind, range_of, text};
 
 /// The kind of thing a name names. Each kind has names of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,19 +158,6 @@ pub(super) fn variant_names(declaration: tree_sitter::Node, source: &str) -> Vec
         .filter_map(|variant| variant.child_by_field_name("name"))
         .map(|name| text(name, source).to_string())
         .collect()
-}
-
-pub(super) fn text<'s>(node: tree_sitter::Node, source: &'s str) -> &'s str {
-    &source[node.byte_range()]
-}
-
-pub(super) fn range_of(node: tree_sitter::Node) -> Range {
-    let start = node.start_position();
-    let end = node.end_position();
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
 }
 
 /// Where a name stands, which decides how it resolves.

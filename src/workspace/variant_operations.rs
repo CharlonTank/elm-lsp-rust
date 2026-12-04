@@ -6,12 +6,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
-use super::file_operations::child_of_kind;
 use super::move_function::collect_kind;
-use super::resolve::{
-    holder_of, range_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target,
-};
+use super::resolve::{holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target};
 use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
+use crate::field_inference::{child_of_kind, range_of};
 
 impl Workspace {
     /// Remove a variant from a custom type. Where the tool cannot make the

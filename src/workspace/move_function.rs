@@ -7,10 +7,11 @@ use std::path::Path;
 use tower_lsp::lsp_types::*;
 
 use super::resolve::{
-    declarations, holder_of, local_binding, range_of, text, walk, Declared, ModuleView, Occurrence,
-    Site, CORE_VARIANTS,
+    declarations, holder_of, local_binding, walk, Declared, ModuleView, Occurrence, Site,
+    CORE_VARIANTS,
 };
 use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
+use crate::field_inference::{range_of, text};
 
 /// The modules every Elm module imports without a line for it, each with the
 /// qualifier it goes by.
@@ -281,7 +282,8 @@ impl Workspace {
         // The old module calls the function elsewhere. It cannot name itself with a qualifier.
         let home = self.uses_of_moved(&declared, source, source_name, function_name, &within);
         plan.called_at_home = home.bare;
-        if home.bare {
+        let imports = &source.module.imports;
+        if home.bare && !imports.iter().any(|i| i.module_name == target_name) {
             new_edges.push((source_name.to_string(), target_name.to_string()));
         }
 

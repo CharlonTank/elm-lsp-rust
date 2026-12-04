@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 
-use super::resolve::{range_of, split_qid, text, Declared, Namespace};
+use super::resolve::{split_qid, Declared, Namespace};
 use super::{
     composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
     LAMDERA_PROTECTED_FILES,
 };
+use crate::field_inference::{range_of, text};
 use crate::parser::ElmParser;
 
 /// `path` with each part that the disk does not hold yet in the form a
@@ -460,18 +461,6 @@ fn import_alias<'a>(clause: tree_sitter::Node, content: &'a str) -> Option<&'a s
         .child_by_field_name("asClause")?
         .child_by_field_name("name")?;
     Some(&content[name.byte_range()])
-}
-
-/// The first child of a node that is of the kind
-pub(super) fn child_of_kind<'t>(
-    node: tree_sitter::Node<'t>,
-    kind: &str,
-) -> Option<tree_sitter::Node<'t>> {
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == kind);
-    found
 }
 
 #[cfg(test)]
