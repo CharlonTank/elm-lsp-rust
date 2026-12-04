@@ -5,7 +5,7 @@ use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
-use crate::diagnostics::{DiagnosticsProvider, NoVerdict};
+use crate::diagnostics::{get_diagnostics, NoVerdict};
 use crate::document::{Document, VariantInfo};
 use crate::parser::ElmParser;
 use crate::workspace::{BranchConfig, Namespace, SymbolReference, Target, Workspace};
@@ -63,7 +63,6 @@ pub struct ElmLanguageServer {
     /// The files beyond the source directories that the last index held,
     /// kept while there is none, for the next one to take over
     beyond_the_walk: RwLock<Vec<PathBuf>>,
-    diagnostics_provider: RwLock<DiagnosticsProvider>,
 }
 
 impl ElmLanguageServer {
@@ -75,7 +74,6 @@ impl ElmLanguageServer {
             root: RwLock::new(None),
             workspace: RwLock::new(None),
             beyond_the_walk: RwLock::new(Vec::new()),
-            diagnostics_provider: RwLock::new(DiagnosticsProvider::new()),
         }
     }
 
@@ -679,10 +677,6 @@ impl LanguageServer for ElmLanguageServer {
             if let Ok(path) = root_uri.to_file_path() {
                 tracing::info!("Initializing workspace at {:?}", path);
 
-                // Set diagnostics provider workspace root
-                if let Ok(mut diag) = self.diagnostics_provider.write() {
-                    diag.set_workspace_root(&path.to_string_lossy());
-                }
                 if let Ok(mut root) = self.root.write() {
                     *root = Some(path.clone());
                 }
@@ -1593,56 +1587,22 @@ impl LanguageServer for ElmLanguageServer {
 
                 tracing::info!("Getting diagnostics for {}", uri);
 
-                let report = self
-                    .diagnostics_provider
-                    .read()
-                    .map_err(|_| {
-                        NoVerdict::Other("The diagnostics provider is unavailable".to_string())
-                    })
-                    .and_then(|provider| provider.get_diagnostics(&uri));
-                let report = match report {
-                    Ok(report) => report,
+                let root = self.root.read().ok().and_then(|root| root.clone());
+                let report = root
+                    .ok_or_else(|| NoVerdict::Other(format!("No elm.json found for {}", uri)))
+                    .and_then(|root| get_diagnostics(&root, &uri));
+                Ok(Some(match report {
+                    Ok(report) => serde_json::json!({
+                        "uri": uri,
+                        "diagnostics": report.diagnostics,
+                        "elsewhere": report.elsewhere
+                    }),
                     // No verdict from the compiler. The caller must not take that for a clean build.
-                    Err(no_verdict) => {
-                        return Ok(Some(serde_json::json!({
-                            "error": no_verdict.to_string(),
-                            "noCompiler": no_verdict == NoVerdict::NoCompiler
-                        })))
-                    }
-                };
-
-                // Convert diagnostics to JSON-serializable format
-                let diagnostics_json: Vec<serde_json::Value> = report.diagnostics.iter().map(|d| {
-                    serde_json::json!({
-                        "range": {
-                            "start": { "line": d.range.start.line, "character": d.range.start.character },
-                            "end": { "line": d.range.end.line, "character": d.range.end.character }
-                        },
-                        "severity": match d.severity {
-                            Some(DiagnosticSeverity::ERROR) => 1,
-                            Some(DiagnosticSeverity::WARNING) => 2,
-                            Some(DiagnosticSeverity::INFORMATION) => 3,
-                            Some(DiagnosticSeverity::HINT) => 4,
-                            _ => 1
-                        },
-                        "message": d.message,
-                        "source": d.source
-                    })
-                }).collect();
-
-                let elsewhere_json: Vec<serde_json::Value> = report
-                    .elsewhere
-                    .iter()
-                    .map(
-                        |p| serde_json::json!({ "path": p.path, "line": p.line, "title": p.title }),
-                    )
-                    .collect();
-
-                Ok(Some(serde_json::json!({
-                    "uri": file_uri,
-                    "diagnostics": diagnostics_json,
-                    "elsewhere": elsewhere_json
-                })))
+                    Err(no_verdict) => serde_json::json!({
+                        "error": no_verdict.to_string(),
+                        "noCompiler": no_verdict == NoVerdict::NoCompiler
+                    }),
+                }))
             }
             CMD_SYNC_WITH_DISK => {
                 // No arguments. Brings the index in step with the project on
@@ -2896,10 +2856,7 @@ impl LanguageServer for ElmLanguageServer {
         }
     }
 
-    async fn formatting(
-        &self,
-        params: DocumentFormattingParams,
-    ) -> Result<Option<Vec<TextEdit>>> {
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = &params.text_document.uri;
         tracing::info!("formatting: uri={}", uri);
 
