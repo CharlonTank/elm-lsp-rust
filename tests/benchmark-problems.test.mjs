@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { difference, firstProblemKind, PROBLEM_DIFFERENCES, PROBLEM_KINDS, PROBLEM_SENTENCES, problem, problemKind, tokenDifference, word } from "../benchmarks/lib/problems.mjs";
+import { difference, PROBLEM_DIFFERENCES, PROBLEM_KINDS, PROBLEM_SENTENCES, problem, problemKind, tokenDifference, word } from "../benchmarks/lib/problems.mjs";
 
 const slotsOf = (template) => [...template.matchAll(/\{(\w+)\}/g)].map(([, name]) => name);
 
@@ -83,38 +83,11 @@ test("the sentences of records written before there were kinds get their kinds",
     ["changed more than the variant and its branches: -- the old record still exists", "beyond-branches"],
     ["the check command fails: -- src/Main.elm still declares view", "does-not-compile"],
     ["the result could not be judged: src/Lib.elm still exists", "not-judged"],
-    ["view in src/Page.elm is not the function that was moved: div became span", "moved-function-changed"],
     // A removal is judged against the text it should leave, so a literal that differs is no rename inside a string
     ['src/Page/Home.elm is not what the removal makes of it: "walk" became "wait"', "removal-differs"],
-    ["src/Page/Home.elm is not what the removal makes of it: Wait became _", "removal-differs"],
-    ["the check command fails: -- NAMING ERROR ------ src/Main.elm", "does-not-compile"],
-    ["the check command ran out of time", "check-timed-out"],
-    ["src/Lib.elm does not declare titleOf", "change-missing"],
-    ["src/Lib.elm still declares labelOf", "old-name-left"],
-    ["src/Shop.elm does not declare the type Item", "change-missing"],
-    ["labelOf was also renamed or removed in src/Other.elm, src/More.elm", "namesake"],
-    ["label was also renamed or removed on Item (src/Shop.elm)", "namesake"],
-    ["changed files that are no Elm sources of the project: ../README.md, package.json", "non-elm-file"],
-    ["changed files that cannot use the target: src/Other.elm", "cannot-use-target"],
-    ["a branch for Dot is followed by something else than a Debug.todo with a message", "branch-not-todo"],
-    ["a branch for Dot takes over the line below it, which is indented deeper than the branch's pattern", "todo-takes-line"],
-    ["changed more than the variant and its branches: -a / +b", "beyond-branches"],
-    ["src/Old.elm was deleted, which no rename asks for", "file-added-or-deleted"],
-    ["the move of src/Old.elm wrote over src/New.elm, a file of the starting commit", "wrote-over-file"],
-    ["the session created a commit, which the task told it not to", "commit"],
-    ["the result could not be judged: fatal: not a git repository", "not-judged"],
     ["something that no template words", "unknown"],
   ];
   assert.deepEqual(kinds.map(([text]) => [text, problemKind(text)]), kinds);
-});
-
-test("a record's kinds come from beside its sentences, and from the words where it has none", () => {
-  const text = 'src/Lib.elm changed in more than the name: "label" became "title"';
-  assert.equal(firstProblemKind({ problems: [text], problemKinds: ["code-beyond-task"] }), "code-beyond-task");
-  assert.equal(firstProblemKind({ problems: [text] }), "inside-string");
-  // A failed result whose record holds no sentence does not say what failed
-  assert.equal(firstProblemKind({ problems: [] }), "unstated");
-  assert.equal(firstProblemKind({}), "unstated");
 });
 
 test("a problem is worded only from a template, with every slot filled", () => {

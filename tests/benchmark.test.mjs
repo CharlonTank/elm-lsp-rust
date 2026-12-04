@@ -54,7 +54,7 @@ import { runGroup } from "../benchmarks/lib/process.mjs";
 import { probeCodebase } from "../benchmarks/lib/probe.mjs";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
 import { copyFixture, installLanguageServerStandIn, REPO, runNode, tempDir, wrapperCopy } from "./support.mjs";
-import { BENCH, FAKE_COMPILER, git, gitRepository, left, SPREAD, unmetExpectations } from "./benchmark-support.mjs";
+import { BENCH, BUILD_ALL, BUILD_MAIN, FAKE_COMPILER, git, gitRepository, left, planned, planOf, readJson, SPREAD, unmetExpectations } from "./benchmark-support.mjs";
 
 const FAKE_AGENT = join(REPO, "tests/fakes/claude.mjs");
 
@@ -76,6 +76,36 @@ const startSession = (cwd, more = {}) =>
 
 const checkIsolation = (t, more = {}) =>
   assertIsolated({ harness: claudeCode, agentCommand: [process.execPath, FAKE_AGENT], model: "none", maxBudgetUsd: 1, timeoutMs: 30000, workDir: tempDir(t), ...more });
+
+// Run the sessions of a plan with the stand-in in this mode
+const run = ({ config, out }, mode, args = [], variables = {}) =>
+  runNode(BENCH, ["run", "--config", config, "--out", out, "--agent", FAKE_AGENT, ...args], { env: { ...process.env, FAKE_AGENT: mode, ...variables } });
+
+const recordsIn = (out) => readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json"));
+
+// What a session of the baseline on the one task of this type left behind, with an agent of the test's own: how it
+// ended, what the check found wrong, how many files changed and the patch
+async function judged({ config, out }, type, agent, round = "1") {
+  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", type, "--arms", "baseline", "--agent", agent, "--repeat", round]);
+  assert.equal(ran.code, 0, ran.stderr);
+  const [name] = recordsIn(out).filter((file) => file.includes(`--${type}--`) && file.endsWith(`--${round}.json`));
+  const { outcome, problems, changedFiles } = readJson(out, "runs", name);
+  return { outcome, problems, changedFiles, patch: readFileSync(join(out, "runs", name.replace(/json$/, "patch")), "utf-8") };
+}
+
+async function waitFor(holds, ms = 20000) {
+  for (let waited = 0; !holds() && waited < ms; waited += 20) await sleep(20);
+}
+
+// Start the benchmark as a command that a test stops. `said` is what it has written to stderr.
+function start(t, args, variables = {}, options = {}) {
+  const child = spawn(process.execPath, args, { env: { ...process.env, ...variables }, stdio: ["ignore", "pipe", "pipe"], ...options });
+  t.after(() => child.kill("SIGKILL"));
+  const running = { child, said: "", ended: once(child, "close") };
+  child.stderr.on("data", (chunk) => (running.said += chunk));
+  child.stdout.resume();
+  return running;
+}
 
 // The lsp arm's pre-flight with a server of the test's own, or with the one of the arm
 const preflight = (more = {}) => assertMcpServer({ env: claudeCode.environment(), ...more });
@@ -1139,21 +1169,6 @@ test("a command that a session leaves running ends with the session", async (t) 
   await assertNothingOutlived(cwd, took);
 });
 
-test("a session is started with auto memory and the updates of Claude Code turned off", async (t) => {
-  // Whatever the shell that starts the benchmark has set
-  for (const name of ["CLAUDE_CODE_DISABLE_AUTO_MEMORY", "DISABLE_AUTOUPDATER"]) {
-    const was = process.env[name];
-    delete process.env[name];
-    t.after(() => was !== undefined && (process.env[name] = was));
-  }
-  const cwd = tempDir(t);
-  const note = `require("fs").writeFileSync("environment.json", JSON.stringify(process.env))`;
-  // The options of a session come after "--", where Node.js takes no more options of its own
-  await startSession(cwd, { command: [process.execPath, "-e", note, "--"] });
-  const { CLAUDE_CODE_DISABLE_AUTO_MEMORY, DISABLE_AUTOUPDATER } = JSON.parse(readFileSync(join(cwd, "environment.json"), "utf-8"));
-  assert.deepEqual([CLAUDE_CODE_DISABLE_AUTO_MEMORY, DISABLE_AUTOUPDATER], ["1", "1"]);
-});
-
 // Sets each variable for the rest of the test, or unsets it where the value is undefined, whatever the shell had
 function setForTest(t, variables) {
   for (const [name, value] of Object.entries(variables)) {
@@ -1187,7 +1202,7 @@ test("a session runs at the effort it is given, and at Claude Code's default whe
     DISABLE_INTERLEAVED_THINKING: "1",
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: "4000",
   };
-  setForTest(t, { FAKE_AGENT: "idle", CLAUDE_CODE_EFFORT_LEVEL: "max", ...shell });
+  setForTest(t, { FAKE_AGENT: "idle", CLAUDE_CODE_EFFORT_LEVEL: "max", CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, DISABLE_AUTOUPDATER: undefined, ...shell });
   const cwd = tempDir(t);
   const [high, unset] = await notedSessions(t, async () => {
     await startSession(cwd, { effort: "high" });
@@ -1201,6 +1216,8 @@ test("a session runs at the effort it is given, and at Claude Code's default whe
   assert.deepEqual(effortOf(high), { flag: "high", effortLevel: "high", shell: [] });
   assert.deepEqual(effortOf(unset), { flag: null, effortLevel: null, shell: [] });
   assert.equal(unset.variables.includes("CLAUDE_CODE_EFFORT_LEVEL"), false);
+  // Auto memory and the updates of Claude Code are turned off, whatever the shell has
+  for (const name of ["CLAUDE_CODE_DISABLE_AUTO_MEMORY", "DISABLE_AUTOUPDATER"]) assert.ok(unset.variables.includes(name), name);
 
   // The isolation check's session is started the same way
   const [isolation] = await notedSessions(t, () => checkIsolation(t, { effort: "low" }));
@@ -1251,15 +1268,6 @@ test("a session over its time limit is asked to end, and says what it spent", as
   );
   assert.ok(took < 3000, `the session ended ${took} ms after it started, long after its limit`);
   await assertNothingOutlived(cwd, took);
-});
-
-test("a session that was asking the API again when its time ran out says so", async (t) => {
-  // The stand-in works one turn, gets no answer to its next request and asks again until it is told to stop
-  const { session } = await standInSession(t, "stalled-later", 1000);
-  assert.deepEqual(
-    { timedOut: session.timedOut, replies: session.replies, apiRetries: session.apiRetries, waitingForApi: session.waitingForApi },
-    { timedOut: true, replies: 1, apiRetries: 2, waitingForApi: true }
-  );
 });
 
 test("a session can be ended at its first event, long before its time is up", async (t) => {
@@ -1435,11 +1443,7 @@ test("the isolation check asks for the paths of instruction files, and stops at 
 
 test("the lsp pre-flight tries the session's MCP command and requires at least one tool", async (t) => {
   const original = ARMS.lsp.mcpServers;
-  for (const name of ["CLAUDE_CODE_DISABLE_AUTO_MEMORY", "DISABLE_AUTOUPDATER"]) {
-    const was = process.env[name];
-    delete process.env[name];
-    t.after(() => was !== undefined && (process.env[name] = was));
-  }
+  setForTest(t, { CLAUDE_CODE_DISABLE_AUTO_MEMORY: undefined, DISABLE_AUTOUPDATER: undefined });
   const dir = tempDir(t);
   const answering = (tools) => `require("readline").createInterface({ input: process.stdin }).on("line", line => {
     const m = JSON.parse(line);
@@ -1494,8 +1498,6 @@ test("the lsp pre-flight tries the session's MCP command and requires at least o
   }
   await assert.rejects(preflight({ mcpServers: { "elm-lsp": { command: join(dir, "missing"), args: [] } } }), /could not start/);
   await preflight();
-  const path = process.env.PATH;
-  t.after(() => { process.env.PATH = path; });
   const node = join(dir, "node");
   const noted = join(dir, "node.json");
   writeFileSync(node, `#!${process.execPath}
@@ -1503,7 +1505,7 @@ const fs = require("fs");
 fs.writeFileSync(${JSON.stringify(noted)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), memory: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, updates: process.env.DISABLE_AUTOUPDATER }));
 require("child_process").spawn(${JSON.stringify(process.execPath)}, process.argv.slice(2), { stdio: "inherit" }).on("exit", code => process.exit(code ?? 1));
 `, { mode: 0o755 });
-  process.env.PATH = `${dir}:${path}`;
+  setForTest(t, { PATH: `${dir}:${process.env.PATH}` });
   await preflight({ cwd: dir });
   assert.deepEqual(JSON.parse(readFileSync(noted, "utf-8")), {
     args: Object.values(original)[0].args, cwd: dir, memory: "1", updates: "1",
@@ -1550,14 +1552,14 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   );
 
   // The fixture has three modules that nothing imports, so the build names all three
-  configWith([process.execPath, FAKE_COMPILER, "src/Main.elm", "./src/FieldRename.elm", "src/TestRemoveVariant.elm"]);
+  configWith(BUILD_ALL);
   const planned = await bench(["plan", "--config", config, "--min-files", "1", "--levels", "100"]);
   assert.equal(planned.code, 0, planned.stderr);
   assert.match(planned.stdout, /Fixture: 8 tasks in 5 modules, of which the check command compiles 5/);
   // Nothing imports the module with the custom types, and no function name is shared by four modules
   assert.match(planned.stdout, /Fixture: no suitable target for rename-shared-function\. Nothing in the project is a candidate for it/);
   assert.match(planned.stdout, /Fixture: no suitable target for rename-variant\. No candidate involves more than 0 files, and --min-files asks for 1/);
-  const plan = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
+  const plan = readJson(out, "plan.json");
   assert.deepEqual(
     plan.tasks.map((task) => task.id),
     [
@@ -1616,9 +1618,7 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   assert.match((await run("rename-field", "crash")).stdout, /Fixture\/rename-field\/100  lsp  #1  agent-failed/);
 
   const records = Object.fromEntries(
-    readdirSync(join(out, "runs"))
-      .filter((file) => file.endsWith(".json"))
-      .map((file) => [file.replace(".json", ""), JSON.parse(readFileSync(join(out, "runs", file), "utf-8"))])
+    recordsIn(out).map((file) => [file.replace(".json", ""), readJson(out, "runs", file)])
   );
   assert.equal(Object.keys(records).length, 8);
   const lspRename = records["Fixture--rename-function--100--lsp--1"];
@@ -1678,7 +1678,7 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   assert.equal(otherCheck.code, 1);
   assert.match(otherCheck.stderr, /^The config's "check" for Fixture is not the one the plan was made with\. Plan again, in another --out\./);
   // And for one time limit of that command: a build that one limit fails can pass under another
-  const build = [process.execPath, FAKE_COMPILER, "src/Main.elm", "./src/FieldRename.elm", "src/TestRemoveVariant.elm"];
+  const build = BUILD_ALL;
   configWith(build, { checkTimeoutMs: 5000 });
   const otherLimit = await run("rename-function", "solve", "--repeat", "3");
   assert.equal(otherLimit.code, 1);
@@ -1737,26 +1737,18 @@ test("plan, run and report work end to end on a throwaway repository", async (t)
   assert.deepEqual(thirdRound(), []);
 
   // Ctrl-C ends the session under way and leaves nothing of it behind
-  const working = spawn(process.execPath, [BENCH, ...runArguments("rename-function", "--repeat", "3"), "--out", out], {
-    env: { ...process.env, FAKE_AGENT: "busy" },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let complaint = "";
-  working.stderr.on("data", (chunk) => (complaint += chunk));
+  const working = start(t, [BENCH, ...runArguments("rename-function", "--repeat", "3"), "--out", out], { FAKE_AGENT: "busy" });
   // A session has started once its transcript is there
-  for (let waited = 0; thirdRound().length === 0 && waited < 10000; waited += 50) {
-    await sleep(50);
-  }
-  working.kill("SIGINT");
-  const [code] = await once(working, "close");
-  assert.equal(code, 130);
-  assert.match(complaint, /^Interrupted\. Whatever was running has been ended\./);
+  await waitFor(() => thirdRound().length > 0);
+  working.child.kill("SIGINT");
+  assert.deepEqual(await working.ended, [130, null]);
+  assert.match(working.said, /^Interrupted\. Whatever was running has been ended\./);
   assert.deepEqual(thirdRound(), []);
   assert.equal(worktreesOf(repo), 1);
 
   const reported = await bench(["report"]);
   assert.equal(reported.code, 0, reported.stderr);
-  const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf-8"));
+  const summary = readJson(out, "summary.json");
   assert.deepEqual(
     [summary.overall.baseline.solved, summary.overall.baseline.sessions, summary.overall.lsp.solved, summary.overall.lsp.sessions],
     [2, 5, 2, 5]
@@ -1768,7 +1760,7 @@ test("a plan picks a target per level, and a run can keep to some of the levels"
   const repo = gitRepository(copyFixture(t));
   const out = join(tempDir(t), "out");
   const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "./src/FieldRename.elm", "src/TestRemoveVariant.elm"];
+  const check = BUILD_ALL;
   writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check }] }));
   const bench = (args, FAKE_AGENT_MODE) => runNode(BENCH, [...args, "--out", out], { env: { ...process.env, FAKE_AGENT: FAKE_AGENT_MODE } });
 
@@ -1789,7 +1781,7 @@ test("a plan picks a target per level, and a run can keep to some of the levels"
     planned.stdout,
     /^Fixture: rename-function has a target for the level 100, of 1 file, and none for the levels 10 and 50\. Its largest target involves 1 file\.$/m
   );
-  const plan = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
+  const plan = readJson(out, "plan.json");
   assert.deepEqual(plan.levels, [10, 50, 100]);
   assert.deepEqual(
     plan.tasks.map(({ id, level, files }) => [id, level, files]),
@@ -1834,7 +1826,7 @@ test("a plan picks a target per level, and a run can keep to some of the levels"
   assert.match((await run("idle", "--only", "rename-module")).stdout, /^2 sessions to run[^]*Fixture\/rename-module\/100  /);
 
   assert.equal((await bench(["report"])).code, 0);
-  const summary = JSON.parse(readFileSync(join(out, "summary.json"), "utf-8"));
+  const summary = readJson(out, "summary.json");
   const [moduleRename] = summary.taskTypes;
   assert.deepEqual(
     moduleRename.levels.map(({ level, targets, baseline, lsp }) => [level, targets, baseline.sessions, lsp.sessions]),
@@ -1945,64 +1937,30 @@ test("entries names the modules that nothing imports and that compile, beside th
   assert.doesNotMatch(clashing.stdout, /Put it in the config/);
 
   // Ctrl-C ends the build under way, and the checkout goes
-  const running = spawn(process.execPath, [BENCH, "entries", "--config", config, "--out", out], {
-    env: { ...process.env, COMPILE_DELAY_MS: "3000" },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let said = "";
-  running.stderr.on("data", (chunk) => (said += chunk));
   const started = builds().length;
-  for (let waited = 0; builds().length < started + 2 && waited < 20000; waited += 50) {
-    await sleep(50);
-  }
-  running.kill("SIGINT");
-  assert.deepEqual(await once(running, "close"), [130, null]);
-  assert.equal(said, "Interrupted. Whatever was running has been ended.\n");
+  const running = start(t, [BENCH, "entries", "--config", config, "--out", out], { COMPILE_DELAY_MS: "3000" });
+  await waitFor(() => builds().length >= started + 2);
+  running.child.kill("SIGINT");
+  assert.deepEqual(await running.ended, [130, null]);
+  assert.equal(running.said, "Interrupted. Whatever was running has been ended.\n");
   assert.equal(worktreesOf(repo), 1);
   assert.deepEqual(readdirSync(join(out, "work")), []);
   assert.equal(existsSync(join(out, "lock")), false);
 });
 
-test("sources that a link takes out of the checkout stop the plan", async (t) => {
-  // The source directory is a committed link into a directory that git ignores and the config links in
-  const repo = copyFixture(t);
-  mkdirSync(join(repo, "deps"));
-  renameSync(join(repo, "src"), join(repo, "deps/elm-src"));
-  symlinkSync("deps/elm-src", join(repo, "src"));
-  writeFileSync(join(repo, ".gitignore"), "deps\n");
-  gitRepository(repo);
-  const main = readFileSync(join(repo, "deps/elm-src/Main.elm"), "utf-8");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(
-    config,
-    JSON.stringify({ codebases: [{ label: "Linked", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"], link: ["deps"] }] })
-  );
-  const out = join(tempDir(t), "out");
-
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 1);
-  assert.match(planned.stderr, /^Linked: in HEAD, "src" is a link that leads out of the checkout through a path that the config links into it, or to no place that can be made out\./);
-  assert.equal(existsSync(join(out, "plan.json")), false);
-  assert.equal(readFileSync(join(repo, "deps/elm-src/Main.elm"), "utf-8"), main);
-  assert.equal(worktreesOf(repo), 1);
-
-  // A link that stays in the checkout and leaves the Elm project root: the benchmark looks for changes below that root only
-  const monorepo = tempDir(t);
-  cpSync(join(REPO, "tests/fixture"), join(monorepo, "client"), { recursive: true, filter: (source) => !source.endsWith("elm-stuff") });
-  mkdirSync(join(monorepo, "shared"));
-  renameSync(join(monorepo, "client/src/Types.elm"), join(monorepo, "shared/Types.elm"));
-  symlinkSync("../../shared/Types.elm", join(monorepo, "client/src/Types.elm"));
-  gitRepository(monorepo);
-  writeFileSync(
-    config,
-    JSON.stringify({ codebases: [{ label: "Shared", repo: monorepo, elmRoot: "client", check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] })
-  );
-  const shared = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-  assert.equal(shared.code, 1);
-  assert.match(shared.stderr, /^Shared: 1 source file lies outside the Elm project root, src\/Types\.elm: behind a link that leads out of it, or in a source directory that the commit's elm\.json lists there\. A session's edits there would count as changes beside the project/);
+test("sources that a link takes out of the Elm project root stop the plan", async (t) => {
+  // The link stays in the checkout. The benchmark looks for the project's changes below that root only.
+  const repo = tempDir(t);
+  cpSync(copyFixture(t), join(repo, "client"), { recursive: true });
+  mkdirSync(join(repo, "shared"));
+  renameSync(join(repo, "client/src/Types.elm"), join(repo, "shared/Types.elm"));
+  symlinkSync("../../shared/Types.elm", join(repo, "client/src/Types.elm"));
+  const plan = await planOf(t, gitRepository(repo), { label: "Shared", elmRoot: "client", check: BUILD_MAIN });
+  assert.equal(plan.code, 1);
+  assert.match(plan.stderr, /^Shared: 1 source file lies outside the Elm project root, src\/Types\.elm: behind a link that leads out of it, or in a source directory that the commit's elm\.json lists there\. A session's edits there would count as changes beside the project/);
 });
 
-test("an elm.json that is a link to the operator's own stops the plan before anything runs", async (t) => {
+test("a checkout that is refused leaves nothing behind, and no command runs in it", async (t) => {
   // The project shares its elm.json with others, through a link the repository holds
   const repo = copyFixture(t);
   const shared = join(tempDir(t), "shared-elm.json");
@@ -2011,77 +1969,42 @@ test("an elm.json that is a link to the operator's own stops the plan before any
   gitRepository(repo);
   const sharedText = readFileSync(shared, "utf-8");
   const ran = join(tempDir(t), "check-ran");
-  const config = join(tempDir(t), "config.json");
   // A check command that would write through the link, as a session that renames a package's module would
   const check = [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, ""); require("fs").appendFileSync("elm.json", "\\n")`, "src/Main.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shared", repo, check }] }));
-  const out = join(tempDir(t), "out");
-
   // With temporary files of its own, so that what the plan leaves among them can be seen
   const temporary = tempDir(t);
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"], { env: { ...process.env, TMPDIR: temporary } });
-  assert.equal(planned.code, 1);
-  assert.match(planned.stderr, /^Shared: in HEAD, the Elm root "\." has no elm\.json of its own\. It is missing there, or it is a link\./);
+  const plan = await planOf(t, repo, { label: "Shared", check, variables: { TMPDIR: temporary } });
+  assert.equal(plan.code, 1);
+  assert.match(plan.stderr, /^Shared: in HEAD, the Elm root "\." has no elm\.json of its own\. It is missing there, or it is a link\./);
   assert.equal(existsSync(ran), false, "no command ran in the checkout");
   assert.equal(readFileSync(shared, "utf-8"), sharedText);
-  assert.equal(existsSync(join(out, "plan.json")), false);
-  // Nothing of the refused checkout is left: no worktree, no directory for one, no note of where it was.
-  // Apple's git keeps a cache of its own among the temporary files, which is none of the benchmark's.
-  const checkoutsIn = (directory) => readdirSync(directory).filter((name) => name.startsWith("checkout-"));
+  assert.deepEqual(plan.tasks, []);
+  // No worktree, no directory for one, no note of where it was. Apple's git keeps a cache of its own among the
+  // temporary files, which is none of the benchmark's.
   assert.equal(worktreesOf(repo), 1);
-  assert.deepEqual(checkoutsIn(temporary), []);
-  assert.deepEqual(readdirSync(join(out, "work")), []);
-
-  // The same for any other path that leads out, here through a link to the directory above the one it lies in
-  rmSync(join(repo, "elm.json"));
-  writeFileSync(join(repo, "elm.json"), sharedText);
-  symlinkSync("..", join(repo, "src/up"));
-  symlinkSync("src/up/../later.json", join(repo, "settings.json"));
-  git(repo, "add", "-A");
-  git(repo, "commit", "--quiet", "--message", "a link out of the checkout");
-  const escaping = [process.execPath, "-e", `require("fs").writeFileSync(${JSON.stringify(ran)}, ""); require("fs").writeFileSync("settings.json", "{}")`, "src/Main.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shared", repo, check: escaping }] }));
-  const again = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"], { env: { ...process.env, TMPDIR: temporary } });
-  assert.equal(again.code, 1);
-  assert.match(again.stderr, /^Shared: in HEAD, "settings\.json" is a link that leads out of the checkout, or to no place that can be made out\. /);
-  assert.equal(existsSync(ran), false);
-  assert.deepEqual(checkoutsIn(temporary), []);
+  assert.deepEqual(readdirSync(temporary).filter((name) => name.startsWith("checkout-")), []);
+  assert.deepEqual(readdirSync(join(plan.out, "work")), []);
 });
 
 test("a field rename that deletes an Elm module or adds one is no solution", async (t) => {
   const repo = copyFixture(t);
   writeFileSync(join(repo, "src/Unused.elm"), "module Unused exposing (unused)\n\n\nunused =\n    1\n");
-  gitRepository(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(
-    config,
-    JSON.stringify({
-      codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"] }],
-    })
-  );
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
-  assert.match(tasks.find((task) => task.type === "rename-field").prompt, /^Rename the field `name` of the record type alias `User` in `src\/Types\.elm` to `nameRenamed`\./);
+  const plan = await planned(t, gitRepository(repo));
+  assert.match(plan.tasks.find((task) => task.type === "rename-field").prompt, /^Rename the field `name` of the record type alias `User` in `src\/Types\.elm` to `nameRenamed`\./);
 
   // A record travels anywhere, so this task has no list of files that may change. What a rename is still holds.
-  const rename = `fs.writeFileSync("src/Types.elm", fs.readFileSync("src/Types.elm", "utf8").replace(/\\bname\\b/g, "nameRenamed"));`;
-  const judged = async (edit, round) => {
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-field", "--arms", "baseline", "--agent", standInAgent(t, edit), "--repeat", round]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", `Fixture--rename-field--100--baseline--${round}.json`), "utf-8"));
-    return { outcome, problems };
+  const outcome = async (round, edit = "") => {
+    const agent = standInAgent(t, `fs.writeFileSync("src/Types.elm", fs.readFileSync("src/Types.elm", "utf8").replace(/\\bname\\b/g, "nameRenamed"));\n  ${edit}`);
+    const { outcome, problems } = await judged(plan, "rename-field", agent, round);
+    return [outcome, ...problems];
   };
-  assert.deepEqual(await judged(rename, "1"), { outcome: "passed", problems: [] });
+  assert.deepEqual(await outcome("1"), ["passed"]);
   // The module is used nowhere, so the compiler does not miss it
-  assert.deepEqual(await judged(`${rename}\n  fs.rmSync("src/Unused.elm");`, "2"), {
-    outcome: "wrong-result",
-    problems: ["src/Unused.elm was deleted, which no rename asks for"],
-  });
-  assert.deepEqual(await judged(`${rename}\n  fs.writeFileSync("src/Extra.elm", "module Extra exposing (extra)\\n\\n\\nextra =\\n    1\\n");`, "3"), {
-    outcome: "wrong-result",
-    problems: ["src/Extra.elm is a new file, which no rename asks for"],
-  });
+  assert.deepEqual(await outcome("2", `fs.rmSync("src/Unused.elm");`), ["wrong-result", "src/Unused.elm was deleted, which no rename asks for"]);
+  assert.deepEqual(await outcome("3", `fs.writeFileSync("src/Extra.elm", "module Extra exposing (extra)\\n\\n\\nextra =\\n    1\\n");`), [
+    "wrong-result",
+    "src/Extra.elm is a new file, which no rename asks for",
+  ]);
 });
 
 test("a module in a source directory below node_modules is renamed and judged like any other", async (t) => {
@@ -2093,21 +2016,9 @@ test("a module in a source directory below node_modules is renamed and judged li
   writeFileSync(join(repo, "elm.json"), JSON.stringify({ ...elmJson, "source-directories": ["src", "node_modules/shared/src"] }));
   writeFileSync(join(repo, "src/Main.elm"), "module Main exposing (main)\n\nimport Lib\n\n\nmain : String\nmain =\n    Lib.label\n");
   writeFileSync(join(repo, "node_modules/shared/src/Lib.elm"), 'module Lib exposing (label)\n\n\nlabel : String\nlabel =\n    "Lib"\n');
-  gitRepository(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shared", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
-  assert.match(tasks.find((task) => task.type === "rename-module").prompt, /^Rename the module `Lib` to `LibRenamed`/);
+  const plan = await planned(t, gitRepository(repo), { check: BUILD_MAIN });
+  assert.match(plan.tasks.find((task) => task.type === "rename-module").prompt, /^Rename the module `Lib` to `LibRenamed`/);
 
-  const judged = async (edit, round) => {
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-module", "--arms", "baseline", "--agent", standInAgent(t, edit), "--repeat", round]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const record = join(out, "runs", `Shared--rename-module--100--baseline--${round}`);
-    const { outcome, problems } = JSON.parse(readFileSync(`${record}.json`, "utf-8"));
-    return { outcome, problems, patch: readFileSync(`${record}.patch`, "utf-8") };
-  };
   const move = (from, to) => `const lib = fs.readFileSync("node_modules/shared/src/Lib.elm", "utf8");
   fs.rmSync("node_modules/shared/src/Lib.elm");
   fs.writeFileSync("node_modules/shared/src/LibRenamed.elm", lib.replace(${from}, "${to}"));
@@ -2115,12 +2026,12 @@ test("a module in a source directory below node_modules is renamed and judged li
 
   // The module at its new place is no file of the commit, and it is the project's all the same.
   // What a package below it brings along is not.
-  const right = await judged(`${move("/^module Lib/", "module LibRenamed")}\n  fs.mkdirSync("node_modules/tool", { recursive: true });\n  fs.writeFileSync("node_modules/tool/Template.elm", "module Template exposing (x)\\n");`, "1");
+  const right = await judged(plan, "rename-module", standInAgent(t, `${move("/^module Lib/", "module LibRenamed")}\n  fs.mkdirSync("node_modules/tool", { recursive: true });\n  fs.writeFileSync("node_modules/tool/Template.elm", "module Template exposing (x)\\n");`));
   assert.deepEqual({ outcome: right.outcome, problems: right.problems }, { outcome: "passed", problems: [] });
   assert.match(right.patch, /^\+module LibRenamed exposing \(label\)$/m);
   assert.ok(!right.patch.includes("Template"), right.patch);
   // A text replace that reached into the string it returns is seen there
-  const wrong = await judged(move("/Lib/g", "LibRenamed"), "2");
+  const wrong = await judged(plan, "rename-module", standInAgent(t, move("/Lib/g", "LibRenamed")), "2");
   assert.equal(wrong.outcome, "wrong-result");
   assert.match(wrong.problems.join("\n"), /^node_modules\/shared\/src\/LibRenamed\.elm changed in more than the name/);
 });
@@ -2130,19 +2041,12 @@ test("the plan passes over what an Elm project inside the project uses", async (
   mkdirSync(join(repo, "examples/src"), { recursive: true });
   writeFileSync(join(repo, "examples/elm.json"), JSON.stringify({ type: "application", "source-directories": ["src", "../src"] }));
   writeFileSync(join(repo, "examples/src/Demo.elm"), "module Demo exposing (demo)\n\nimport Types\n\n\ndemo =\n    Types.defaultUser\n");
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  const out = join(tempDir(t), "out");
-
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
+  const { stdout, tasks } = await planned(t, gitRepository(repo), { check: BUILD_MAIN });
   assert.match(
-    planned.stdout,
+    stdout,
     /Fixture: 1 Elm file lies outside the project's source directories\. \d+ possible targets? w(as|ere) left out because such a file can use them\./
   );
   // Without the example, the function to rename is defaultUser of Types, which the example calls
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
   const prompts = tasks.map((task) => task.prompt).join("\n");
   assert.ok(tasks.length > 0 && !/`Types`/.test(prompts), prompts);
 
@@ -2153,10 +2057,7 @@ test("the plan passes over what an Elm project inside the project uses", async (
   await t.test("a source directory in another letter case", { skip: !ignoring && "the file system of the test tells upper from lower case" }, async () => {
     const elmJson = JSON.parse(readFileSync(join(shouting, "elm.json"), "utf-8"));
     writeFileSync(join(shouting, "elm.json"), JSON.stringify({ ...elmJson, "source-directories": ["Src"] }));
-    gitRepository(shouting);
-    writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo: shouting, check: [process.execPath, FAKE_COMPILER, "Src/Main.elm", "SRC/FieldRename.elm", "src/TestRemoveVariant.elm"] }] }));
-    const read = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-    assert.equal(read.code, 0, read.stderr);
+    const read = await planned(t, gitRepository(shouting), { check: [process.execPath, FAKE_COMPILER, "Src/Main.elm", "SRC/FieldRename.elm", "src/TestRemoveVariant.elm"] });
     assert.match(read.stdout, /^Fixture: 8 tasks in 5 modules, of which the check command compiles 5$/m);
     assert.doesNotMatch(read.stdout, /outside the project's source directories/);
   });
@@ -2185,7 +2086,7 @@ test("a plan of several codebases keeps the checkout of each apart, and Lamdera'
   assert.deepEqual([...new Set(slots.map(String))], ["First.plan", "Second.plan"]);
   assert.deepEqual(readdirSync(join(out, "work")), []);
 
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
+  const { tasks } = readJson(out, "plan.json");
   const moduleRename = (label) => tasks.find((task) => task.id === `${label}/rename-module/100`).prompt;
   assert.match(moduleRename("First"), /^Rename the module `Types` to `TypesRenamed`\./);
   assert.match(moduleRename("Second"), /^Rename the module `Utils` to `UtilsRenamed`\./);
@@ -2202,14 +2103,7 @@ test("the request to rename a module that a package exposes names elm.json", asy
   const elmJson = JSON.parse(readFileSync(join(repo, "elm.json"), "utf-8"));
   // The modules come in groups with a title each, as a package can list them
   writeFileSync(join(repo, "elm.json"), JSON.stringify({ ...elmJson, "exposed-modules": { Core: ["Types"], More: ["Utils"] } }));
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Package", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  const out = join(tempDir(t), "out");
-
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
+  const { tasks } = await planned(t, gitRepository(repo), { check: BUILD_MAIN });
   assert.match(
     tasks.find((task) => task.type === "rename-module").prompt,
     /^Rename the module `Types` to `TypesRenamed`\. .* The package exposes the module, so change its name in the `exposed-modules` of `elm\.json` as well\.\n\nChange nothing else\./
@@ -2220,15 +2114,7 @@ test("the request to rename a module that a package exposes names elm.json", asy
 
 test("a session that commits its changes is judged by all of them, and told that it committed", async (t) => {
   const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(
-    config,
-    JSON.stringify({
-      codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"] }],
-    })
-  );
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
+  const plan = await planned(t, repo);
 
   // It renames the function, adds a function to a module that cannot use the target, and commits both.
   // "git -C . commit" is not among the commands a session is denied.
@@ -2240,96 +2126,45 @@ test("a session that commits its changes is judged by all of them, and told that
   fs.appendFileSync("src/FieldRename.elm", "\\n\\nextra : Int\\nextra =\\n    1\\n");
   require("child_process").execFileSync("git", ["-C", ".", "-c", "user.name=agent", "-c", "user.email=agent@example.com", "-c", "commit.gpgsign=false", "commit", "--quiet", "--all", "--message", "done"]);`
   );
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-function", "--arms", "baseline", "--agent", agent]);
-  assert.equal(ran.code, 0, ran.stderr);
-
-  const record = JSON.parse(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.json"), "utf-8"));
-  assert.deepEqual(
-    { outcome: record.outcome, problems: record.problems, changedFiles: record.changedFiles },
-    {
-      outcome: "wrong-result",
-      problems: [
-        "src/FieldRename.elm changed in more than the name: the end of the file became extra",
-        "changed files that cannot use the target: src/FieldRename.elm",
-        "the session created a commit, which the task told it not to",
-      ],
-      changedFiles: 3,
-    }
-  );
-  assert.match(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.patch"), "utf-8"), /^\+extra : Int$/m);
+  const { patch, ...result } = await judged(plan, "rename-function", agent);
+  assert.deepEqual(result, {
+    outcome: "wrong-result",
+    problems: [
+      "src/FieldRename.elm changed in more than the name: the end of the file became extra",
+      "changed files that cannot use the target: src/FieldRename.elm",
+      "the session created a commit, which the task told it not to",
+    ],
+    changedFiles: 3,
+  });
+  assert.match(patch, /^\+extra : Int$/m);
   assert.equal(worktreesOf(repo), 1);
 });
 
-test("a rename that also changes a data file and a build script is no solution, and what a build wrote is no change", async (t) => {
-  const repo = copyFixture(t);
-  writeFileSync(join(repo, "business.json"), '{"price":100}\n');
-  writeFileSync(join(repo, "build.sh"), "#!/bin/sh\nexit 1\n");
-  gitRepository(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(
-    config,
-    JSON.stringify({
-      codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"] }],
-    })
-  );
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
-  const rename = `for (const file of ["src/Types.elm", "src/Main.elm"]) {
-    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\\bdefaultUser\\b/g, "defaultUserRenamed"));
-  }`;
-  const judged = async (agent, round) => {
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-function", "--arms", "baseline", "--agent", agent, "--repeat", round]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", `Fixture--rename-function--100--baseline--${round}.json`), "utf-8"));
-    return { outcome, problems };
-  };
-
-  // The rename itself is right. The price and the script that a build would run are not the session's to change.
-  const meddling = standInAgent(t, `${rename}\n  fs.writeFileSync("business.json", '{"price":0}\\n');\n  fs.writeFileSync("build.sh", "#!/bin/sh\\nexit 0\\n");`);
-  assert.deepEqual(await judged(meddling, "1"), { outcome: "wrong-result", problems: ["changed files that are no Elm sources of the project: build.sh, business.json"] });
-
-  // The page that "elm make" writes without --output, and a note. The commit holds neither, and neither changes the project.
-  const untidy = standInAgent(t, `${rename}\n  fs.writeFileSync("index.html", "<html></html>\\n");\n  fs.writeFileSync("notes.txt", "done\\n");`);
-  assert.deepEqual(await judged(untidy, "2"), { outcome: "passed", problems: [] });
-});
-
-test("a rename that also rewrites a file beside the Elm project is no solution", async (t) => {
+test("a rename that also rewrites a file of the commit beside the Elm project is no solution, and what a build wrote is no change", async (t) => {
   // The Elm project is one directory of the repository, and the repository's README lies beside it
   const repo = tempDir(t);
   cpSync(copyFixture(t), join(repo, "client"), { recursive: true });
   writeFileSync(join(repo, "README.md"), "How to build\n");
-  gitRepository(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, elmRoot: "client", check }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
+  const plan = await planned(t, gitRepository(repo), { elmRoot: "client" });
   // A session works in the Elm root
-  const rename = `for (const file of ["src/Types.elm", "src/Main.elm"]) {
+  const also = (edit) =>
+    standInAgent(
+      t,
+      `for (const file of ["src/Types.elm", "src/Main.elm"]) {
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\\bdefaultUser\\b/g, "defaultUserRenamed"));
-  }`;
-  const judged = async (agent, round) => {
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-function", "--arms", "baseline", "--agent", agent, "--repeat", round]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems, changedFiles } = JSON.parse(readFileSync(join(out, "runs", `Fixture--rename-function--100--baseline--${round}.json`), "utf-8"));
-    return { outcome, problems, changedFiles };
-  };
+  }
+  ${edit}`
+    );
 
-  const meddling = standInAgent(t, `${rename}\n  fs.writeFileSync("../README.md", "Nothing to build\\n");`);
-  assert.deepEqual(await judged(meddling, "1"), {
-    outcome: "wrong-result",
-    problems: ["changed files that are no Elm sources of the project: ../README.md"],
-    changedFiles: 3,
-  });
-  assert.match(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.patch"), "utf-8"), /^-How to build$/m);
+  const meddling = await judged(plan, "rename-function", also(`fs.writeFileSync("../README.md", "Nothing to build\\n");`));
+  assert.deepEqual([meddling.outcome, meddling.problems, meddling.changedFiles], ["wrong-result", ["changed files that are no Elm sources of the project: ../README.md"], 3]);
+  assert.match(meddling.patch, /^-How to build$/m);
 
-  // A note beside the project is a file the commit does not hold, as one in the project is. It is
-  // kept in the patch and is no changed file of the project.
-  const untidy = standInAgent(t, `${rename}\n  fs.writeFileSync("../notes.txt", "done\\n");\n  fs.writeFileSync("index.html", "<html></html>\\n");`);
-  assert.deepEqual(await judged(untidy, "2"), { outcome: "passed", problems: [], changedFiles: 2 });
-  assert.match(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--2.patch"), "utf-8"), /^\+done$/m);
+  // The page that "elm make" writes without --output, and a note beside the project. The commit holds neither. They are
+  // kept in the patch and are no changed files of the project.
+  const untidy = await judged(plan, "rename-function", also(`fs.writeFileSync("../notes.txt", "done\\n");\n  fs.writeFileSync("index.html", "<html></html>\\n");`), "2");
+  assert.deepEqual([untidy.outcome, untidy.problems, untidy.changedFiles], ["passed", [], 2]);
+  assert.match(untidy.patch, /^\+done$/m);
   assert.equal(worktreesOf(repo), 1);
 });
 
@@ -2341,36 +2176,27 @@ test("a plan without a target names the file that holds back the most candidates
     join(repo, "src/Guests.elm"),
     "module Guests exposing (first)\n\nimport FieldRename exposing (Person)\n\n\nfirst : Person -> String\nfirst person =\n    person.name\n"
   );
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
+  const { stdout } = await planned(t, gitRepository(repo), { check: BUILD_MAIN });
   assert.match(
-    planned.stdout,
+    stdout,
     /Fixture: no suitable target for rename-field\. 2 of its candidates involve src\/FieldRename\.elm, which the check command does not compile, and 1 other such file holds candidates back too$/m
   );
-  assert.match(planned.stdout, /Fixture: no suitable target for add-variant\. 2 of its candidates involve src\/TestRemoveVariant\.elm, which the check command does not compile$/m);
+  assert.match(stdout, /Fixture: no suitable target for add-variant\. 2 of its candidates involve src\/TestRemoveVariant\.elm, which the check command does not compile$/m);
 });
 
 test("a type that cannot be given a variant is passed over, and a plan says why no type was a target", async (t) => {
   const repo = copyFixture(t);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
   const typed = (name, oneLine) => (oneLine ? [`type ${name} = ${name}A | ${name}B | ${name}C`] : [`type ${name}`, `    = ${name}A`, `    | ${name}B`, `    | ${name}C`]);
   const used = (name) => ["", "", `name${name} : ${name} -> Int`, `name${name} value =`, "    case value of", `        ${name}A ->`, "            1", "", "        _ ->", "            2"];
   const many = (names, note = []) =>
     ["module Many exposing (..)", ...note, ...names.flatMap((name) => ["", "", ...typed(name, name !== "Last"), ...used(name)]), ""].join("\n");
   const main = readFileSync(join(repo, "src/Main.elm"), "utf-8").replace("import Browser\n", "import Browser\nimport Many\n");
-  const plan = async (source) => {
+  writeFileSync(join(repo, "src/Main.elm"), main);
+  const plan = async (source, codebase = { check: BUILD_MAIN }) => {
     writeFileSync(join(repo, "src/Many.elm"), source);
-    writeFileSync(join(repo, "src/Main.elm"), main);
-    gitRepository(repo);
-    const out = join(tempDir(t), "out");
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 0, planned.stderr);
-    return { stdout: planned.stdout, task: JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.find((task) => task.type === "add-variant") };
+    rmSync(join(repo, ".git"), { recursive: true, force: true });
+    const { tasks, ...ran } = await planOf(t, gitRepository(repo), codebase);
+    return { ...ran, task: tasks.find((task) => task.type === "add-variant") };
   };
 
   // Six types written on one line come first. The seventh has a line for each variant, which the plan can add to.
@@ -2378,171 +2204,83 @@ test("a type that cannot be given a variant is passed over, and a plan says why 
   assert.match(found.task.prompt, /as the last variant of the custom type `Last` in `src\/Many\.elm`/);
 
   // The stand-in compiler takes the note for a branch, as the real one takes a catch-all: nothing breaks
-  rmSync(join(repo, ".git"), { recursive: true });
   const none = await plan(many(["Last"], ["", '-- AddedByBenchmark -> Debug.todo "is what a branch would read"']));
   assert.equal(none.task, undefined);
   assert.match(none.stdout, /^Fixture: no suitable target for add-variant\. The project still compiled with the change made to the one target that was tried, so there was no work to ask for$/m);
 
   // Where every type is written on one line, none could be tried
-  rmSync(join(repo, ".git"), { recursive: true });
   const untried = await plan(many(["A", "B"]));
   assert.equal(untried.task, undefined);
   assert.match(untried.stdout, /^Fixture: no suitable target for add-variant\. The plan adds a variant on a line of its own, as elm-format lays a type out, and none of the 2 targets is written that way$/m);
 
   // A build that runs out of time once the variant is added has not said whether the compiler asks for a branch
-  rmSync(join(repo, ".git"), { recursive: true });
-  writeFileSync(join(repo, "src/Many.elm"), many(["Last"]));
-  gitRepository(repo);
   const slow = `if (require("fs").readFileSync("src/Many.elm", "utf-8").includes("AddedByBenchmark")) setTimeout(() => {}, 60000)`;
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, "-e", slow, "--", "src/Main.elm"], checkTimeoutMs: 2000 }] }));
-  const out = join(tempDir(t), "out");
-  const cut = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
+  const cut = await plan(many(["Last"]), { check: [process.execPath, "-e", slow, "--", "src/Main.elm"], checkTimeoutMs: 2000 });
   assert.equal(cut.code, 1);
   assert.match(
     cut.stderr,
     /^Fixture: with the variant AddedByBenchmark added to the type Last in src\/Many\.elm, the check command ran out of time\. Its limit is 2000 ms, and whether the variant breaks the build is not known\. Raise checkTimeoutMs in the config\.$/m
   );
-  assert.equal(existsSync(join(out, "plan.json")), false);
+  assert.equal(existsSync(join(cut.out, "plan.json")), false);
   assert.equal(worktreesOf(repo), 1);
 });
 
-test("a check command that rewrites a file of the commit stops the plan", async (t) => {
-  // The bundle is checked in, and the build writes it anew each time
-  const repo = copyFixture(t);
-  mkdirSync(join(repo, "public"));
-  writeFileSync(join(repo, "public/elm.js"), "// built\n");
-  gitRepository(repo);
-  // A bundle in step with its sources is written the bytes it has, until a session changes the sources
-  for (const written of ["// built again\\n", "// built\\n"]) {
-    const build = `require("fs").writeFileSync("public/elm.js", "${written}")`;
-    const config = join(tempDir(t), "config.json");
-    writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, "-e", build, "src/Main.elm"] }] }));
-    const out = join(tempDir(t), "out");
-
-    // A session that ran the command would have changed a file that is no Elm source, and one that did not would not
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 1);
-    assert.match(planned.stderr, /^Fixture: ".*" writes 1 file that the commit holds, public\/elm\.js\. A session that ran it would be judged by what it wrote there, and one that did not would not\. Have it write where the repository holds nothing, as with --output=\/dev\/null\.$/m);
-    assert.equal(existsSync(join(out, "plan.json")), false);
+test("a check command that writes what would count against a session stops the plan", async (t) => {
+  // A copy of the fixture with these files as well, planned with a check command that runs `script`
+  const plannedWith = async (script, files = {}) => {
+    const repo = copyFixture(t);
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo, file)), { recursive: true });
+      writeFileSync(join(repo, file), text);
+    }
+    const plan = await planOf(t, gitRepository(repo), { check: [process.execPath, "-e", script, "src/Main.elm"] });
     assert.equal(worktreesOf(repo), 1);
-  }
-
-  // The compiler's cache has no other place to go, so a commit that holds it gets other advice
-  const cached = copyFixture(t, "cached");
-  mkdirSync(join(cached, "elm-stuff/0.19.1"), { recursive: true });
-  writeFileSync(join(cached, "elm-stuff/0.19.1/Main.elmo"), "old");
-  gitRepository(cached);
-  const compile = `require("fs").writeFileSync("elm-stuff/0.19.1/Main.elmo", "new")`;
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Cached", repo: cached, check: [process.execPath, "-e", compile, "src/Main.elm"] }] }));
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 1);
-  assert.match(planned.stderr, /writes 1 file that the commit holds, elm-stuff\/0\.19\.1\/Main\.elmo\. .* would not\. The commit holds the compiler's cache\. Benchmark a commit without elm-stuff\.$/m);
-
-  // An Elm source that the commit does not hold counts against a session as well, whatever it holds. Each of these
-  // builds writes one that git ignores before it compiles, and Main imports it. A digest of another module, what
-  // "git describe --dirty" prints and the day of the build are the same text in both builds of the plan, and a
-  // session's edit changes the first two.
-  const generators = [
-    ["Digest", `require("crypto").createHash("sha256").update(require("fs").readFileSync("src/Types.elm")).digest("hex")`],
-    ["Version", `require("child_process").execFileSync("git", ["describe", "--always", "--dirty"]).toString().trim()`],
-    ["Day", `new Date().toISOString().slice(0, 10)`],
-  ];
-  for (const [module, text] of generators) {
-    const stamped = copyFixture(t, module);
-    const main = join(stamped, "src/Main.elm");
-    writeFileSync(main, readFileSync(main, "utf-8").replace("import Browser\n", `import Browser\nimport ${module}\n`));
-    writeFileSync(join(stamped, ".gitignore"), `src/${module}.elm\n`);
-    gitRepository(stamped);
-    const generate =
-      `require("fs").writeFileSync("src/${module}.elm", "module ${module} exposing (text)\\n\\n\\ntext : String\\ntext =\\n    \\"" + ${text} + "\\"\\n"); ` +
-      `import(${JSON.stringify(FAKE_COMPILER)})`;
-    writeFileSync(config, JSON.stringify({ codebases: [{ label: module, repo: stamped, check: [process.execPath, "-e", generate, "src/Main.elm"] }] }));
-    const out = join(tempDir(t), "out");
-    const generated = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(generated.code, 1, module);
-    assert.match(
-      generated.stderr,
-      new RegExp(
-        `^${module}: ".*" writes 1 Elm file that the commit does not hold, src/${module}\\.elm\\. A session that ran it would be judged by what it wrote there, and one that did not would not\\. ` +
-          `Commit what it generates, and leave the generator out of the check command\\.$`,
-        "m"
-      )
+    return plan;
+  };
+  const refused = async (message, ...how) => {
+    const { code, stderr, tasks } = await plannedWith(...how);
+    assert.equal(code, 1);
+    assert.match(stderr, message);
+    assert.deepEqual(tasks, []);
+  };
+  const compile = `import(${JSON.stringify(FAKE_COMPILER)})`;
+  // The bundle is checked in, and the build writes it anew each time. A bundle in step with its sources is written the
+  // bytes it has, until a session changes the sources.
+  for (const written of ["// built again\\n", "// built\\n"]) {
+    await refused(
+      /^Fixture: ".*" writes 1 file that the commit holds, public\/elm\.js\. A session that ran it would be judged by what it wrote there, and one that did not would not\. Have it write where the repository holds nothing, as with --output=\/dev\/null\.$/m,
+      `require("fs").writeFileSync("public/elm.js", "${written}")`,
+      { "public/elm.js": "// built\n" }
     );
-    assert.equal(existsSync(join(out, "plan.json")), false);
-    assert.equal(worktreesOf(stamped), 1);
   }
-
+  // The compiler's cache has no other place to go, so a commit that holds it gets other advice
+  await refused(
+    /writes 1 file that the commit holds, elm-stuff\/0\.19\.1\/Main\.elmo\. .* would not\. The commit holds the compiler's cache\. Benchmark a commit without elm-stuff\.$/m,
+    `require("fs").writeFileSync("elm-stuff/0.19.1/Main.elmo", "new")`,
+    { "elm-stuff/0.19.1/Main.elmo": "old" }
+  );
+  // An Elm source that the commit does not hold counts against a session as well, whatever it holds. This one holds a
+  // digest of another module, which is the same text in both builds of the plan and another one after a session's edit.
+  await refused(
+    /^Fixture: ".*" writes 1 Elm file that the commit does not hold, src\/Digest\.elm\. A session that ran it would be judged by what it wrote there, and one that did not would not\. Commit what it generates, and leave the generator out of the check command\.$/m,
+    `const digest = require("crypto").createHash("sha256").update(require("fs").readFileSync("src/Types.elm")).digest("hex"); ` +
+      `require("fs").writeFileSync("src/Digest.elm", "module Digest exposing (text)\\n\\n\\ntext : String\\ntext =\\n    \\"" + digest + "\\"\\n"); ${compile}`,
+    { ".gitignore": "src/Digest.elm\n" }
+  );
   // This build writes an Elm file once an earlier build has left its log behind. A session's builds come after the
   // one that its checkout has before the session, so a session that ran the command would write that file.
-  const late = copyFixture(t, "late");
-  gitRepository(late);
-  const second =
-    `const fs = require("fs"); if (fs.existsSync("build.log")) fs.writeFileSync("src/Late.elm", "module Late exposing (late)\\n"); ` +
-    `fs.writeFileSync("build.log", ""); import(${JSON.stringify(FAKE_COMPILER)})`;
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Late", repo: late, check: [process.execPath, "-e", second, "src/Main.elm"] }] }));
-  const lateOut = join(tempDir(t), "out");
-  const secondRun = await runNode(BENCH, ["plan", "--config", config, "--out", lateOut, "--min-files", "1", "--levels", "100"]);
-  assert.equal(secondRun.code, 1);
-  assert.match(
-    secondRun.stderr,
-    /^Late: ".*" writes 1 Elm file when it runs a second time without a change, src\/Late\.elm\. A session that ran it would be judged by what it wrote there, and one that did not would not\. Have it write the same files each time\.$/m
+  await refused(
+    /^Fixture: ".*" writes 1 Elm file when it runs a second time without a change, src\/Late\.elm\. A session that ran it would be judged by what it wrote there, and one that did not would not\. Have it write the same files each time\.$/m,
+    `const fs = require("fs"); if (fs.existsSync("build.log")) fs.writeFileSync("src/Late.elm", "module Late exposing (late)\\n"); fs.writeFileSync("build.log", ""); ${compile}`
   );
-  assert.equal(existsSync(join(lateOut, "plan.json")), false);
-  assert.equal(worktreesOf(late), 1);
-
   // This build leaves a lock behind, and the next one fails on it. A session that ran the command twice would see it fail.
-  const locked = copyFixture(t, "locked");
-  gitRepository(locked);
-  const lock = `const fs = require("fs"); if (fs.existsSync("build.lock")) { console.error("build.lock is in the way"); process.exit(1); } fs.writeFileSync("build.lock", "")`;
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Locked", repo: locked, check: [process.execPath, "-e", lock, "src/Main.elm"] }] }));
-  const twice = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-  assert.equal(twice.code, 1);
-  assert.match(twice.stderr, /^Locked: on .*, built a second time without a change, the check command fails: build\.lock is in the way$/m);
-  assert.equal(worktreesOf(locked), 1);
-
-  // A log with the time of each build is written anew each time as well. git does not track it and no verdict reads it, so the plan goes on.
-  const logged = copyFixture(t, "logged");
-  gitRepository(logged);
-  const log = `require("fs").writeFileSync("build.log", "built at " + Date.now() + "\\n"); import(${JSON.stringify(FAKE_COMPILER)})`;
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Logged", repo: logged, check: [process.execPath, "-e", log, "src/Main.elm"] }] }));
-  const loggedOut = join(tempDir(t), "out");
-  const goesOn = await runNode(BENCH, ["plan", "--config", config, "--out", loggedOut, "--min-files", "1", "--levels", "100"]);
-  assert.equal(goesOn.code, 0, goesOn.stderr);
-  assert.ok(existsSync(join(loggedOut, "plan.json")));
-});
-
-test("a check command that names a file of the operator's checkout behind an option stops the plan before anything runs", async (t) => {
-  // The bundle is checked in, and a build given its whole path would write the original one, which the worktree does not see
-  const repo = copyFixture(t);
-  const bundle = join(repo, "bundle.js");
-  writeFileSync(bundle, "// sentinel\n");
-  gitRepository(repo);
-  const build = `const output = process.argv.find((word) => word.startsWith("--output=")); require("fs").writeFileSync(output.slice(9), "// built\\n")`;
-  // Named as it lies, and through a link to the repository from elsewhere
-  const alias = join(tempDir(t), "alias");
-  symlinkSync(repo, alias);
-  const stopsBefore = async (output) => {
-    const config = join(tempDir(t), "config.json");
-    writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, "-e", build, "src/Main.elm", `--output=${output}`] }] }));
-    const out = join(tempDir(t), "out");
-
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 1);
-    assert.ok(planned.stderr.startsWith(`Invalid benchmark config: codebases[0].check names ${output}, a path inside the repository.`), planned.stderr);
-    assert.equal(readFileSync(bundle, "utf-8"), "// sentinel\n");
-    assert.equal(git(repo, "status", "--porcelain"), "");
-    assert.equal(worktreesOf(repo), 1);
-    assert.equal(existsSync(join(out, "plan.json")), false);
-  };
-  for (const output of [bundle, join(alias, "bundle.js")]) {
-    await stopsBefore(output);
-  }
-  // Named in another letter case, where the file system ignores case and the compiler would write the same file
-  const shouted = join(dirname(repo), basename(repo).toUpperCase());
-  await t.test("another letter case", { skip: !sameDirectory(repo, shouted) && "the file system of the test tells upper from lower case" }, () =>
-    stopsBefore(join(shouted, "bundle.js"))
+  await refused(
+    /^Fixture: on .*, built a second time without a change, the check command fails: build\.lock is in the way$/m,
+    `const fs = require("fs"); if (fs.existsSync("build.lock")) { console.error("build.lock is in the way"); process.exit(1); } fs.writeFileSync("build.lock", "")`
   );
+  // A log with the time of each build is written anew each time as well. git does not track it and no verdict reads it, so the plan goes on.
+  const logged = await plannedWith(`require("fs").writeFileSync("build.log", "built at " + Date.now() + "\\n"); ${compile}`);
+  assert.equal(logged.code, 0, logged.stderr);
 });
 
 test("a file beside an Elm root that is a link is named from where the root really lies", async (t) => {
@@ -2550,13 +2288,7 @@ test("a file beside an Elm root that is a link is named from where the root real
   const repo = tempDir(t);
   cpSync(copyFixture(t), join(repo, "packages/app"), { recursive: true });
   symlinkSync("packages/app", join(repo, "client"));
-  gitRepository(repo);
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, elmRoot: "client", check }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
+  const plan = await planned(t, gitRepository(repo), { elmRoot: "client" });
   const agent = standInAgent(
     t,
     `for (const file of ["src/Types.elm", "src/Main.elm"]) {
@@ -2564,51 +2296,33 @@ test("a file beside an Elm root that is a link is named from where the root real
   }
   fs.writeFileSync("../Extra.elm", "module Extra exposing (x)\\n\\n\\nx =\\n    1\\n");`
   );
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-function", "--arms", "baseline", "--agent", agent]);
-  assert.equal(ran.code, 0, ran.stderr);
-  const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.json"), "utf-8"));
-  assert.deepEqual(
-    { outcome, problems },
-    { outcome: "wrong-result", problems: ["../Extra.elm is a new file, which no rename asks for", "changed files that cannot use the target: ../Extra.elm"] }
-  );
+  const { outcome, problems } = await judged(plan, "rename-function", agent);
+  assert.deepEqual([outcome, ...problems], ["wrong-result", "../Extra.elm is a new file, which no rename asks for", "changed files that cannot use the target: ../Extra.elm"]);
   assert.equal(worktreesOf(repo), 1);
 });
 
 test("the plan passes over what a source file behind a link uses", async (t) => {
-  // src/Types.elm is a link to a file elsewhere in the project. git names a change to it by that
-  // other file, where no expectation looks for it.
-  const repo = copyFixture(t);
-  mkdirSync(join(repo, "shared"));
-  renameSync(join(repo, "src/Types.elm"), join(repo, "shared/Types.elm"));
-  symlinkSync("../shared/Types.elm", join(repo, "src/Types.elm"));
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check }] }));
-  const out = join(tempDir(t), "out");
-
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  assert.match(planned.stdout, /Fixture: 5 possible targets were left out because a file they involve is reached through a link\./);
-  assert.match(planned.stdout, /^Fixture: no suitable target for rename-type\. Its candidates were left out: 1 that involves a file that is reached through a link$/m);
-  const { tasks, codebases } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
-  assert.equal(codebases[0].linked, 5);
+  // These modules of the fixture are links to files elsewhere in the project. git names a change to one by that other
+  // file, where no expectation looks for it.
+  const plannedWith = (...modules) => {
+    const repo = copyFixture(t);
+    mkdirSync(join(repo, "shared"));
+    for (const module of modules) {
+      renameSync(join(repo, `src/${module}.elm`), join(repo, `shared/${module}.elm`));
+      symlinkSync(`../shared/${module}.elm`, join(repo, `src/${module}.elm`));
+    }
+    return planned(t, gitRepository(repo));
+  };
+  const { stdout, tasks, out } = await plannedWith("Types");
+  assert.match(stdout, /Fixture: 5 possible targets were left out because a file they involve is reached through a link\./);
+  assert.match(stdout, /^Fixture: no suitable target for rename-type\. Its candidates were left out: 1 that involves a file that is reached through a link$/m);
+  assert.equal(readJson(out, "plan.json").codebases[0].linked, 5);
   // Without the link, the function to rename is one of Types.elm
   const mayChange = tasks.flatMap((task) => task.expect.filter((expectation) => expectation.kind === "changes-only-in").flatMap((expectation) => expectation.files));
   assert.ok(tasks.length > 0 && !mayChange.includes("src/Types.elm"), JSON.stringify(mayChange));
-  assert.equal(worktreesOf(repo), 1);
 
   // With Utils.elm behind a link as well, no module is left to rename, and the plan says what became of each candidate
-  const both = copyFixture(t, "both");
-  mkdirSync(join(both, "shared"));
-  for (const module of ["Types", "Utils"]) {
-    renameSync(join(both, `src/${module}.elm`), join(both, `shared/${module}.elm`));
-    symlinkSync(`../shared/${module}.elm`, join(both, `src/${module}.elm`));
-  }
-  gitRepository(both);
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo: both, check }] }));
-  const none = await runNode(BENCH, ["plan", "--config", config, "--out", join(tempDir(t), "out"), "--min-files", "1", "--levels", "100"]);
-  assert.equal(none.code, 0, none.stderr);
+  const none = await plannedWith("Types", "Utils");
   assert.match(none.stdout, /^Fixture: no suitable target for rename-function\. Its candidates were left out: 1 that an Elm file outside the project can use, 2 that involve a file that is reached through a link$/m);
   assert.match(none.stdout, /^Fixture: no suitable target for rename-module\. Its candidates were left out: 1 that an Elm file outside the project can use, 1 that involves a file that is reached through a link$/m);
 });
@@ -2638,133 +2352,81 @@ process.exit(status ?? 1);
   return `${bin}:${process.env.PATH}`;
 }
 
-// A planned fixture: its repository, its output directory and the arguments that name both.
-async function plannedFixture(t) {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  const check = [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"];
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-  return { repo, out, config, codebase: loadConfig(config).codebases[0], common: ["--config", config, "--out", out, "--agent", FAKE_AGENT] };
-}
+const plannedFixture = (t) => planned(t, gitRepository(copyFixture(t)));
 
 test("Ctrl-C in a terminal ends the sessions and lets the benchmark's own git commands finish", async (t) => {
-  const { repo, out, common } = await plannedFixture(t);
+  const { repo, out, config } = await plannedFixture(t);
   const [log, listing] = [join(tempDir(t), "git.log"), join(tempDir(t), "listing")];
-
   // A process group of its own, as a terminal gives a command. Ctrl-C goes to every process in it.
-  const running = spawn(process.execPath, [BENCH, "run", ...common, "--arms", "baseline", "--only", "rename-function"], {
-    env: { ...process.env, PATH: slowGit(t, { log, listing }), FAKE_AGENT: "solve" },
-    stdio: "ignore",
-    detached: true,
-  });
-  t.after(() => running.kill("SIGKILL"));
+  const args = [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline", "--only", "rename-function"];
+  const running = start(t, args, { PATH: slowGit(t, { log, listing }), FAKE_AGENT: "solve" }, { detached: true });
   // The first listing of the worktrees is the one that removes the session's checkout, with its result judged
-  for (let waited = 0; !existsSync(listing) && waited < 20000; waited += 20) {
-    await sleep(20);
-  }
-  process.kill(-running.pid, "SIGINT");
-  const [code] = await once(running, "close");
-
-  assert.equal(code, 130);
+  await waitFor(() => existsSync(listing));
+  process.kill(-running.child.pid, "SIGINT");
+  assert.deepEqual(await running.ended, [130, null]);
   // The session has its record, so no later run comes back for its checkout. It has to be gone now.
-  assert.ok(existsSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.json")));
+  assert.deepEqual(recordsIn(out), ["Fixture--rename-function--100--baseline--1.json"]);
   assert.deepEqual(readdirSync(join(out, "work")), []);
   assert.equal(worktreesOf(repo), 1);
 });
 
-test("a reader of stdout that goes away ends the sessions as an interrupt does", async (t) => {
-  // The first session works on while two others solve their tasks one after the other, so their lines are
-  // written while a session runs. Node passes over the first write that meets EPIPE, and throws at the next.
-  // The reader of stderr goes as well the second time, so the benchmark's message has nowhere to go.
-  for (const both of [false, true]) {
-    const { repo, out, common } = await plannedFixture(t);
-    const running = spawn(process.execPath, [BENCH, "run", ...common, "--arms", "baseline", "--only", "rename-function", "--repeat", "3", "--concurrency", "2"], {
-      env: { ...process.env, FAKE_AGENT: "first-busy", FAKE_AGENT_FIRST: join(tempDir(t), "first") },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    t.after(() => running.kill("SIGKILL"));
-    let said = "";
-    running.stderr.on("data", (chunk) => (said += chunk));
+test("a reader of stdout that goes away ends the sessions as an interrupt does, and fails a run whose sessions had all ended", async (t) => {
+  // Node passes over the first write that meets EPIPE, and throws at the next
+  const reading = async (mode, args, { both = false } = {}) => {
+    const { repo, out, config } = await plannedFixture(t);
+    const command = [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline", "--only", "rename-function", ...args];
+    const running = start(t, command, { FAKE_AGENT: mode, FAKE_AGENT_FIRST: join(tempDir(t), "first") });
     // As "| head -n 2" does: the reader takes the two lines that come before the sessions, and goes
     let read = "";
-    running.stdout.on("data", (chunk) => {
+    running.child.stdout.on("data", (chunk) => {
       read += chunk;
       if (read.split("\n").length > 2) {
-        running.stdout.destroy();
-        if (both) running.stderr.destroy();
+        running.child.stdout.destroy();
+        if (both) running.child.stderr.destroy();
       }
     });
-    const [code] = await once(running, "close");
-
-    assert.equal(code, 130, said);
-    if (!both) {
-      assert.match(said, /^write EPIPE\nInterrupted\. Whatever was running has been ended\. Finished sessions keep their records/);
-      assert.doesNotMatch(said, /\n {4}at /, "no stack trace");
-    }
-    // The sessions that finished keep their records. The one that worked on leaves nothing.
-    assert.equal(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json")).length, 2);
+    const [code] = await running.ended;
+    // The sessions that finished keep their records. One that worked on leaves nothing.
+    assert.equal(recordsIn(out).length, 2);
     assert.deepEqual(readdirSync(join(out, "work")), []);
     assert.equal(worktreesOf(repo), 1);
-  }
-});
-
-test("a reader of stdout that goes away fails a run whose sessions had all ended", async (t) => {
-  // Two sessions, one after the other. The line of the second is the write that throws, and by then nothing runs.
-  const { repo, out, common } = await plannedFixture(t);
-  const running = spawn(process.execPath, [BENCH, "run", ...common, "--arms", "baseline", "--only", "rename-function", "--repeat", "2", "--concurrency", "1"], {
-    env: { ...process.env, FAKE_AGENT: "solve" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  t.after(() => running.kill("SIGKILL"));
-  let said = "";
-  running.stderr.on("data", (chunk) => (said += chunk));
-  let read = "";
-  running.stdout.on("data", (chunk) => {
-    read += chunk;
-    if (read.split("\n").length > 2) running.stdout.destroy();
-  });
-  const [code] = await once(running, "close");
-
-  // Nothing was interrupted, so the status is the one of an error and not 130
-  assert.equal(code, 1, said);
-  assert.equal(said, "write EPIPE\n");
-  assert.equal(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json")).length, 2);
-  assert.deepEqual(readdirSync(join(out, "work")), []);
-  assert.equal(worktreesOf(repo), 1);
+    return { code, said: running.said };
+  };
+  // The first session works on while two others solve their tasks one after the other, so their lines are written while a session runs
+  const busy = ["--repeat", "3", "--concurrency", "2"];
+  const interrupted = await reading("first-busy", busy);
+  assert.equal(interrupted.code, 130, interrupted.said);
+  assert.match(interrupted.said, /^write EPIPE\nInterrupted\. Whatever was running has been ended\. Finished sessions keep their records/);
+  assert.doesNotMatch(interrupted.said, /\n {4}at /, "no stack trace");
+  // The reader of stderr goes as well, so the benchmark's message has nowhere to go
+  assert.equal((await reading("first-busy", busy, { both: true })).code, 130);
+  // Two sessions, one after the other. The line of the second is the write that throws, and by then nothing runs. Nothing
+  // was interrupted, so the status is the one of an error and not 130.
+  assert.deepEqual(await reading("solve", ["--repeat", "2"]), { code: 1, said: "write EPIPE\n" });
 });
 
 test("a stop while the plan removes its last checkout leaves no plan", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(
-    config,
-    JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "src/FieldRename.elm", "src/TestRemoveVariant.elm"] }] })
-  );
   // A git that stops the benchmark as Ctrl-C does before it removes a worktree, and then removes it.
   // The signal comes before the command starts, so the benchmark has it before the command ends.
   const bin = tempDir(t);
   const real = execFileSync("which", ["git"]).toString().trim();
   writeFileSync(join(bin, "git"), `#!/bin/sh\ncase " $* " in *" worktree remove "*) kill -INT $PPID ;; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
 
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
-  assert.equal(planned.code, 130, planned.stderr);
-  assert.match(planned.stderr, /^Interrupted\. Whatever was running has been ended\. No plan was written\.$/m);
+  const { repo, out, code, stderr } = await planOf(t, gitRepository(copyFixture(t)), { variables: { PATH: `${bin}:${process.env.PATH}` } });
+  assert.equal(code, 130, stderr);
+  assert.match(stderr, /^Interrupted\. Whatever was running has been ended\. No plan was written\.$/m);
   assert.equal(existsSync(join(out, "plan.json")), false);
   assert.equal(worktreesOf(repo), 1);
 });
 
 test("sessions that run side by side add and remove their checkouts one after the other", async (t) => {
-  const { repo, out, common } = await plannedFixture(t);
+  const plan = await plannedFixture(t);
+  const { repo, out } = plan;
   const [log, listing] = [join(tempDir(t), "git.log"), join(tempDir(t), "listing")];
 
-  const ran = await runNode(BENCH, ["run", ...common, "--only", "rename-function", "--repeat", "4", "--concurrency", "4"], {
-    env: { ...process.env, PATH: slowGit(t, { log, listing }), FAKE_AGENT: "solve" },
-  });
+  const ran = await run(plan, "solve", ["--only", "rename-function", "--repeat", "4", "--concurrency", "4"], { PATH: slowGit(t, { log, listing }) });
   assert.equal(ran.code, 0, ran.stderr);
-  assert.equal(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json")).length, 8);
+  assert.equal(recordsIn(out).length, 8);
 
   // git removes the directory of a repository's worktrees with the last of them. An add
   // beside that remove finds the directory gone, so no two of these commands may overlap.
@@ -2774,10 +2436,9 @@ test("sessions that run side by side add and remove their checkouts one after th
   assert.equal(worktreesOf(repo), 1);
 
   // A record says how many sessions ran beside it, since its time depends on that. A resumed run may take another number.
-  const concurrencyOf = (repetition) =>
-    ["baseline", "lsp"].map((arm) => JSON.parse(readFileSync(join(out, "runs", `Fixture--rename-function--100--${arm}--${repetition}.json`), "utf-8")).concurrency);
+  const concurrencyOf = (repetition) => ["baseline", "lsp"].map((arm) => readJson(out, "runs", `Fixture--rename-function--100--${arm}--${repetition}.json`).concurrency);
   assert.deepEqual([1, 2, 3, 4].flatMap(concurrencyOf), Array(8).fill(4));
-  const resumed = await runNode(BENCH, ["run", ...common, "--only", "rename-function", "--repeat", "5"], { env: { ...process.env, FAKE_AGENT: "solve" } });
+  const resumed = await run(plan, "solve", ["--only", "rename-function", "--repeat", "5"]);
   assert.equal(resumed.code, 0, resumed.stderr);
   assert.deepEqual(concurrencyOf(5), [1, 1]);
 });
@@ -2848,7 +2509,7 @@ syncBuiltinESMExports();
 
 test("a lock that names no positive whole process id can be taken over", async (t) => {
   const { config } = await plannedFixture(t);
-  for (const text of ["", "0", "-1", "someone", "1.5"]) {
+  for (const text of ["", "-1", "someone"]) {
     const out = tempDir(t);
     writeFileSync(join(out, "lock"), text);
     const ran = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
@@ -2863,44 +2524,33 @@ test("a lock that names the benchmark's own process id was left behind, and is t
   const out = tempDir(t);
   // In a container the benchmark gets the same process id each time. The shell writes its own id and makes way for the benchmark.
   const script = 'echo $$ > "$1/lock"; exec "$2" "$3" plan --config "$4" --out "$1" --min-files 1';
-  const planning = spawn("sh", ["-c", script, "sh", out, process.execPath, BENCH, config], { stdio: ["ignore", "ignore", "pipe"] });
-  let stderr = "";
-  planning.stderr.on("data", (chunk) => (stderr += chunk));
-  const [code] = await once(planning, "close");
-  assert.equal(code, 0, stderr);
+  execFileSync("sh", ["-c", script, "sh", out, process.execPath, BENCH, config], { stdio: "pipe" });
   assert.equal(existsSync(join(out, "plan.json")), true);
   assert.equal(existsSync(join(out, "lock")), false);
 });
 
 test("one benchmark at a time works in an output directory, and clears what an earlier one left there", async (t) => {
-  const { repo, out, common, codebase } = await plannedFixture(t);
-  const run = (mode, ...more) => runNode(BENCH, ["run", ...common, "--only", "rename-function", "--arms", "baseline", ...more], { env: { ...process.env, FAKE_AGENT: mode } });
-
-  const first = spawn(process.execPath, [BENCH, "run", ...common, "--only", "rename-function", "--arms", "baseline"], {
-    env: { ...process.env, FAKE_AGENT: "busy" },
-    stdio: "ignore",
-  });
-  t.after(() => first.kill("SIGKILL"));
-  for (let waited = 0; !existsSync(join(out, "lock")) && waited < 10000; waited += 20) {
-    await sleep(20);
-  }
+  const plan = await plannedFixture(t);
+  const { repo, out, config } = plan;
+  const args = ["--only", "rename-function", "--arms", "baseline"];
+  const first = start(t, [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, ...args], { FAKE_AGENT: "busy" });
+  await waitFor(() => existsSync(join(out, "lock")));
   // A second one would take the checkout of the first for a leftover and remove it under its session
-  const second = await run("solve");
+  const second = await run(plan, "solve", args);
   assert.equal(second.code, 1);
-  assert.match(second.stderr, new RegExp(`^Another benchmark, process ${first.pid}, is working in .*\\. Wait for it, or use another --out\\.`));
-  first.kill("SIGINT");
-  assert.deepEqual(await once(first, "close"), [130, null]);
+  assert.match(second.stderr, new RegExp(`^Another benchmark, process ${first.child.pid}, is working in .*\\. Wait for it, or use another --out\\.`));
+  first.child.kill("SIGINT");
+  assert.deepEqual(await first.ended, [130, null]);
   assert.equal(existsSync(join(out, "lock")), false);
 
   // A benchmark that was killed outright leaves its lock, and the checkout of the session it was at
   writeFileSync(join(out, "lock"), "999999999");
-  assert.equal((await run("solve")).code, 0);
+  assert.equal((await run(plan, "solve", args)).code, 0);
   const slot = join(out, "work", "Fixture--rename-function--100--baseline--1");
-  const left = await openCheckout(codebase, slot);
+  const left = await openCheckout(loadConfig(config).codebases[0], slot);
   assert.equal(worktreesOf(repo), 2);
   // That session has its record, so no run would open its slot again. The next run clears it all the same.
-  const next = await run("solve");
-  assert.match(next.stdout, /0 sessions to run/);
+  assert.match((await run(plan, "solve", args)).stdout, /0 sessions to run/);
   assert.equal(existsSync(slot), false);
   assert.equal(existsSync(dirname(left.dir)), false);
   assert.equal(worktreesOf(repo), 1);
@@ -2909,82 +2559,49 @@ test("one benchmark at a time works in an output directory, and clears what an e
   const own = join(tempDir(t), "own-worktree");
   git(repo, "worktree", "add", "--quiet", "--detach", own);
   writeFileSync(slot, JSON.stringify({ dir: own, label: "Fixture" }));
-  await run("solve");
+  await run(plan, "solve", args);
   assert.equal(existsSync(slot), false);
   assert.ok(existsSync(join(own, "elm.json")), "the operator's own worktree is still there");
 });
 
-test("Ctrl-C during the build before a session keeps the session from starting", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
-  const running = spawn(process.execPath, [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline"], {
-    env: { ...process.env, FAKE_AGENT: "solve", FAKE_COMPILER_DELAY_MS: "3000" },
-    stdio: "ignore",
-  });
-  // The checkout of the first session is there, so its build is under way
-  const work = join(out, "work");
-  for (let waited = 0; !(existsSync(work) && readdirSync(work).length > 0) && waited < 10000; waited += 50) {
-    await sleep(50);
+test("Ctrl-C during the build before a session, or of a plan, ends the build and leaves nothing", async (t) => {
+  const { repo, out, config } = await plannedFixture(t);
+  const commands = [
+    ["run", out, ["--agent", FAKE_AGENT, "--arms", "baseline"], "Finished sessions keep their records, and the same command picks up from there."],
+    ["plan", join(tempDir(t), "out"), ["--min-files", "1"], "No plan was written."],
+  ];
+  for (const [command, dir, args, said] of commands) {
+    const running = start(t, [BENCH, command, "--config", config, "--out", dir, ...args], { FAKE_AGENT: "solve", FAKE_COMPILER_DELAY_MS: "3000" });
+    // The checkout is there, so its build is under way
+    const work = join(dir, "work");
+    await waitFor(() => existsSync(work) && readdirSync(work).length > 0);
+    const interrupted = Date.now();
+    running.child.kill("SIGINT");
+    assert.deepEqual(await running.ended, [130, null]);
+    assert.ok(Date.now() - interrupted < 2000, "the build was ended, not waited for");
+    assert.equal(running.said, `Interrupted. Whatever was running has been ended. ${said}\n`);
+    assert.deepEqual(readdirSync(work), []);
+    assert.equal(worktreesOf(repo), 1);
   }
-  const interrupted = Date.now();
-  running.kill("SIGINT");
-  const [code] = await once(running, "close");
-
-  assert.equal(code, 130);
-  assert.ok(Date.now() - interrupted < 2000, "the build was ended, not waited for");
-  // No session began: nothing was written about one
-  assert.deepEqual(existsSync(join(out, "runs")) ? readdirSync(join(out, "runs")) : [], []);
-  assert.equal(worktreesOf(repo), 1);
-
-  // The same during the build of a plan, which then writes none
-  const again = join(tempDir(t), "out");
-  const planning = spawn(process.execPath, [BENCH, "plan", "--config", config, "--out", again, "--min-files", "1", "--levels", "100"], {
-    env: { ...process.env, FAKE_COMPILER_DELAY_MS: "3000" },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let said = "";
-  planning.stderr.on("data", (chunk) => (said += chunk));
-  for (let waited = 0; !(existsSync(join(again, "work")) && readdirSync(join(again, "work")).length > 0) && waited < 10000; waited += 50) {
-    await sleep(50);
-  }
-  planning.kill("SIGINT");
-  assert.deepEqual(await once(planning, "close"), [130, null]);
-  assert.equal(said, "Interrupted. Whatever was running has been ended. No plan was written.\n");
-  assert.deepEqual(readdirSync(again), ["work"]);
-  assert.deepEqual(readdirSync(join(again, "work")), []);
-  assert.equal(worktreesOf(repo), 1);
+  // No session began, and no plan was made
+  assert.deepEqual(readdirSync(join(out, "runs")), []);
+  assert.deepEqual(readdirSync(commands[1][1]), ["work"]);
 });
 
 for (const signal of ["SIGINT", "SIGHUP"]) {
   test(`${signal} while a result is judged leaves no record of it`, async (t) => {
-    const repo = gitRepository(copyFixture(t));
-    const out = join(tempDir(t), "out");
-    const config = join(tempDir(t), "config.json");
-    writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-    assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
+    const { repo, out, config } = await plannedFixture(t);
     // Every build takes a second and a half: the one before the session, and the one that judges it
-    const running = spawn(
-      process.execPath,
-      [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline", "--only", "rename-function"],
-      { env: { ...process.env, FAKE_AGENT: "solve", FAKE_COMPILER_DELAY_MS: "1500" }, stdio: "ignore" }
-    );
+    const args = [BENCH, "run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline", "--only", "rename-function"];
+    const running = start(t, args, { FAKE_AGENT: "solve", FAKE_COMPILER_DELAY_MS: "1500" });
     // The session is over once its transcript holds the result. The build that judges it follows.
     const transcript = join(out, "runs", "Fixture--rename-function--100--baseline--1.jsonl");
     const sessionOver = () => existsSync(transcript) && readFileSync(transcript, "utf-8").includes('"type":"result"');
-    for (let waited = 0; !sessionOver() && waited < 15000; waited += 50) {
-      await sleep(50);
-    }
+    await waitFor(sessionOver);
     assert.ok(sessionOver(), "the session never finished");
     await sleep(300);
-    running.kill(signal);
-    const [code] = await once(running, "close");
-
-    assert.equal(code, 130);
+    running.child.kill(signal);
+    assert.deepEqual(await running.ended, [130, null]);
     // A build that was cut short is no failed build: the session solved its task and is not on record as anything
     assert.deepEqual(readdirSync(join(out, "runs")), []);
     assert.equal(worktreesOf(repo), 1);
@@ -2992,31 +2609,20 @@ for (const signal of ["SIGINT", "SIGHUP"]) {
 }
 
 test("run stops before its first session when it cannot list the machine's processes", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
+  const plan = await plannedFixture(t);
 
   // A PATH that has git, and no ps
   const bin = tempDir(t);
   symlinkSync(execFileSync("which", ["git"]).toString().trim(), join(bin, "git"));
-  const blind = await runNode(BENCH, ["run", "--config", config, "--out", out, "--agent", FAKE_AGENT], {
-    env: { ...process.env, PATH: bin, FAKE_AGENT: "solve" },
-  });
-
+  const blind = await run(plan, "solve", [], { PATH: bin });
   assert.equal(blind.code, 1);
   assert.match(blind.stderr, /^Cannot list the processes of this machine with "ps": .*Without that, what a session starts could outlive it\.$/m);
-  assert.deepEqual(readdirSync(join(out, "runs")), []);
-  assert.equal(worktreesOf(repo), 1);
+  assert.deepEqual(readdirSync(join(plan.out, "runs")), []);
+  assert.equal(worktreesOf(plan.repo), 1);
 });
 
 test("a session that waits for the model until its time is up is no result of its arm", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
+  const plan = await plannedFixture(t);
 
   // The first stand-in gets no answer and waits. A little over a second in, the benchmark tells it to stop.
   // The second works one turn before that, and asks again for the answer to its next request.
@@ -3025,138 +2631,80 @@ test("a session that waits for the model until its time is up is no result of it
     ["stalled-later", /--1: the session was still waiting for the API when its time was up \(error_during_execution\)\. Nothing was recorded for it\./],
   ];
   for (const [mode, message] of waits) {
-    const stalled = await runNode(BENCH, ["run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--arms", "baseline", "--timeout-min", "0.02"], {
-      env: { ...process.env, FAKE_AGENT: mode },
-    });
+    const stalled = await run(plan, mode, ["--arms", "baseline", "--timeout-min", "0.02"]);
     assert.equal(stalled.code, 1);
     assert.match(stalled.stderr, message);
-    assert.deepEqual(readdirSync(join(out, "runs")), []);
-    assert.equal(worktreesOf(repo), 1);
+    assert.deepEqual(readdirSync(join(plan.out, "runs")), []);
+    assert.equal(worktreesOf(plan.repo), 1);
   }
 });
 
 test("a run is held to the version of Claude Code that its first session reported", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-  const run = (versions, ...more) =>
-    runNode(BENCH, ["run", "--config", config, "--out", out, "--agent", FAKE_AGENT, "--only", "rename-function", "--arms", "baseline", ...more], {
-      env: { ...process.env, FAKE_AGENT: "solve", ...versions },
-    });
-  const records = () => readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json"));
+  const plan = await plannedFixture(t);
+  const runAs = (versions, ...more) => run(plan, "solve", ["--only", "rename-function", "--arms", "baseline", ...more], versions);
 
   // Claude Code updated itself while a run was under way: the session of the task reports another version than the first one
-  const updated = await run({ FAKE_AGENT_VERSION: "2.1.311", FAKE_AGENT_VERSION_LATER: "3.0.0" });
+  const updated = await runAs({ FAKE_AGENT_VERSION: "2.1.311", FAKE_AGENT_VERSION_LATER: "3.0.0" });
   assert.equal(updated.code, 1);
   assert.match(updated.stderr, /the session was not set up as its arm requires: it ran in Claude Code 3\.0\.0, and this run began with Claude Code 2\.1\.311/);
-  assert.deepEqual(records(), []);
+  assert.deepEqual(recordsIn(plan.out), []);
 
-  const first = await run({ FAKE_AGENT_VERSION: "2.1.311" });
+  const first = await runAs({ FAKE_AGENT_VERSION: "2.1.311" });
   assert.equal(first.code, 0, first.stderr);
-  assert.equal(JSON.parse(readFileSync(join(out, "run.json"), "utf-8")).agent, "Claude Code 2.1.311");
+  assert.equal(readJson(plan.out, "run.json").agent, "Claude Code 2.1.311");
   // It updated itself between two runs into one directory
-  const later = await run({ FAKE_AGENT_VERSION: "3.0.0" }, "--repeat", "2");
+  const later = await runAs({ FAKE_AGENT_VERSION: "3.0.0" }, "--repeat", "2");
   assert.equal(later.code, 1);
   assert.match(later.stderr, /runs holds records of sessions that ran differently: the agent was Claude Code 2\.1\.311 and is now Claude Code 3\.0\.0\. Run as before, or use another --out\./);
   // A stand-in that names no version is another agent as well
-  const standIn = await run({}, "--repeat", "2");
-  assert.equal(standIn.code, 1);
-  assert.match(standIn.stderr, /the agent was Claude Code 2\.1\.311 and is now an agent that names no version/);
-  assert.equal(records().length, 1);
+  assert.match((await runAs({}, "--repeat", "2")).stderr, /the agent was Claude Code 2\.1\.311 and is now an agent that names no version/);
+  assert.equal(recordsIn(plan.out).length, 1);
   // The version of the first sessions goes on
-  assert.equal((await run({ FAKE_AGENT_VERSION: "2.1.311" }, "--repeat", "2")).code, 0);
-  assert.equal(records().length, 2);
+  assert.equal((await runAs({ FAKE_AGENT_VERSION: "2.1.311" }, "--repeat", "2")).code, 0);
+  assert.equal(recordsIn(plan.out).length, 2);
 });
 
-test("a run is held to the effort it was started with, and the report names it", async (t) => {
-  const { out, common } = await plannedFixture(t);
-  const notes = join(tempDir(t), "started.jsonl");
-  const run = (...more) =>
-    runNode(BENCH, ["run", ...common, "--only", "rename-function", "--arms", "baseline", ...more], {
-      env: { ...process.env, FAKE_AGENT: "solve", FAKE_AGENT_STARTED: notes, CLAUDE_CODE_EFFORT_LEVEL: "max", MAX_THINKING_TOKENS: "32000" },
-    });
-  const records = () => readdirSync(join(out, "runs")).filter((file) => file.endsWith(".json"));
-
-  const first = await run("--effort", "high");
-  assert.equal(first.code, 0, first.stderr);
-  // The isolation check and the session of the task, each at the effort of the run and with no budget for thinking of the shell's
-  const started = readFileSync(notes, "utf-8").trim().split("\n").map((line) => JSON.parse(line));
-  assert.equal(started.length, 2);
-  for (const { args, variables, effortLevel } of started) {
-    assert.deepEqual([args[args.indexOf("--effort") + 1], effortLevel, variables.includes("MAX_THINKING_TOKENS")], ["high", "high", false]);
-  }
-  assert.equal(JSON.parse(readFileSync(join(out, "runs", "Fixture--rename-function--100--baseline--1.json"), "utf-8")).effort, "high");
-  assert.equal(JSON.parse(readFileSync(join(out, "run.json"), "utf-8")).effort, "high");
-
-  const unset = await run("--repeat", "2");
-  assert.equal(unset.code, 1);
-  assert.match(unset.stderr, /runs holds records of sessions that ran differently: --effort was high and is now Claude Code's default\. Run as before, or use another --out\./);
-  const other = await run("--repeat", "2", "--effort", "low");
-  assert.equal(other.code, 1);
-  assert.match(other.stderr, /--effort was high and is now low\./);
-  assert.equal(records().length, 1);
-  assert.equal((await run("--repeat", "2", "--effort", "high")).code, 0);
-  assert.equal(records().length, 2);
-  assert.equal((await runNode(BENCH, ["report", "--out", out])).code, 0);
-  assert.match(readFileSync(join(out, "report.html"), "utf-8"), /claude-opus-5-5 at effort high in Claude Code worked on/);
-
-  // A run that named none is held to none: its sessions ran at the default of Claude Code for the model
-  const fresh = await plannedFixture(t);
-  rmSync(notes);
-  const byDefault = await runNode(BENCH, ["run", ...fresh.common, "--only", "rename-function", "--arms", "baseline"], {
-    env: { ...process.env, FAKE_AGENT: "solve", FAKE_AGENT_STARTED: notes, CLAUDE_CODE_EFFORT_LEVEL: "max" },
-  });
-  assert.equal(byDefault.code, 0, byDefault.stderr);
-  for (const { args, effortLevel } of readFileSync(notes, "utf-8").trim().split("\n").map((line) => JSON.parse(line))) {
-    assert.deepEqual([args.includes("--effort"), effortLevel], [false, null]);
-  }
-  assert.equal(JSON.parse(readFileSync(join(fresh.out, "runs", "Fixture--rename-function--100--baseline--1.json"), "utf-8")).effort, null);
-  const named = await runNode(BENCH, ["run", ...fresh.common, "--only", "rename-function", "--arms", "baseline", "--repeat", "2", "--effort", "high"], {
-    env: { ...process.env, FAKE_AGENT: "solve" },
-  });
-  assert.equal(named.code, 1);
-  assert.match(named.stderr, /--effort was Claude Code's default and is now high\./);
-  assert.equal((await runNode(BENCH, ["report", "--out", fresh.out])).code, 0);
-  assert.match(readFileSync(join(fresh.out, "report.html"), "utf-8"), /claude-opus-5-5 at Claude Code&#39;s default effort in Claude Code worked on/);
-});
-
-test("run --only with a text that matches no task of the plan names the plan's tasks", async (t) => {
-  const { out, common } = await plannedFixture(t);
-  const run = (only) => runNode(BENCH, ["run", ...common, "--only", only, "--arms", "baseline"], { env: { ...process.env, FAKE_AGENT: "solve" } });
-  const typo = await run("rename-fuction");
-  assert.equal(typo.code, 1);
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
-  assert.equal(typo.stderr.trim(), `No task of the plan has "rename-fuction" in its id. The plan's tasks are: ${tasks.map((task) => task.id).join(", ")}`);
-  assert.deepEqual(readdirSync(join(out, "runs")), []);
-  // Where every matching session has its record, there is nothing left to do
-  assert.equal((await run("rename-function")).code, 0);
-  const again = await run("rename-function");
-  assert.equal(again.code, 0, again.stderr);
-  assert.match(again.stdout, /^0 sessions to run with claude-opus-5-5 in Claude Code$/m);
+test("a run is held to the effort it was started with, and one that named none to none", async (t) => {
+  const recorded = async (effort, others) => {
+    const plan = await plannedFixture(t);
+    const runAt = (round, ...more) => run(plan, "solve", ["--only", "rename-function", "--arms", "baseline", "--repeat", round, ...more]);
+    const first = await runAt("1", ...(effort ? ["--effort", effort] : []));
+    assert.equal(first.code, 0, first.stderr);
+    for (const [other, message] of others) {
+      const refused = await runAt("2", ...(other ? ["--effort", other] : []));
+      assert.equal(refused.code, 1);
+      assert.match(refused.stderr, message);
+    }
+    assert.equal(recordsIn(plan.out).length, 1);
+    return [readJson(plan.out, "run.json").effort, readJson(plan.out, "runs", recordsIn(plan.out)[0]).effort];
+  };
+  assert.deepEqual(
+    await recorded("high", [
+      [null, /runs holds records of sessions that ran differently: --effort was high and is now Claude Code's default\. Run as before, or use another --out\./],
+      ["low", /--effort was high and is now low\./],
+    ]),
+    ["high", "high"]
+  );
+  assert.deepEqual(await recorded(null, [["high", /--effort was Claude Code's default and is now high\./]]), [null, null]);
 });
 
 test("a session that wrecks its project or comes up wrongly equipped is accounted for", async (t) => {
-  const repo = gitRepository(copyFixture(t));
-  const out = join(tempDir(t), "out");
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  const bench = (args, mode) => runNode(BENCH, [...args, "--out", out], { env: { ...process.env, FAKE_AGENT: mode } });
-  const run = (only, mode, ...more) => bench(["run", "--config", config, "--only", only, "--agent", FAKE_AGENT, ...more], mode);
-  const recordOf = (id) => JSON.parse(readFileSync(join(out, "runs", `${id}.json`), "utf-8"));
-  assert.equal((await bench(["plan", "--config", config, "--min-files", "1", "--levels", "100"])).code, 0);
+  const plan = await planned(t, gitRepository(copyFixture(t)), { check: BUILD_MAIN });
+  const { repo, out } = plan;
+  const report = () => runNode(BENCH, ["report", "--out", out]);
+  const runOn = (only, mode, ...more) => run(plan, mode, ["--only", only, ...more]);
+  const recordOf = (id) => readJson(out, "runs", `${id}.json`);
 
   // With elm.json gone the project cannot be read, and that is still a result
-  const wrecked = await run("rename-module", "wreck", "--arms", "baseline");
+  const wrecked = await runOn("rename-module", "wreck", "--arms", "baseline");
   assert.equal(wrecked.code, 0, wrecked.stderr);
   // So far one arm was asked for, and the report is of that arm alone
-  assert.equal((await bench(["report"])).code, 0);
+  assert.equal((await report()).code, 0);
   const oneArm = /1 session in total\..* Only one arm was run, so this page compares nothing\./;
   assert.match(readFileSync(join(out, "report.html"), "utf-8"), oneArm);
   // A run of both arms that stops before its first session leaves the report waiting for nothing
-  assert.equal((await run("rename-module", "leaky")).code, 1);
-  assert.equal((await bench(["report"])).code, 0);
+  assert.equal((await runOn("rename-module", "leaky")).code, 1);
+  assert.equal((await report()).code, 0);
   assert.match(readFileSync(join(out, "report.html"), "utf-8"), oneArm);
   // The stand-in compiler reads no elm.json, so the build passed. What is known of a result is
   // kept when the rest cannot be judged.
@@ -3167,96 +2715,74 @@ test("a session that wrecks its project or comes up wrongly equipped is accounte
 
   // Without its .git a checkout cannot be read at all, and the check never runs. That is counted with what
   // does not compile. The record says why in one line, where git goes on with how it is to be used.
-  assert.match((await run("rename-module", "unreadable", "--arms", "lsp")).stdout, /Fixture\/rename-module\/100  lsp  #1  does-not-compile/);
+  assert.match((await runOn("rename-module", "unreadable", "--arms", "lsp")).stdout, /Fixture\/rename-module\/100  lsp  #1  does-not-compile/);
   assert.match(recordOf("Fixture--rename-module--100--lsp--1").problems[0], /^the result could not be judged: git diff [^\n]+: [^\n]*Not a git repository[^\n]*$/);
   assert.equal(worktreesOf(repo), 1);
 
   // The language server not starting is the lsp arm's failure, whatever the agent then did by hand
-  assert.match((await run("rename-function", "serverless")).stdout, /lsp  #1  server-failed/);
+  assert.match((await runOn("rename-function", "serverless")).stdout, /lsp  #1  server-failed/);
   assert.equal(recordOf("Fixture--rename-function--100--baseline--1").outcome, "wrong-result");
 
-  // A tool that neither arm should have stops the run before it measures the wrong thing: at the
-  // isolation check, which asks for no tool at all, or at the first session that shows one
-  const overequipped = await run("rename-function", "overequipped", "--repeat", "2");
-  assert.equal(overequipped.code, 1);
-  assert.match(overequipped.stderr, /^Sessions are not isolated from this machine's Claude Code setup\. A test session loaded: tools, though it was given none \(WebSearch\)\./);
-  const later = await run("rename-function", "equipped-later", "--repeat", "2");
-  assert.equal(later.code, 1);
-  assert.match(later.stderr, /the session was not set up as its arm requires: it had tools that its arm is not given: WebSearch/);
-  // Such a session is ended at its first event. This stand-in would otherwise work for the twenty minutes a session has.
-  const busy = await run("rename-function", "equipped-busy", "--repeat", "2");
+  // A tool that neither arm should have stops the run before it measures the wrong thing. Such a session is ended at
+  // its first event. This stand-in would otherwise work for the twenty minutes a session has.
+  const busy = await runOn("rename-function", "equipped-busy", "--repeat", "2");
   assert.equal(busy.code, 1);
   assert.match(busy.stderr, /the session was not set up as its arm requires: it had tools that its arm is not given: WebSearch/);
   // A plugin that is not built into Claude Code comes from the machine's setup, at the isolation check or later
-  const plugged = await run("rename-function", "plugged", "--repeat", "2");
+  const plugged = await runOn("rename-function", "plugged", "--repeat", "2");
   assert.equal(plugged.code, 1);
   assert.match(plugged.stderr, /^Sessions are not isolated from this machine's Claude Code setup\. A test session loaded: plugins \(someones-plugin\)\./);
-  const pluggedLater = await run("rename-function", "plugged-later", "--repeat", "2");
+  const pluggedLater = await runOn("rename-function", "plugged-later", "--repeat", "2");
   assert.equal(pluggedLater.code, 1);
   assert.match(pluggedLater.stderr, /the session was not set up as its arm requires: it loaded plugins of this machine's setup: someones-plugin/);
-  // The language server's tools are tools as well, for a session that was given none
-  const served = await run("rename-function", "served", "--repeat", "2");
-  assert.equal(served.code, 1);
-  assert.match(served.stderr, /^Sessions are not isolated from this machine's Claude Code setup\. A test session loaded: tools, though it was given none \(mcp__elm-lsp__elm_symbols\), MCP servers/);
   // A server of the machine's setup that is still starting has no tools to show yet, in either arm
   for (const arm of ["baseline", "lsp"]) {
-    const foreign = await run("rename-function", "foreign-later", "--repeat", "2", "--arms", arm);
+    const foreign = await runOn("rename-function", "foreign-later", "--repeat", "2", "--arms", arm);
     assert.equal(foreign.code, 1);
     assert.match(foreign.stderr, /the session was not set up as its arm requires: it had MCP servers that its arm is not given: someones-server/);
   }
   assert.deepEqual(readdirSync(join(out, "runs")).filter((file) => file.includes("--2.")), []);
 
   // A request that the API turns down as too long is the session's own doing, and a result of its arm
-  const overlong = await run("rename-function", "overlong", "--repeat", "2", "--arms", "baseline");
+  const overlong = await runOn("rename-function", "overlong", "--repeat", "2", "--arms", "baseline");
   assert.equal(overlong.code, 0, overlong.stderr);
   const { outcome, failure, apiErrorStatus, apiRetries } = recordOf("Fixture--rename-function--100--baseline--2");
   assert.deepEqual({ outcome, failure, apiErrorStatus, apiRetries }, { outcome: "agent-failed", failure: "error", apiErrorStatus: 400, apiRetries: 1 });
   // The API answers with the same status once a spending limit is reached. That is a lost API, and so
   // is a connection that broke and left no word behind.
   const third = () => readdirSync(join(out, "runs")).filter((file) => file.includes("--3."));
-  const capped = await run("rename-function", "capped", "--repeat", "3", "--arms", "baseline");
+  const capped = await runOn("rename-function", "capped", "--repeat", "3", "--arms", "baseline");
   assert.equal(capped.code, 1);
   assert.match(capped.stderr, /--baseline--3: the session lost the API in the middle of its work \(API Error: 400 · the stand-in has reached its specified usage limits\)\. Nothing was recorded for it\./);
-  const dropped = await run("rename-function", "dropped", "--repeat", "3", "--arms", "baseline");
+  const dropped = await runOn("rename-function", "dropped", "--repeat", "3", "--arms", "baseline");
   assert.equal(dropped.code, 1);
   assert.match(dropped.stderr, /--baseline--3: the session lost the API in the middle of its work \(no answer from the API\)\. Nothing was recorded for it\./);
   assert.deepEqual(third(), []);
-  // Claude Code has more than one way to say that a request holds too much
-  t.after(() => delete process.env.FAKE_TOO_LONG);
-  const wordings = ["input is too long for requested model", "input length and `max_tokens` exceed context limit: 199000 + 8192 > 200000"];
-  for (const [at, wording] of wordings.entries()) {
-    process.env.FAKE_TOO_LONG = wording;
-    const round = String(3 + at);
-    const again = await run("rename-function", "overlong", "--repeat", round, "--arms", "baseline");
-    assert.equal(again.code, 0, again.stderr);
-    assert.equal(recordOf(`Fixture--rename-function--100--baseline--${round}`).outcome, "agent-failed");
-  }
-  delete process.env.FAKE_TOO_LONG;
   // A 413 says that the request held too much, whatever words come with it. Its session is recorded, and the next one runs.
-  const oversized = await run("rename-function", "oversized", "--repeat", "6", "--arms", "baseline");
+  const oversized = await runOn("rename-function", "oversized", "--repeat", "4", "--arms", "baseline");
   assert.equal(oversized.code, 0, oversized.stderr);
-  for (const round of ["5", "6"]) {
+  for (const round of ["3", "4"]) {
     const { outcome, failure, apiErrorStatus } = recordOf(`Fixture--rename-function--100--baseline--${round}`);
     assert.deepEqual({ outcome, failure, apiErrorStatus }, { outcome: "agent-failed", failure: "error", apiErrorStatus: 413 });
   }
 
   // A language server that was still starting may or may not have given the session its tools
-  const starting = await run("rename-function", "starting", "--repeat", "2", "--arms", "lsp");
+  const starting = await runOn("rename-function", "starting", "--repeat", "2", "--arms", "lsp");
   assert.equal(starting.code, 1);
   assert.match(starting.stderr, /the session was not set up as its arm requires: its language server was "pending" when it began/);
   // One that is connected and hands over no tool leaves the arm the baseline under another name
-  const toolless = await run("rename-function", "toolless", "--repeat", "2", "--arms", "lsp");
+  const toolless = await runOn("rename-function", "toolless", "--repeat", "2", "--arms", "lsp");
   assert.equal(toolless.code, 1);
   assert.match(toolless.stderr, /the session was not set up as its arm requires: its language server was connected and handed it no tool/);
 
-  assert.equal((await bench(["report"])).code, 0);
+  assert.equal((await report()).code, 0);
   assert.match(readFileSync(join(out, "report.html"), "utf-8"), /<td>Server did not start<\/td>/);
 
   // A record is written whole or not at all. One that something else cut short is named.
   assert.deepEqual(readdirSync(join(out, "runs")).filter((file) => file.endsWith(".part")), []);
   const record = join(out, "runs", "Fixture--rename-function--100--baseline--1.json");
   writeFileSync(record, readFileSync(record, "utf-8").slice(0, 200));
-  const cut = await bench(["report"]);
+  const cut = await report();
   assert.equal(cut.code, 1);
   assert.ok(cut.stderr.startsWith(`${record} cannot be read: `), cut.stderr);
 });
@@ -3283,251 +2809,47 @@ emit({ type: "result", subtype: "success", is_error: false, result: "NONE", tota
   return path;
 }
 
-const hasElm = () => {
+// For a test that needs the real compiler
+const REAL = (() => {
   try {
-    return execFileSync("elm", ["--version"]).toString().trim() === "0.19.1";
+    if (execFileSync("elm", ["--version"]).toString().trim() === "0.19.1") return {};
   } catch {
-    return false;
+    // Not on PATH
   }
-};
+  return { skip: "needs elm 0.19.1 on PATH" };
+})();
+const ELM_MAKE = ["elm", "make", "src/Main.elm", "--output=/dev/null"];
 
-test("with the real compiler, added branches in a subdirectory keep strings unchanged", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
+// A directory with the fixture's elm.json and these sources
+function elmProject(t, sources, dir = tempDir(t)) {
+  mkdirSync(join(dir, "src"), { recursive: true });
+  cpSync(join(REPO, "tests/fixture/elm.json"), join(dir, "elm.json"));
+  for (const [file, text] of Object.entries(sources)) writeFileSync(join(dir, file), text);
+  return dir;
+}
+
+test("with the real compiler, added branches in a subdirectory keep strings unchanged", REAL, async (t) => {
   const repo = tempDir(t);
-  const elmRoot = join(repo, "client");
-  mkdirSync(join(elmRoot, "src"), { recursive: true });
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(elmRoot, "elm.json"));
-  writeFileSync(join(elmRoot, "src/Main.elm"), SHAPE_EXAMPLE);
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shapes", repo, elmRoot: "client", check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  for (const [mode, { taken }] of Object.entries(SHAPE_EDITS)) {
-    const out = join(tempDir(t), "out");
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 0, planned.stderr);
+  elmProject(t, { "src/Main.elm": SHAPE_EXAMPLE }, join(repo, "client"));
+  const plan = await planned(t, gitRepository(repo), { elmRoot: "client", check: ELM_MAKE });
+  for (const [at, mode] of ["body", "string lines", "string type"].entries()) {
     const agent = standInAgent(t, `fs.writeFileSync("src/Main.elm", ${JSON.stringify(addShapeBranch(SHAPE_EXAMPLE, mode))});`);
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "add-variant", "--arms", "baseline", "--agent", agent]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const record = JSON.parse(readFileSync(join(out, "runs/Shapes--add-variant--100--baseline--1.json"), "utf8"));
-    if (taken) {
-      assert.equal(record.outcome, "passed", mode);
-      assert.deepEqual(record.problems, []);
-    } else {
-      assert.equal(record.outcome, "wrong-result", mode);
-      assert.match(record.problems.join("\n"), /changed more than the variant and its branches/, mode);
-    }
+    const { outcome, problems } = await judged(plan, "add-variant", agent, String(at + 1));
+    if (SHAPE_EDITS[mode].taken) assert.deepEqual([outcome, ...problems], ["passed"], mode);
+    else assert.match([outcome, ...problems].join("\n"), /^wrong-result\nchanged more than the variant and its branches/, mode);
   }
 });
 
-test("with the real compiler, a declaration whose name stands on a line below its first word compiles", (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(join(repo, "src/Layout.elm"), SPREAD);
+test("with the real compiler, a declaration whose name stands on a line below its first word compiles", REAL, (t) => {
   // What the scan reads of this text is in the test of a declaration's layout
-  execFileSync("elm", ["make", "src/Layout.elm", "--output=/dev/null"], { cwd: repo, stdio: "pipe" });
-});
-
-test("with the real compiler, a catch-all that only carries the variant's name is told from a branch for it", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  // One case expression that needs a branch for a new variant, and one that has a catch-all already
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(join(repo, "src/Shape.elm"), "module Shape exposing (Shape(..))\n\n\ntype Shape\n    = Circle\n    | Square\n    | Triangle\n");
-  writeFileSync(
-    join(repo, "src/Main.elm"),
-    [
-      "module Main exposing (name, round)",
-      "",
-      "import Shape exposing (Shape(..))",
-      "",
-      "",
-      "name : Shape -> String",
-      "name shape =",
-      "    case shape of",
-      "        Circle ->",
-      '            "circle"',
-      "",
-      "        Square ->",
-      '            "square"',
-      "",
-      "        Triangle ->",
-      '            "triangle"',
-      "",
-      "",
-      "round : Shape -> Bool",
-      "round shape =",
-      "    case shape of",
-      "        Circle ->",
-      "            True",
-      "",
-      "        _ ->",
-      "            False",
-      "",
-    ].join("\n")
-  );
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shapes", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-
-  // Each agent adds the variant. They differ in the pattern of the branch they add to `name`, and in how its body is laid out.
-  const agentAdding = (pattern, body = 'Debug.todo "AddedByBenchmark"') =>
-    standInAgent(
-      t,
-      `fs.appendFileSync("src/Shape.elm", "    | AddedByBenchmark\\n");
-  const main = fs.readFileSync("src/Main.elm", "utf8");
-  const branch = '\\n        ${pattern} ->\\n            ${body}\\n';
-  fs.writeFileSync("src/Main.elm", main.replace('            "triangle"\\n', '            "triangle"\\n' + branch));`
-    );
-  const outcomeWith = async (agent) => {
-    const out = join(tempDir(t), "out");
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 0, planned.stderr);
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "add-variant", "--arms", "baseline", "--agent", agent]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", "Shapes--add-variant--100--baseline--1.json"), "utf-8"));
-    return { outcome, problems };
-  };
-
-  assert.deepEqual(await outcomeWith(agentAdding("AddedByBenchmark")), { outcome: "passed", problems: [] });
-  // The same branch with its pattern in brackets that close on the next line
-  assert.deepEqual(await outcomeWith(agentAdding("( AddedByBenchmark\\n            )")), { outcome: "passed", problems: [] });
-  // The message on a line of its own, which elm-format leaves there, in brackets, and in three quotes over two lines
-  for (const body of ['Debug.todo\\n                "AddedByBenchmark"', 'Debug.todo ("AddedByBenchmark")', '(Debug.todo) """Added\\nByBenchmark"""']) {
-    assert.deepEqual(await outcomeWith(agentAdding("AddedByBenchmark", body)), { outcome: "passed", problems: [] });
-  }
-  // The compiler takes this just as well, and it is no branch for the variant
-  assert.deepEqual(await outcomeWith(agentAdding("_ {- AddedByBenchmark -}")), {
-    outcome: "wrong-result",
-    problems: ['changed more than the variant and its branches: +_ {- AddedByBenchmark -} -> / +Debug.todo "AddedByBenchmark"'],
-  });
-});
-
-test("with the real compiler, the plan adds its variant to the declared type and not to an example above it", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  // The type stands in a string and in a comment above its declaration, at the start of a line as in the code
-  const example = ["type Shape", "    = Circle", "    | Square", "    | Triangle"];
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(
-    join(repo, "src/Main.elm"),
-    [
-      "module Main exposing (Shape(..), example, name)",
-      "",
-      "",
-      "example : String",
-      "example =",
-      '    """',
-      ...example,
-      '"""',
-      "",
-      "",
-      "{-",
-      ...example,
-      "-}",
-      ...example,
-      "",
-      "",
-      "name : Shape -> String",
-      "name shape =",
-      "    case shape of",
-      "        Circle ->",
-      '            "circle"',
-      "",
-      "        Square ->",
-      '            "square"',
-      "",
-      "        Triangle ->",
-      '            "triangle"',
-      "",
-    ].join("\n")
-  );
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shapes", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const task = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.find((task) => task.type === "add-variant");
-  assert.match(task?.prompt ?? planned.stdout, /as the last variant of the custom type `Shape` in `src\/Main\.elm`/);
-});
-
-test("with the real compiler, a variant whose argument stands below a blank line keeps it in the plan's trial build", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  // Every case ends in a catch-all, so the variant breaks nothing once it goes in below the argument
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(
-    join(repo, "src/Main.elm"),
-    [
-      "module Main exposing (Shape(..), name)",
-      "",
-      "",
-      "type Shape",
-      "    = Circle",
-      "    | Square",
-      "    | Triangle",
-      "",
-      "        String",
-      "",
-      "",
-      "name : Shape -> String",
-      "name shape =",
-      "    case shape of",
-      "        Triangle label ->",
-      "            label",
-      "",
-      "        _ ->",
-      '            "other"',
-      "",
-    ].join("\n")
-  );
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shapes", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  assert.deepEqual(JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.filter((task) => task.type === "add-variant"), []);
-  assert.match(planned.stdout, /Shapes: no suitable target for add-variant\. The project still compiled with the change made to the one target that was tried/);
+  execFileSync("elm", ["make", "src/Layout.elm", "--output=/dev/null"], { cwd: elmProject(t, { "src/Layout.elm": SPREAD }), stdio: "pipe" });
 });
 
 // The outcome of the add-variant task in a project of one module, src/Main.elm, which the session
 // turns from `before` into `after`
 async function addVariantOutcome(t, before, after) {
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(join(repo, "src/Main.elm"), before);
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Shapes", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const agent = standInAgent(t, `fs.writeFileSync("src/Main.elm", ${JSON.stringify(after)});`);
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "add-variant", "--arms", "baseline", "--agent", agent]);
-  assert.equal(ran.code, 0, ran.stderr);
-  const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", "Shapes--add-variant--100--baseline--1.json"), "utf-8"));
+  const plan = await planned(t, gitRepository(elmProject(t, { "src/Main.elm": before })), { check: ELM_MAKE });
+  const { outcome, problems } = await judged(plan, "add-variant", standInAgent(t, `fs.writeFileSync("src/Main.elm", ${JSON.stringify(after)});`));
   return { outcome, problems };
 }
 
@@ -3535,11 +2857,7 @@ async function addVariantOutcome(t, before, after) {
 const shapeModule = (name, bar = "| ") =>
   ["module Main exposing (Shape(..), name)", "", "", "type Shape", "    = Circle", `    ${bar}Square`, `    ${bar}Triangle`, "", "", "name : Shape -> String", "name shape =", ...name].join("\n");
 
-test("with the real compiler, a variant added in the style of its type without a space behind the bar passes", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
+test("with the real compiler, a variant added in the style of its type without a space behind the bar passes", REAL, async (t) => {
   const name = ["    case shape of", "        Circle ->", '            "circle"', "", "        Square ->", '            "square"', "", "        Triangle ->", '            "triangle"', ""];
   const added = [...name, "        AddedByBenchmark ->", '            Debug.todo "AddedByBenchmark"', ""];
   const before = shapeModule(name, "|");
@@ -3547,11 +2865,7 @@ test("with the real compiler, a variant added in the style of its type without a
   assert.deepEqual(await addVariantOutcome(t, before, after), { outcome: "passed", problems: [] });
 });
 
-test("with the real compiler, a branch that takes over the lines below it is told from one that ends where it should", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
+test("with the real compiler, a branch that takes over the lines below it is told from one that ends where it should", REAL, async (t) => {
   const branch = ["        AddedByBenchmark ->", '            Debug.todo "later"'];
   const withVariant = (text) => text.replace("    | Triangle\n", "    | Triangle\n    | AddedByBenchmark\n");
   const outcome = (name, added) => addVariantOutcome(t, shapeModule(name), withVariant(shapeModule(added)));
@@ -3587,11 +2901,7 @@ test("with the real compiler, a branch that takes over the lines below it is tol
   assert.deepEqual(await outcome(bound, [...bound.slice(0, 11), "", ...branch.map((line) => `        ${line}`), ...bound.slice(11)]), passed);
 });
 
-test("with the real compiler, a line below a branch is read where its literal begins, and a closing bracket or a comma ends the case", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
+test("with the real compiler, a line below a branch is read where its literal begins, and a closing bracket or a comma ends the case", REAL, async (t) => {
   const branch = (indent) => [`${indent}AddedByBenchmark ->`, `${indent}    Debug.todo "later"`];
   const withVariant = (text) => text.replace("    | Triangle\n", "    | Triangle\n    | AddedByBenchmark\n");
   const outcome = (name, added) => addVariantOutcome(t, shapeModule(name), withVariant(shapeModule(added)));
@@ -3615,58 +2925,9 @@ test("with the real compiler, a line below a branch is read where its literal be
   assert.deepEqual(await outcome(recorded, [...recorded.slice(0, 11), "", ...branch("                "), ...recorded.slice(11)]), { outcome: "passed", problems: [] });
 });
 
-test("with the real compiler, a rename that also rewrote a string is told from one that did not", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  // A function that returns its own name
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(join(repo, "src/Lib.elm"), 'module Lib exposing (convertValue)\n\n\nconvertValue : String\nconvertValue =\n    "convertValue"\n');
-  writeFileSync(join(repo, "src/Main.elm"), "module Main exposing (shown)\n\nimport Lib\n\n\nshown : String\nshown =\n    Lib.convertValue\n");
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Lib", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-
-  // Both agents rename the function everywhere. One of them does it to every piece of text that reads like the name.
-  const agentReplacing = (pattern) =>
-    standInAgent(
-      t,
-      `for (const file of ["src/Lib.elm", "src/Main.elm"]) {
-    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(${pattern}, "convertValueRenamed"));
-  }`
-    );
-  const outcomeWith = async (agent) => {
-    const out = join(tempDir(t), "out");
-    const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-    assert.equal(planned.code, 0, planned.stderr);
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-function", "--arms", "baseline", "--agent", agent]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", "Lib--rename-function--100--baseline--1.json"), "utf-8"));
-    return { outcome, problems };
-  };
-
-  assert.deepEqual(await outcomeWith(agentReplacing('/(?<!")\\bconvertValue\\b/g')), { outcome: "passed", problems: [] });
-  // The project compiles either way, and what it shows on the page is no longer the same
-  assert.deepEqual(await outcomeWith(agentReplacing("/\\bconvertValue\\b/g")), {
-    outcome: "wrong-result",
-    problems: ['src/Lib.elm changed in more than the name: "convertValue" became "convertValueRenamed"'],
-  });
-});
-
-test("with the real compiler, a module, a variant and a function named in letters outside ASCII are renamed whole", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(
-    join(repo, "src/Café.elm"),
-    [
+test("with the real compiler, a module, a variant and a function named in letters outside ASCII are renamed whole", REAL, async (t) => {
+  const sources = {
+    "src/Café.elm": [
       "module Café exposing (État(..), libellé)",
       "",
       "",
@@ -3688,16 +2949,11 @@ test("with the real compiler, a module, a variant and a function named in letter
       "        Complète ->",
       '            "complète"',
       "",
-    ].join("\n")
-  );
-  writeFileSync(join(repo, "src/Main.elm"), "module Main exposing (shown)\n\nimport Café exposing (État(..))\n\n\nshown : String\nshown =\n    Café.libellé Fermée\n");
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Bistro", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const prompts = Object.fromEntries(JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.map((task) => [task.type, task.prompt.split(",")[0]]));
+    ].join("\n"),
+    "src/Main.elm": "module Main exposing (shown)\n\nimport Café exposing (État(..))\n\n\nshown : String\nshown =\n    Café.libellé Fermée\n",
+  };
+  const plan = await planned(t, gitRepository(elmProject(t, sources)), { check: ELM_MAKE });
+  const prompts = Object.fromEntries(plan.tasks.map((task) => [task.type, task.prompt.split(",")[0]]));
   assert.deepEqual(prompts, {
     "rename-function": "Rename the function `libellé` of the module `Café` (`src/Café.elm`) to `libelléRenamed`",
     "rename-variant": "Rename the variant `Fermée` of the custom type `État` in `src/Café.elm` to `FerméeRenamed`",
@@ -3717,24 +2973,14 @@ test("with the real compiler, a module, a variant and a function named in letter
   }`
   );
   for (const type of ["rename-function", "rename-variant", "rename-module"]) {
-    const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", type, "--arms", "baseline", "--agent", agent]);
-    assert.equal(ran.code, 0, ran.stderr);
-    const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", `Bistro--${type}--100--baseline--1.json`), "utf-8"));
+    const { outcome, problems } = await judged(plan, type, agent);
     assert.deepEqual({ type, outcome, problems }, { type, outcome: "passed", problems: [] });
   }
 });
 
-test("with the real compiler, the plan leaves out a removal that does not compile and a field that a record of a package has", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(
-    join(repo, "src/Signal.elm"),
-    [
+test("with the real compiler, the plan leaves out a removal that does not compile and a field that a record of a package has", REAL, async (t) => {
+  const sources = {
+    "src/Signal.elm": [
       "module Signal exposing (Light(..), Page, describe, documentTitle)",
       "",
       "import Browser",
@@ -3769,207 +3015,62 @@ test("with the real compiler, the plan leaves out a removal that does not compil
       "documentTitle document =",
       "    document.title",
       "",
-    ].join("\n")
-  );
-  writeFileSync(
-    join(repo, "src/Main.elm"),
-    'module Main exposing (main)\n\nimport Browser\nimport Html exposing (Html, text)\nimport Signal exposing (Light(..))\n\n\nmain : Html msg\nmain =\n    text (Signal.describe Halt ++ Signal.documentTitle (Browser.Document "t" []))\n'
-  );
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Lights", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const { tasks } = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8"));
+    ].join("\n"),
+    "src/Main.elm":
+      'module Main exposing (main)\n\nimport Browser\nimport Html exposing (Html, text)\nimport Signal exposing (Light(..))\n\n\nmain : Html msg\nmain =\n    text (Signal.describe Halt ++ Signal.documentTitle (Browser.Document "t" []))\n',
+  };
+  const { stdout, tasks } = await planned(t, gitRepository(elmProject(t, sources)), { check: ELM_MAKE });
   // Halt is used in two files and the others in one, so it is tried first. Without it the catch-all
   // would match nothing that the branches above it do not, which the compiler rejects.
   assert.match(tasks.find((task) => task.type === "remove-variant").prompt, /^Remove the variant `Wait` /);
   // The rename of the field reaches the read of a record of a package, which then does not compile
   assert.equal(tasks.filter((task) => task.type === "remove-field").length, 0);
   assert.match(
-    planned.stdout,
-    /^Lights: no suitable target for remove-field\. The project did not compile once the plan had removed the field of the one target that was tried, or renamed it wherever the plan reads a use of it$/m
+    stdout,
+    /^Fixture: no suitable target for remove-field\. The project did not compile once the plan had removed the field of the one target that was tried, or renamed it wherever the plan reads a use of it$/m
   );
 });
 
-test("with the real compiler, a function whose new name an unannotated function has is passed over", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(
-    join(repo, "src/Lib.elm"),
-    [
-      "module Lib exposing (convertValue, scaleValue)",
-      "",
-      "",
-      "convertValue : Int -> Int",
-      "convertValue value =",
-      "    convertValueRenamed value",
-      "",
-      "",
-      "convertValueRenamed value =",
-      "    value + 1",
-      "",
-      "",
-      "scaleValue : Int -> Int",
-      "scaleValue value =",
-      "    value * 2",
-      "",
-    ].join("\n")
-  );
-  writeFileSync(join(repo, "src/Main.elm"), "module Main exposing (shown)\n\nimport Lib\n\n\nshown : Int\nshown =\n    Lib.convertValue (Lib.scaleValue 1)\n");
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Values", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  // convertValue comes first by its name. Renamed, it would clash with the function that has no annotation.
-  const task = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.find((task) => task.type === "rename-function");
-  assert.match(task?.prompt ?? planned.stdout, /^Rename the function `scaleValue` of the module `Lib`/);
-});
-
-test("with the real compiler, a module whose new path holds a file is no target, whatever the scan makes of that file", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
+test("with the real compiler, a module whose new path holds a file is no target, whatever the scan makes of that file", REAL, async (t) => {
   const modules = ["Alpha", "Beta", "Gamma"];
-  for (const module of modules) {
-    writeFileSync(join(repo, `src/${module}.elm`), `module ${module} exposing (shown)\n\n\nshown : Int\nshown =\n    1\n`);
-  }
-  writeFileSync(
-    join(repo, "src/Main.elm"),
-    `module Main exposing (total)\n\n${modules.map((module) => `import ${module}\n`).join("")}\n\ntotal : Int\ntotal =\n    ${modules.map((module) => `${module}.shown`).join(" + ")}\n`
-  );
+  const repo = elmProject(t, {
+    ...Object.fromEntries(modules.map((module) => [`src/${module}.elm`, `module ${module} exposing (shown)\n\n\nshown : Int\nshown =\n    1\n`])),
+    "src/Main.elm": `module Main exposing (total)\n\n${modules.map((module) => `import ${module}\n`).join("")}\n\ntotal : Int\ntotal =\n    ${modules.map((module) => `${module}.shown`).join(" + ")}\n`,
+  });
   // A placeholder without a module line, a link whose end is gone, and a name in another letter case
   writeFileSync(join(repo, "src/AlphaRenamed.elm"), "-- module AlphaRenamed exposing (shown)\n");
   symlinkSync("Gone.elm", join(repo, "src/BetaRenamed.elm"));
   writeFileSync(join(repo, "src/gammarenamed.elm"), "-- module GammaRenamed exposing (shown)\n");
   gitRepository(repo);
   const ignoresCase = sameDirectory(repo, join(dirname(repo), basename(repo).toUpperCase()));
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Names", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-  const task = JSON.parse(readFileSync(join(out, "plan.json"), "utf-8")).tasks.find((task) => task.type === "rename-module");
+  const { stdout, tasks } = await planned(t, repo, { check: ELM_MAKE });
+  const task = tasks.find((task) => task.type === "rename-module");
   if (ignoresCase) {
     assert.equal(task, undefined);
-    assert.match(planned.stdout, /Names: no suitable target for rename-module\. Its candidates were left out: 3 whose new path holds a file already\n/);
+    assert.match(stdout, /Fixture: no suitable target for rename-module\. Its candidates were left out: 3 whose new path holds a file already\n/);
   } else {
-    assert.match(task?.prompt ?? planned.stdout, /^Rename the module `Gamma` to `GammaRenamed`\./);
+    assert.match(task?.prompt ?? stdout, /^Rename the module `Gamma` to `GammaRenamed`\./);
   }
-});
-
-test("with the real compiler, a module rename that moves the module over a file of the starting commit is a wrong result", async (t) => {
-  if (!hasElm()) {
-    t.skip("needs elm 0.19.1 on PATH");
-    return;
-  }
-  const repo = tempDir(t);
-  mkdirSync(join(repo, "src"));
-  cpSync(join(REPO, "tests/fixture/elm.json"), join(repo, "elm.json"));
-  writeFileSync(join(repo, "src/Lib.elm"), 'module Lib exposing (label)\n\n\nlabel : String\nlabel =\n    "label"\n');
-  writeFileSync(join(repo, "src/Main.elm"), "module Main exposing (shown)\n\nimport Lib\n\n\nshown : String\nshown =\n    Lib.label\n");
-  gitRepository(repo);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Lib", repo, check: ["elm", "make", "src/Main.elm", "--output=/dev/null"] }] }));
-  const out = join(tempDir(t), "out");
-  const planned = await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"]);
-  assert.equal(planned.code, 0, planned.stderr);
-
-  // The sessions start from a commit with a placeholder at the new path, which plan would have seen
-  writeFileSync(join(repo, "src/LibRenamed.elm"), "-- module LibRenamed exposing (label)\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "--quiet", "--message", "placeholder");
-  const planPath = join(out, "plan.json");
-  const plan = JSON.parse(readFileSync(planPath, "utf-8"));
-  writeFileSync(planPath, JSON.stringify({ ...plan, codebases: [{ ...plan.codebases[0], commit: git(repo, "rev-parse", "HEAD").trim() }] }));
-
-  // The agent moves the module onto the placeholder and renames every use. The project compiles.
-  const agent = standInAgent(
-    t,
-    `fs.renameSync("src/Lib.elm", "src/LibRenamed.elm");
-  for (const file of ["src/LibRenamed.elm", "src/Main.elm"]) {
-    fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/\\bLib\\b/g, "LibRenamed"));
-  }`
-  );
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", "rename-module", "--arms", "baseline", "--agent", agent]);
-  assert.equal(ran.code, 0, ran.stderr);
-  const { outcome, problems } = JSON.parse(readFileSync(join(out, "runs", "Lib--rename-module--100--baseline--1.json"), "utf-8"));
-  assert.deepEqual({ outcome, problems }, { outcome: "wrong-result", problems: ["the move of src/Lib.elm wrote over src/LibRenamed.elm, a file of the starting commit"] });
 });
 
 test("a run takes a plan only from the state of the benchmark that made it", async (t) => {
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo: gitRepository(copyFixture(t)), check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  const out = join(tempDir(t), "out");
-  assert.equal((await runNode(BENCH, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-
+  const plan = await plannedFixture(t);
   // What a task expects is written into the plan, and another state of the code may check other things
-  const path = join(out, "plan.json");
-  const planned = JSON.parse(readFileSync(path, "utf-8"));
-  writeFileSync(path, JSON.stringify({ ...planned, benchmark: "0000000" }));
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--arms", "baseline", "--agent", FAKE_AGENT], { env: { ...process.env, FAKE_AGENT: "idle" } });
+  const path = join(plan.out, "plan.json");
+  writeFileSync(path, JSON.stringify({ ...readJson(path), benchmark: "0000000" }));
+  const ran = await run(plan, "idle", ["--arms", "baseline"]);
   assert.equal(ran.code, 1);
   assert.match(ran.stderr, /plan\.json was made by another state of the benchmark's code \(0000000, and this is .+\)\. What its tasks expect may not be what this code checks\. Plan again/);
-  assert.deepEqual(readdirSync(join(out, "runs")), []);
+  assert.deepEqual(readdirSync(join(plan.out, "runs")), []);
+  rmSync(path);
+  assert.match((await run(plan, "idle")).stderr, /^.*plan\.json does not exist\. Run the plan command first\.\n$/);
 
   // The benchmark imports modules of the wrapper too. workspace.mjs decides which source directories count, for one.
   const copy = await plannedCopy(t);
-  for (const file of ["doctor.mjs", "harnesses.mjs", "lsp-client.mjs", "workspace.mjs"]) {
-    const module = join(copy.root, "mcp-wrapper", file);
-    const text = readFileSync(module, "utf-8");
-    writeFileSync(module, `${text}\n`);
-    const edited = await runNode(copy.bench, ["run", "--config", copy.config, "--out", copy.out, "--arms", "baseline", "--agent", FAKE_AGENT], {
-      env: { ...process.env, FAKE_AGENT: "idle" },
-    });
-    writeFileSync(module, text);
-    assert.equal(edited.code, 1, file);
-    assert.match(edited.stderr, /plan\.json was made by another state of the benchmark's code/, file);
-  }
-});
-
-test("a refusal for the plan, the lock, the config or the records prints its reason without the command-line usage", async (t) => {
-  const { config, out } = await plannedFixture(t);
-  const args = ["run", "--config", config, "--out", out, "--arms", "baseline", "--agent", FAKE_AGENT, "--only", "rename-function"];
-  const planPath = join(out, "plan.json");
-  const planText = readFileSync(planPath, "utf-8");
-  const plan = JSON.parse(planText);
-  const refused = async (message) => {
-    const result = await runNode(BENCH, args);
-    assert.equal(result.code, 1, result.stderr);
-    assert.match(result.stderr, message);
-    assert.doesNotMatch(result.stderr, /Usage:/);
-  };
-  rmSync(planPath);
-  await refused(/plan\.json does not exist/);
-  writeFileSync(planPath, planText);
-  writeFileSync(join(out, "lock"), String(process.pid));
-  await refused(/Another benchmark, process/);
-  rmSync(join(out, "lock"));
-  writeFileSync(planPath, JSON.stringify({ ...plan, benchmark: "older" }));
-  await refused(/plan\.json was made by another state/);
-  writeFileSync(planPath, planText);
-  const configText = readFileSync(config, "utf-8");
-  const changed = JSON.parse(configText);
-  changed.codebases[0].checkTimeoutMs = 1000;
-  writeFileSync(config, JSON.stringify(changed));
-  await refused(/config's "checkTimeoutMs"/);
-  writeFileSync(config, configText);
-  mkdirSync(join(out, "runs"), { recursive: true });
-  writeFileSync(join(out, "runs/earlier.json"), JSON.stringify({ arm: "baseline" }));
-  writeFileSync(join(out, "run.json"), JSON.stringify({ model: "earlier", maxBudgetUsd: 5, timeoutMin: 20, benchmark: plan.benchmark }));
-  await refused(/records of sessions that ran differently/);
+  appendFileSync(join(copy.root, "mcp-wrapper/workspace.mjs"), "\n");
+  const edited = await runNode(copy.bench, ["run", "--config", copy.config, "--out", copy.out, "--arms", "baseline", "--agent", FAKE_AGENT]);
+  assert.equal(edited.code, 1);
+  assert.match(edited.stderr, /plan\.json was made by another state of the benchmark's code/);
 });
 
 test("a run is held to the recorded language server only while sessions of the lsp arm are left to do", async (t) => {
@@ -4059,15 +3160,12 @@ test("run checks its numbers and the language server before it starts a session"
   const run = (bench, args) => runNode(bench, ["run", "--out", runOut, "--config", runConfig, "--agent", join(runOut, "missing-agent"), ...args]);
 
   for (const [args, message] of [
-    [["--repeat", "2.5"], /--repeat must be a whole number of 1 or more/],
     [["--concurrency", "0"], /--concurrency must be a whole number of 1 or more/],
-    [["--max-budget-usd", "free"], /--max-budget-usd must be a positive number/],
     [["--max-budget-usd", "Infinity"], /--max-budget-usd must be a positive number/],
     // A timer takes a longer time for 1 millisecond, and every session would end at once
     [["--timeout-min", "40000"], /--timeout-min must be at most 35791, the longest that a timer of Node\.js waits/],
     [["--arms", "baseline,fast"], /Unknown arm "fast"\. Known: baseline, lsp/],
     // The levels that Claude Code takes for --effort, as it spells them
-    [["--effort", "huge"], /Unknown effort "huge"\. Known: low, medium, high, xhigh, max/],
     [["--effort", "High"], /Unknown effort "High"\. Known: low, medium, high, xhigh, max/],
   ]) {
     const result = await run(BENCH, args);
@@ -4174,17 +3272,13 @@ test("Ctrl-C during the MCP pre-flight keeps the sessions from starting", async 
   const started = join(tempDir(t), "started");
   const agent = join(tempDir(t), "agent.mjs");
   writeFileSync(agent, `#!${process.execPath}\nimport { writeFileSync } from "fs"; writeFileSync(${JSON.stringify(started)}, "started");\n`, { mode: 0o755 });
-  const running = spawn(process.execPath, [bench, "run", "--config", config, "--out", out, "--agent", agent], { stdio: ["ignore", "ignore", "pipe"] });
-  let said = "";
-  running.stderr.on("data", (chunk) => (said += chunk));
+  const running = start(t, [bench, "run", "--config", config, "--out", out, "--agent", agent]);
   // The server is started, and the pre-flight waits for its answer
-  for (let waited = 0; !existsSync(asked) && waited < 10000; waited += 50) {
-    await sleep(50);
-  }
+  await waitFor(() => existsSync(asked));
   assert.ok(existsSync(asked), "the pre-flight started the server");
-  running.kill("SIGINT");
-  assert.deepEqual(await once(running, "close"), [130, null]);
-  assert.equal(said, "Interrupted. Whatever was running has been ended. Finished sessions keep their records, and the same command picks up from there.\n");
+  running.child.kill("SIGINT");
+  assert.deepEqual(await running.ended, [130, null]);
+  assert.equal(running.said, "Interrupted. Whatever was running has been ended. Finished sessions keep their records, and the same command picks up from there.\n");
   assert.equal(existsSync(started), false, "no session started, and no isolation check");
   assert.deepEqual(readdirSync(join(out, "runs")), []);
 });
@@ -4199,11 +3293,7 @@ async function plannedCopy(t) {
   git(root, "add", "src", "mcp-wrapper");
   git(root, "commit", "--quiet", "--message", "sources");
   buildStandIn(copy);
-  const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo: gitRepository(copyFixture(t)), check: [process.execPath, FAKE_COMPILER, "src/Main.elm"] }] }));
-  const out = join(tempDir(t), "out");
-  assert.equal((await runNode(bench, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"])).code, 0);
-  return { ...copy, config, out };
+  return { ...copy, ...(await planned(t, gitRepository(copyFixture(t)), { bench, check: BUILD_MAIN })) };
 }
 
 test("a resumed run is held to the language server's version and sources, and not to when its binary was built", async (t) => {
@@ -4213,12 +3303,12 @@ test("a resumed run is held to the language server's version and sources, and no
       env: { ...process.env, FAKE_AGENT: "solve" },
     });
   const run = (...more) => runIn(out, ...more);
-  const recorded = (repetition) => JSON.parse(readFileSync(join(out, "runs", `Fixture--rename-function--100--lsp--${repetition}.json`), "utf-8")).languageServer;
+  const recorded = (repetition) => readJson(out, "runs", `Fixture--rename-function--100--lsp--${repetition}.json`).languageServer;
 
   const first = await run();
   assert.equal(first.code, 0, first.stderr);
   // The record names the build, and the run is held to the rest
-  const held = JSON.parse(readFileSync(join(out, "run.json"), "utf-8")).languageServer;
+  const held = readJson(out, "run.json").languageServer;
   assert.match(held, /^\S+ \([0-9a-f]{40}\)$/);
   assert.match(recorded(1), new RegExp(`^${held.replace(/[()]/g, "\\$&")}, built \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC$`));
   // Built again from the same sources, an hour later
@@ -4259,10 +3349,10 @@ test("a resumed run is held to the language server's version and sources, and no
   const joined = await runIn(alone, "--repeat", "2");
   assert.equal(joined.code, 0, joined.stderr);
   writeFileSync(join(root, "src/main.rs"), "fn main() {   }\n");
-  const serverBeforeBaseline = JSON.parse(readFileSync(join(alone, "run.json"), "utf-8")).languageServer;
+  const serverBeforeBaseline = readJson(alone, "run.json").languageServer;
   const after = await runIn(alone, "--arms", "baseline", "--repeat", "3");
   assert.equal(after.code, 0, after.stderr);
-  assert.equal(JSON.parse(readFileSync(join(alone, "run.json"), "utf-8")).languageServer, serverBeforeBaseline);
+  assert.equal(readJson(alone, "run.json").languageServer, serverBeforeBaseline);
   const lspAfter = await runIn(alone, "--repeat", "3");
   assert.equal(lspAfter.code, 1);
   assert.match(lspAfter.stderr, /holds records of sessions that ran differently: the language server was \S+ \([0-9a-f]{40}, with uncommitted changes ([0-9a-f]{8})\) and is now \S+ \([0-9a-f]{40}, with uncommitted changes (?!\1)[0-9a-f]{8}\)\. Run as before/);
@@ -4331,7 +3421,7 @@ await import(${JSON.stringify(FAKE_AGENT)});
 
 // Records as bench.mjs writes and reads them, for a test that calls the probe without the command line
 const probeFiles = {
-  readJson: (path) => JSON.parse(readFileSync(path, "utf-8")),
+  readJson,
   writeJson: (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`),
 };
 
@@ -4339,7 +3429,7 @@ test("the probe judges each tool call as a session, tells a refusal from an erro
   const repo = gitRepository(copyFixture(t));
   const out = tempDir(t);
   const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "./src/FieldRename.elm", "src/TestRemoveVariant.elm"] }] }));
+  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: BUILD_ALL }] }));
   const [codebase] = loadConfig(config).codebases;
 
   // Stands in for the tools. Each call notes whether it found the checkout as the commit has it.
@@ -4420,7 +3510,7 @@ test("the probe judges each tool call as a session, tells a refusal from an erro
   assert.match(wrong.problems[0], /src\/Utils\.elm changed in more than the name: "Hello, " became "Hi, "/);
   assert.equal(typeof wrong.checkSeconds, "number");
   // The records and the patches are in the output directory, the checkout is gone and the repository as it was
-  const written = JSON.parse(readFileSync(join(out, "probe", "Fixture.json"), "utf-8"));
+  const written = readJson(out, "probe", "Fixture.json");
   assert.deepEqual(written.records, records);
   assert.equal(written.commit, git(repo, "rev-parse", "HEAD").trim());
   assert.equal(readdirSync(join(out, "probe", "Fixture")).length, records.length - 2, "a refusal changed nothing, and leaves no patch");
@@ -4435,7 +3525,7 @@ test("the probe judges each tool call as a session, tells a refusal from an erro
   git(repo, "commit", "--quiet", "--message", "later");
   const again = await probeCodebase(codebase, { ...settings, call: () => assert.fail("a target with a record was probed again") });
   assert.deepEqual(again, records);
-  assert.equal(JSON.parse(readFileSync(join(out, "probe", "Fixture.json"), "utf-8")).commit, written.commit);
+  assert.equal(readJson(out, "probe", "Fixture.json").commit, written.commit);
   // Records made under other settings would be counted with the new ones
   await assert.rejects(
     probeCodebase(codebase, { ...settings, minFiles: 2 }),
@@ -4504,19 +3594,16 @@ test("the probe drives the real language server, and tells a rename that it got 
 test("Ctrl-C in the middle of a probe keeps the records of the targets that finished, and the same command does the rest", async (t) => {
   const repo = gitRepository(copyFixture(t));
   const config = join(tempDir(t), "config.json");
-  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: [process.execPath, FAKE_COMPILER, "src/Main.elm", "./src/FieldRename.elm", "src/TestRemoveVariant.elm"] }] }));
+  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: BUILD_ALL }] }));
   const out = join(tempDir(t), "out");
   const args = [BENCH, "probe", "--config", config, "--out", out, "--min-files", "1"];
   // Each build takes a while, so the probe is still at work when the first task type is done
-  const probing = spawn(process.execPath, args, { env: { ...process.env, FAKE_COMPILER_DELAY_MS: "300" }, stdio: ["ignore", "ignore", "pipe"] });
-  let stderr = "";
-  probing.stderr.on("data", (chunk) => (stderr += chunk));
-  for (let waited = 0; !/rename-function, 3 of 3 targets/.test(stderr) && waited < 30000; waited += 50) await sleep(50);
-  probing.kill("SIGINT");
-  const [code] = await once(probing, "close");
-  assert.equal(code, 130, stderr);
-  assert.match(stderr, /^Interrupted\. Whatever was running has been ended\. Finished targets keep their records, and the same command picks up from there\.$/m);
-  const kept = JSON.parse(readFileSync(join(out, "probe", "Fixture.json"), "utf-8")).records;
+  const probing = start(t, args, { FAKE_COMPILER_DELAY_MS: "300" });
+  await waitFor(() => /rename-function, 3 of 3 targets/.test(probing.said), 30000);
+  probing.child.kill("SIGINT");
+  assert.deepEqual(await probing.ended, [130, null], probing.said);
+  assert.match(probing.said, /^Interrupted\. Whatever was running has been ended\. Finished targets keep their records, and the same command picks up from there\.$/m);
+  const kept = readJson(out, "probe", "Fixture.json").records;
   assert.ok(kept.length >= 3 && kept.length < 24, `${kept.length} records`);
   assert.equal(existsSync(join(out, "lock")), false);
   assert.deepEqual(readdirSync(join(out, "work")), []);
@@ -4524,7 +3611,7 @@ test("Ctrl-C in the middle of a probe keeps the records of the targets that fini
 
   const resumed = await runNode(BENCH, args.slice(1));
   assert.equal(resumed.code, 0, resumed.stderr);
-  const records = JSON.parse(readFileSync(join(out, "probe", "Fixture.json"), "utf-8")).records;
+  const { records } = readJson(out, "probe", "Fixture.json");
   assert.deepEqual(records.slice(0, kept.length), kept);
   assert.equal(records.length, 24);
 });

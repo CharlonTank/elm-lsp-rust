@@ -11,15 +11,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
-import { compiledFiles, scanOutsiders, scanProject, scanSource } from "../benchmarks/lib/elm-source.mjs";
-import { heldBack, suitableTargets, TASK_TYPES, usedOutside } from "../benchmarks/lib/tasks.mjs";
+import { compiledFiles, scanOutsiders, scanProject } from "../benchmarks/lib/elm-source.mjs";
+import { heldBack, suitableTargets, usedOutside } from "../benchmarks/lib/tasks.mjs";
 import { tempDir } from "./support.mjs";
-import { left, SHAPES, unmetExpectations } from "./benchmark-support.mjs";
-
-const taskType = (id) => TASK_TYPES.find((type) => type.id === id);
-
-// Scanned modules from { "File.elm": source } pairs.
-const project = (sources) => Object.entries(sources).map(([file, text]) => scanSource(file, text));
+import { judging, left, project, SHAPES, taskType, unmetExpectations, writeInto } from "./benchmark-support.mjs";
 
 // What a check command that names `entries` compiles of the modules
 const builtFrom = (modules, entries) => ({ entries, compiled: compiledFiles(modules, entries) });
@@ -97,10 +92,7 @@ test("a shared-name target needs the name in at least three other modules", () =
 
 test("test modules are scanned, and a target they use is left out unless they are compiled", (t) => {
   const elmRoot = tempDir(t);
-  const write = (file, text) => {
-    mkdirSync(join(elmRoot, file, ".."), { recursive: true });
-    writeFileSync(join(elmRoot, file), text);
-  };
+  const write = (file, text) => writeInto(elmRoot, { [file]: text });
   write("elm.json", JSON.stringify({ "source-directories": ["src"] }));
   write("src/Lib.elm", "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n * 2\n");
   write("src/Main.elm", "module Main exposing (main)\n\nimport Lib\n\n\nmain =\n    Lib.double 1\n");
@@ -137,10 +129,7 @@ test("test modules are scanned, and a target they use is left out unless they ar
 
 test("an Elm file outside the project is found, and so is a target it can use", (t) => {
   const elmRoot = tempDir(t);
-  const write = (file, text) => {
-    mkdirSync(join(elmRoot, file, ".."), { recursive: true });
-    writeFileSync(join(elmRoot, file), text);
-  };
+  const write = (file, text) => writeInto(elmRoot, { [file]: text });
   write("elm.json", JSON.stringify({ "source-directories": ["src"] }));
   write("src/Lib.elm", "module Lib exposing (double)\n\n\ndouble : Int -> Int\ndouble n =\n    n * 2\n");
   write("src/Other.elm", "module Other exposing (triple)\n\n\ntriple : Int -> Int\ntriple n =\n    n * 3\n");
@@ -334,20 +323,14 @@ test("a target named in letters outside ASCII is found and judged by its whole n
   assert.equal(target("add-variant", "src/Café.elm:État").size, 1);
 
   // A rename of the variant to the name the task asks for, in every file that names it
-  const elmRoot = tempDir(t);
-  mkdirSync(join(elmRoot, "src"));
   const renamed = (text) => text.replaceAll(/(?<![\p{L}\d_"])Fermée(?![\p{L}\d_])/gu, "FerméeRenamed");
-  const changed = ["src/Bare.elm", "src/Café.elm", "src/Qualified.elm"];
-  for (const [file, text] of Object.entries(sources)) writeFileSync(join(elmRoot, file), changed.includes(file) ? renamed(text) : text);
+  const after = Object.fromEntries(["src/Bare.elm", "src/Café.elm", "src/Qualified.elm"].map((file) => [file, renamed(sources[file])]));
   const { expect } = taskType("rename-variant").build(target("rename-variant", "src/Café.elm:État.Fermée"), "elm make src/Main.elm");
   assert.deepEqual(expect[0], { kind: "type-has-variant", file: "src/Café.elm", type: "État", variant: "FerméeRenamed" });
-  const judged = (after = {}) => {
-    for (const [file, text] of Object.entries(after)) writeFileSync(join(elmRoot, file), text);
-    return unmetExpectations(elmRoot, expect, left({ changed, originals: new Map(changed.map((file) => [file, sources[file]])), committed: new Set(Object.keys(sources)) }));
-  };
-  assert.deepEqual(judged(), []);
+  const judge = judging(t, sources, expect);
+  assert.deepEqual(judge(after), []);
   // The same rename with the string changed too is more than the name
-  assert.deepEqual(judged({ "src/Café.elm": renamed(café).replace('"fermée"', '"closed"') }), ['src/Café.elm changed in more than the name: "fermée" became "closed"']);
+  assert.deepEqual(judge({ ...after, "src/Café.elm": renamed(café).replace('"fermée"', '"closed"') }), ['src/Café.elm changed in more than the name: "fermée" became "closed"']);
 });
 
 test("the module that the check command builds is never renamed", () => {
@@ -529,11 +512,8 @@ test("a rename may change the name and the layout, and nothing else", (t) => {
     "    record.label ++ label",
     "",
   ].join("\n");
-  const judge = (after, file = "src/Lib.elm", expectation = {}) => {
-    writeFileSync(join(elmRoot, file), after);
-    const renames = { kind: "renames-only", of: "function", from: "label", to: "title", ...expectation };
-    return unmetExpectations(elmRoot, [renames], left({ changed: [file], originals: new Map([[file, before]]) }));
-  };
+  const judge = (after, { file = "src/Lib.elm", original = before, ...expectation } = {}) =>
+    judging(t, { [file]: original }, [{ kind: "renames-only", of: "function", from: "label", to: "title", ...expectation }])({ [file]: after });
   const renamed = before.replace("exposing (label,", "exposing (title,").replace("label : String\nlabel =", "title : String\ntitle =").replace("++ label", "++ title");
 
   assert.deepEqual(judge(renamed), []);
@@ -555,11 +535,7 @@ test("a rename may change the name and the layout, and nothing else", (t) => {
   ]);
   // Two imports that swap their aliases hold the same words as before, and the code below them means something else
   const aliased = (first, second) => `module Pair exposing (label)\n\nimport Left as ${first}\nimport Right as ${second} exposing (value)\n\n\nlabel =\n    A.value - B.value\n`;
-  const pair = (after) => {
-    writeFileSync(join(elmRoot, "src/Pair.elm"), after);
-    const renames = { kind: "renames-only", of: "function", from: "label", to: "title" };
-    return unmetExpectations(elmRoot, [renames], left({ changed: ["src/Pair.elm"], originals: new Map([["src/Pair.elm", aliased("A", "B")]]) }));
-  };
+  const pair = (after) => judge(after, { file: "src/Pair.elm", original: aliased("A", "B") });
   assert.deepEqual(pair(aliased("A", "B").replaceAll("label", "title")), []);
   assert.deepEqual(pair(aliased("B", "A").replaceAll("label", "title")), [
     'src/Pair.elm changed in more than the name: the module line and the imports no longer have "import Left as A"',
@@ -574,11 +550,7 @@ test("a rename may change the name and the layout, and nothing else", (t) => {
   // A module's name changes where it names the module, and a type of the same name keeps its own
   const shop = (module, type) =>
     `module Shop exposing (total)\n\nimport ${module} exposing (${type})\nimport Price\n\n\ntotal : ${type} -> ${module}.${type} -> Int\ntotal a b =\n    ${module}.price a + ${module}.price b\n`;
-  const shopAfter = (after) => {
-    writeFileSync(join(elmRoot, "src/Shop.elm"), after);
-    const renames = { kind: "renames-only", of: "module", from: "Product", to: "ProductRenamed" };
-    return unmetExpectations(elmRoot, [renames], left({ changed: ["src/Shop.elm"], originals: new Map([["src/Shop.elm", shop("Product", "Product")]]) }));
-  };
+  const shopAfter = (after) => judge(after, { file: "src/Shop.elm", original: shop("Product", "Product"), of: "module", from: "Product", to: "ProductRenamed" });
   assert.deepEqual(shopAfter(shop("ProductRenamed", "Product")), []);
   // A replace of the whole word renames the type along, which compiles when it is done everywhere
   assert.deepEqual(shopAfter(shop("ProductRenamed", "ProductRenamed")), [
@@ -598,16 +570,12 @@ test("a rename may change the name and the layout, and nothing else", (t) => {
   // the variant's name, or an exposed function of the field's, is another thing and keeps its name.
   const page = (alias, variant) =>
     `module Page exposing (Page(..), open)\n\nimport Page.Settings as ${alias}\n\n\ntype Page\n    = ${variant} ${alias}.Model\n    | Home\n\n\nopen : ${alias}.Model -> Page\nopen =\n    ${variant}\n`;
-  const pageAfter = (after) => {
-    writeFileSync(join(elmRoot, "src/Page.elm"), after);
-    const renames = { kind: "renames-only", of: "variant", from: "Settings", to: "SettingsRenamed" };
-    return unmetExpectations(elmRoot, [renames], left({ changed: ["src/Page.elm"], originals: new Map([["src/Page.elm", page("Settings", "Settings")]]) }));
-  };
+  const pageAfter = (after) => judge(after, { file: "src/Page.elm", original: page("Settings", "Settings"), of: "variant", from: "Settings", to: "SettingsRenamed" });
   assert.deepEqual(pageAfter(page("Settings", "SettingsRenamed")), []);
   assert.deepEqual(pageAfter(page("SettingsRenamed", "SettingsRenamed")), [
     'src/Page.elm changed in more than the name: the module line and the imports no longer have "import Page.Settings as Settings"',
   ]);
-  assert.deepEqual(judge(renamed, "src/Lib.elm", { of: "field" }), [
+  assert.deepEqual(judge(renamed, { of: "field" }), [
     'src/Lib.elm changed in more than the name: the module line and the imports no longer have "module Lib exposing (label, other)"',
   ]);
 
@@ -749,24 +717,17 @@ test("a type's users are the modules that name it, and what shares its name is t
 });
 
 test("a type rename changes the type's name where it names the type, and nowhere else", (t) => {
-  const elmRoot = tempDir(t);
-  mkdirSync(join(elmRoot, "src"));
   const mail = (type, variant) =>
     `module Mail exposing (${type}(..), parse)\n\nimport Data.Email as Email\n\n\ntype ${type}\n    = ${variant} String\n\n\nparse : String -> ${type}\nparse text =\n    ${variant} (Email.clean text)\n`;
   const user = (module, type) =>
     `module Send exposing (send)\n\nimport ${module}\nimport Mail exposing (${type}(..))\n\n\nsend : Mail.${type} -> ${type} -> String\nsend _ _ =\n    ${module}.valid "Email"\n`;
   const sources = { "src/Mail.elm": mail("Email", "Email"), "src/Send.elm": user("Email", "Email") };
-  const judge = (after) => {
-    for (const [file, text] of Object.entries(after)) writeFileSync(join(elmRoot, file), text);
-    const expect = [
-      { kind: "declares-type", file: "src/Mail.elm", name: "EmailRenamed" },
-      { kind: "lacks-type", file: "src/Mail.elm", name: "Email" },
-      { kind: "variants-kept", variant: "Email", types: [{ file: "src/Mail.elm", type: "EmailRenamed" }] },
-      { kind: "renames-only", of: "type", from: "Email", to: "EmailRenamed" },
-    ];
-    const changed = Object.keys(after);
-    return unmetExpectations(elmRoot, expect, left({ changed, originals: new Map(changed.map((file) => [file, sources[file]])) }));
-  };
+  const judge = judging(t, sources, [
+    { kind: "declares-type", file: "src/Mail.elm", name: "EmailRenamed" },
+    { kind: "lacks-type", file: "src/Mail.elm", name: "Email" },
+    { kind: "variants-kept", variant: "Email", types: [{ file: "src/Mail.elm", type: "EmailRenamed" }] },
+    { kind: "renames-only", of: "type", from: "Email", to: "EmailRenamed" },
+  ]);
   // The variant of the type's name, the module of its name and an import alias of its name keep theirs, and so does a string
   assert.deepEqual(judge({ "src/Mail.elm": mail("EmailRenamed", "Email"), "src/Send.elm": user("Email", "EmailRenamed") }), []);
   // A text replace renames the variant along
@@ -907,20 +868,12 @@ test("a function stays where a move of it would need a choice, close a circle or
 });
 
 test("a move is judged by the function's tokens in its new place, and by the imports and calls that follow it", (t) => {
-  const elmRoot = tempDir(t);
-  const write = (file, text) => {
-    mkdirSync(join(elmRoot, file, ".."), { recursive: true });
-    writeFileSync(join(elmRoot, file), text);
-  };
   const modules = project(MOVE_SOURCES);
   const [target] = taskType("move-function").candidates(modules).filter((candidate) => candidate.name === "shout");
   const { expect } = taskType("move-function").build(target, "elm make src/Main.elm");
   const [moved] = taskType("move-function").trial.edits(target, (file) => MOVE_SOURCES[file]);
-  const judge = (changes) => {
-    for (const [file, text] of Object.entries({ ...MOVE_SOURCES, ...moved, ...changes })) write(file, text);
-    const changed = Object.keys({ ...moved, ...changes });
-    return unmetExpectations(elmRoot, expect, left({ changed, originals: new Map(changed.map((file) => [file, MOVE_SOURCES[file] ?? null])), committed: new Set(Object.keys(MOVE_SOURCES)) }));
-  };
+  const judged = judging(t, MOVE_SOURCES, expect);
+  const judge = (changes) => judged({ ...moved, ...changes });
   // The move that the plan builds
   assert.deepEqual(judge({}), []);
   assert.match(moved["src/Format.elm"], /^import String\.Extra$/m);
@@ -955,9 +908,8 @@ test("a move is judged by the function's tokens in its new place, and by the imp
   assert.deepEqual(judge({ "src/Format.elm": format.replace("import Text.Util", "import Text.Util exposing (Tone(..))").replace("Text.Util.Loud ->", "Loud ->") }), [
     'src/Format.elm changed in more than the move: the module line and the imports no longer have "import Text.Util"',
   ]);
-  const exposingNothingMore = format;
   // A token of the function that changed, and a call that changed with it
-  assert.deepEqual(judge({ "src/Format.elm": exposingNothingMore.replace("String.toUpper", "String.toLower") }), [
+  assert.deepEqual(judge({ "src/Format.elm": format.replace("String.toUpper", "String.toLower") }), [
     "shout in src/Format.elm is not the function that was moved: toUpper became toLower",
   ]);
   assert.deepEqual(judge({ "src/Other.elm": moved["src/Other.elm"].replace('"y"', '"z"') }), ['src/Other.elm changed in more than the move: "y" became "z"']);

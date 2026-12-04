@@ -3,10 +3,13 @@
  * that more than one of the tests/benchmark*.test.mjs files can use them.
  */
 
+import assert from "node:assert/strict";
 import { execFileSync } from "child_process";
-import { join } from "path";
-import { unmetProblems } from "../benchmarks/lib/tasks.mjs";
-import { REPO } from "./support.mjs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
+import { scanSource } from "../benchmarks/lib/elm-source.mjs";
+import { TASK_TYPES, unmetProblems } from "../benchmarks/lib/tasks.mjs";
+import { REPO, runNode, tempDir } from "./support.mjs";
 
 export const BENCH = join(REPO, "benchmarks/bench.mjs");
 
@@ -23,6 +26,30 @@ export function gitRepository(dir) {
   git(dir, "add", ".");
   git(dir, "commit", "--quiet", "--message", "fixture");
   return dir;
+}
+
+export const readJson = (...path) => JSON.parse(readFileSync(join(...path), "utf-8"));
+
+// The check command that builds the fixture's Main.elm and what it imports, and the one that builds every module of it
+export const BUILD_MAIN = [process.execPath, FAKE_COMPILER, "src/Main.elm"];
+export const BUILD_ALL = [...BUILD_MAIN, "./src/FieldRename.elm", "src/TestRemoveVariant.elm"];
+
+/**
+ * Plan one codebase at a single level, in an output directory and with a config of their own. Resolves with both, what
+ * the command printed, its exit status and the tasks it planned, none where it wrote no plan.
+ */
+export async function planOf(t, repo, { bench = BENCH, variables = {}, ...codebase } = {}) {
+  const out = join(tempDir(t), "out");
+  const config = join(tempDir(t), "config.json");
+  writeFileSync(config, JSON.stringify({ codebases: [{ label: "Fixture", repo, check: BUILD_ALL, ...codebase }] }));
+  const ran = await runNode(bench, ["plan", "--config", config, "--out", out, "--min-files", "1", "--levels", "100"], { env: { ...process.env, ...variables } });
+  return { ...ran, repo, out, config, tasks: existsSync(join(out, "plan.json")) ? readJson(out, "plan.json").tasks : [] };
+}
+
+export async function planned(...options) {
+  const plan = await planOf(...options);
+  assert.equal(plan.code, 0, plan.stderr);
+  return plan;
 }
 
 export const SHAPES = [
@@ -105,3 +132,25 @@ export const left = (parts) => ({ changed: [], patch: "", originals: new Map(), 
 
 // What the verdict says of it, one sentence per expectation that does not hold
 export const unmetExpectations = (...judged) => unmetProblems(...judged).map(({ text }) => text);
+
+export const taskType = (id) => TASK_TYPES.find((type) => type.id === id);
+
+// Scanned modules from { "File.elm": source } pairs
+export const project = (sources) => Object.entries(sources).map(([file, text]) => scanSource(file, text));
+
+export function writeInto(root, files) {
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+}
+
+// The files of a project in a directory of their own, with what a session changed of them, judged
+export function judging(t, sources, expect) {
+  const elmRoot = tempDir(t);
+  return (changes) => {
+    writeInto(elmRoot, { ...sources, ...changes });
+    const changed = Object.keys(changes);
+    return unmetExpectations(elmRoot, expect, left({ changed, originals: new Map(changed.map((file) => [file, sources[file] ?? null])), committed: new Set(Object.keys(sources)) }));
+  };
+}
