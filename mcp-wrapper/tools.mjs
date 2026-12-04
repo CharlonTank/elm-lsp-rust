@@ -32,18 +32,10 @@ const execFileAsync = promisify(execFile);
 
 // LSP SymbolKind values the server reports
 const SYMBOL_KIND_NAMES = {
-  1: "File",
-  2: "Module",
-  5: "Class",
-  6: "Method",
   10: "Enum",
   11: "Interface",
   12: "Function",
-  13: "Variable",
-  22: "Struct",
   23: "Event",
-  24: "Operator",
-  25: "TypeParameter",
 };
 
 const elmFile = (description = "Path to the Elm file") => z.string().describe(description);
@@ -119,9 +111,8 @@ async function openElmFile(filePath) {
   return { ...context, content };
 }
 
-// documentSymbol answers with SymbolInformation (location.range) or DocumentSymbol (range)
-const symbolRange = (symbol) => symbol.location?.range ?? symbol.range;
-const symbolLine = (symbol) => symbolRange(symbol)?.start?.line;
+const symbolRange = (symbol) => symbol.location.range;
+const symbolLine = (symbol) => symbolRange(symbol).start.line;
 
 function formatLocation({ uri, range }) {
   return `${fileURLToPath(uri)}:${range.start.line + 1}:${range.start.character}`;
@@ -209,13 +200,8 @@ function renameTool({ kind, command, description, fileDescription }) {
       const { client, uri, workspaceRoot } = await openElmFile(file_path);
 
       const result = await client.executeCommand(command, [uri, line, character, newName]);
-      assertExpectedName(kind, old_name, result?.oldName, line, result?.error);
-      if (!result.success) {
-        throw new ToolError(`Error: ${result.error}`);
-      }
-      if (!result.changes) {
-        return result.message || `${kind[0].toUpperCase()}${kind.slice(1)} renamed successfully`;
-      }
+      // A refusal names no symbol and gives the reason
+      assertExpectedName(kind, old_name, result.oldName, line, result.error);
 
       const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
       const owner = kind === "variant" ? ` in type ${result.typeName}` : "";
@@ -261,14 +247,8 @@ async function relocateFile({ file_path, command, target, verb, done }) {
   const { client, uri, workspaceRoot } = await openElmFile(file_path);
 
   const result = await client.executeCommand(command, [uri, target]);
-  if (!result) {
-    throw new ToolError(`Failed to ${verb} file`);
-  }
   if (!result.success) {
     throw new ToolError(`Error: ${result.error}`);
-  }
-  if (!result.changes) {
-    return "No changes needed";
   }
   // rename() below would replace another file without a word
   if (isAnotherFile(result.newPath, result.oldPath)) {
@@ -358,8 +338,7 @@ export const tools = [
     async run({ file_path, line, character }) {
       const { client, uri } = await openElmFile(file_path);
 
-      const result = await client.getDefinition(uri, line, character);
-      const location = Array.isArray(result) ? result[0] : result;
+      const location = await client.getDefinition(uri, line, character);
       return location ? `Definition at ${formatLocation(location)}` : "No definition found";
     },
   },
@@ -405,10 +384,7 @@ export const tools = [
       }
 
       const total = result.length;
-      const symbols = result.slice(offset, offset + limit).map((s) => {
-        const kind = SYMBOL_KIND_NAMES[s.kind] || `Kind${s.kind}`;
-        return `${s.name} (${kind}) at line ${(symbolLine(s) ?? 0) + 1}`;
-      });
+      const symbols = result.slice(offset, offset + limit).map((s) => `${s.name} (${SYMBOL_KIND_NAMES[s.kind]}) at line ${symbolLine(s) + 1}`);
 
       let text = `Found ${total} symbols`;
       if (offset > 0 || total > limit) {
@@ -469,18 +445,14 @@ export const tools = [
 
       const result = await client.getDiagnostics(uri);
       // Without a verdict from the compiler the answer must not read like a clean build
-      if (!result || result.error) {
-        const hint = result?.noCompiler ? projectToolsHint(workspaceRoot, ["elm", "lamdera"]) : "";
-        throw new ToolError((result?.error ?? "The language server sent no diagnostics") + hint);
+      if (result.error) {
+        const hint = result.noCompiler ? projectToolsHint(workspaceRoot, ["elm", "lamdera"]) : "";
+        throw new ToolError(result.error + hint);
       }
 
-      const own = result.diagnostics.map((d) => {
-        const line = d.range?.start?.line ?? 0;
-        const col = d.range?.start?.character ?? 0;
-        return `Line ${line + 1}:${col + 1} - ${d.message}`;
-      });
+      const own = result.diagnostics.map(({ range: { start }, message }) => `Line ${start.line + 1}:${start.character + 1} - ${message}`);
       // The compiler stops at the first modules that fail, which need not include this file
-      const elsewhere = (result.elsewhere ?? []).map((p) => `  ${p.path}:${p.line} - ${p.title}`);
+      const elsewhere = result.elsewhere.map((p) => `  ${p.path}:${p.line} - ${p.title}`);
       if (elsewhere.length === 0) {
         return own.length > 0 ? own.join("\n\n") : "No errors or warnings";
       }
@@ -640,16 +612,13 @@ export const tools = [
       }
 
       const { client, uri, absPath, content } = await openElmFile(file_path);
-      const symbols = (await client.getSymbols(uri)) ?? [];
+      const symbols = await client.getSymbols(uri);
       // In lines that the parser could not read, the symbols lack a function, or give its lines to another
       // one. A bracket that is left open can leave a whole file without a symbol.
       const unread = await client.getUnreadRanges(uri);
       const around = symbols.length === 0 ? unread : unread.filter(({ start, end }) => start.line <= line && line <= end.line);
       if (around.length > 0) {
         throw unreadError(absPath, function_name, around[0].start.line, around.at(-1).end.line);
-      }
-      if (symbols.length === 0) {
-        throw new ToolError("No symbols found in file");
       }
 
       // A function is found by any of its lines, from its type signature to the end of its body.
@@ -732,10 +701,7 @@ export const tools = [
         assertExpectedName("variant", variant_name, result.variantName, line);
       }
 
-      const blockingUsages = result.blockingUsages || [];
-      const patternUsages = result.patternUsages || [];
-      const blockingCount = result.blockingCount || 0;
-      const patternCount = result.patternCount || 0;
+      const { blockingUsages, patternUsages, redundantUsages, blockingCount, patternCount } = result;
 
       let text =
         `Variant: ${result.variantName} (${result.variantIndex + 1}/${result.totalVariants} in type ${result.typeName})\n` +
@@ -775,7 +741,6 @@ export const tools = [
         }
       }
 
-      const redundantUsages = result.redundantUsages || [];
       if (redundantUsages.length > 0) {
         text += `\n\nBranches that would match nothing without the variant, which Elm reports, and which are removed too:\n`;
         text += redundantUsages.map((u, idx) => `  ${idx + 1}. ${u.module_name}.${u.function_name || "(top-level)"}:${u.line + 1} → "${u.context}"`).join("\n");
@@ -805,18 +770,14 @@ export const tools = [
       if (!result.success) {
         throw new ToolError(
           `Cannot remove variant '${result.variantName}' from type ${result.typeName}\n` +
-            `Reason: ${result.message ?? result.error}\n\n` +
+            `Reason: ${result.message}\n\n` +
             `Other variants you can use instead: [${result.otherVariants?.join(", ") || "none"}]\n\n` +
-            `Blocking usages:\n${formatConstructorUsages(result.blockingUsages || [])}`
+            `Blocking usages:\n${formatConstructorUsages(result.blockingUsages)}`
         );
-      }
-      if (!result.changes) {
-        return result.message || "Variant removed successfully";
       }
 
       const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
-      const message = result.message || `Removed variant '${result.variantName}' from type ${result.typeName}`;
-      return `Successfully: ${message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
     },
   },
 
@@ -922,7 +883,7 @@ export const tools = [
 
       let summary = `ERD saved to: ${erdPath}\n\n`;
       summary += `**Entities:** ${result.entities} | **Relationships:** ${result.relationships}`;
-      if (result.warnings && result.warnings.length > 0) {
+      if (result.warnings.length > 0) {
         summary += `\n\n**Warnings:**\n${result.warnings.map((w) => `- ${w}`).join("\n")}`;
       }
       return summary;
@@ -962,14 +923,14 @@ export const tools = [
       summary += `**Can remove:** ${result.canRemove ? "Yes" : "No (only field)"}\n\n`;
 
       summary += `**Usage Summary:**\n`;
-      summary += `- Definition: ${result.definitionCount || 0}\n`;
-      summary += `- Field accesses (.field): ${result.fieldAccessCount || 0} (will be replaced with Debug.todo)\n`;
-      summary += `- Field accessors (.field as function): ${result.fieldAccessorCount || 0} (will be replaced with Debug.todo)\n`;
-      summary += `- Record patterns ({ field }): ${result.recordPatternCount || 0} (will be removed from pattern)\n`;
-      summary += `- Record literals ({ field = value }): ${result.recordLiteralCount || 0} (will be removed)\n`;
-      summary += `- Record updates ({ x | field = value }): ${result.recordUpdateCount || 0} (will be removed)\n`;
-      summary += `- Variables that record patterns bind ({ field } -> field): ${result.patternVariableCount || 0} (will be replaced with Debug.todo)\n`;
-      summary += `- **Total:** ${result.totalUsages || 0}\n`;
+      summary += `- Definition: ${result.definitionCount}\n`;
+      summary += `- Field accesses (.field): ${result.fieldAccessCount} (will be replaced with Debug.todo)\n`;
+      summary += `- Field accessors (.field as function): ${result.fieldAccessorCount} (will be replaced with Debug.todo)\n`;
+      summary += `- Record patterns ({ field }): ${result.recordPatternCount} (will be removed from pattern)\n`;
+      summary += `- Record literals ({ field = value }): ${result.recordLiteralCount} (will be removed)\n`;
+      summary += `- Record updates ({ x | field = value }): ${result.recordUpdateCount} (will be removed)\n`;
+      summary += `- Variables that record patterns bind ({ field } -> field): ${result.patternVariableCount} (will be replaced with Debug.todo)\n`;
+      summary += `- **Total:** ${result.totalUsages}\n`;
 
       summary += result.canRemove
         ? `\n✓ Ready to remove. Use elm_remove_field to execute.`
@@ -1004,13 +965,9 @@ export const tools = [
             `Other fields: ${result.otherFields?.join(", ") || "none"}`
         );
       }
-      if (!result.changes) {
-        return result.message || "Field removed successfully";
-      }
 
       const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
-      const message = result.message || `Removed field '${result.fieldName}'`;
-      return `Successfully: ${message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
     },
   },
 
@@ -1035,8 +992,7 @@ export const tools = [
         throw new ToolError(result?.message || `Type '${type_name}' not found`);
       }
 
-      const caseExpressions = result.caseExpressions || [];
-      const casesNeedingBranch = result.casesNeedingBranch || 0;
+      const { caseExpressions, casesNeedingBranch, unhandled } = result;
 
       let text =
         `Type: ${result.typeName}\n` +
@@ -1055,7 +1011,6 @@ export const tools = [
       }
 
       // A case whose missing branch the tool cannot write, a case on a list for one, stops elm_add_variant
-      const unhandled = result.unhandled || [];
       if (unhandled.length > 0) {
         text += `\nNeeds a branch that elm_add_variant cannot write, so it changes nothing:\n`;
         unhandled.forEach((place) => {
@@ -1122,25 +1077,18 @@ export const tools = [
       }
 
       const result = await client.executeCommand("elm.addVariant", args);
-      if (!result) {
-        throw new ToolError(`Failed to add variant '${new_variant_name}' to type '${type_name}'`);
-      }
-
       if (!result.success) {
         let text = `Cannot add variant '${new_variant_name}' to type '${type_name}'\nReason: ${result.message}`;
         // A branch count mismatch comes with the case expressions that need a branch
         if (result.prepareInfo) {
           text += `\n\nPrepare info (casesNeedingBranch: ${result.prepareInfo.casesNeedingBranch}):`;
-          (result.prepareInfo.caseExpressions || []).forEach((c, i) => {
+          result.prepareInfo.caseExpressions.forEach((c, i) => {
             if (!c.hasWildcard) {
               text += `\n  [${i}] ${c.moduleName}: ${c.context}`;
             }
           });
         }
         throw new ToolError(text);
-      }
-      if (!result.changes) {
-        return result.message || "Variant added successfully";
       }
 
       const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
