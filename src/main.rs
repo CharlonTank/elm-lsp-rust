@@ -16,7 +16,7 @@ async fn main() -> Result<()> {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
-    let (service, socket) = LspService::new(ElmLanguageServer::new);
+    let (service, socket) = LspService::new(|_| ElmLanguageServer::default());
     Server::new(stdin, stdout, socket).serve(service).await;
 
     Ok(())

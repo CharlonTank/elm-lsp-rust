@@ -102,6 +102,21 @@ pub fn field_references(
     })
 }
 
+/// The field in the record type that declares the field at `at` in the module
+/// `uri`. `None` where no field stands there, and where the server cannot
+/// tell the record or no module of the project declares it.
+pub fn field_definition(
+    modules: &[SourceModule],
+    package_dirs: &[PathBuf],
+    uri: &str,
+    at: tree_sitter::Point,
+) -> Option<FieldEdit> {
+    infer_field(modules, package_dirs, uri, at, |inference, node| {
+        inference.declaration_of(uri, node)
+    })?
+    .ok()
+}
+
 /// The uses that removing the field at `at` in the module `uri` from its
 /// record changes. `None` where no field stands there. An error says why the
 /// removal is not possible, and nothing is to change then.
@@ -2671,6 +2686,30 @@ impl<'t> Inference<'t> {
             .iter()
             .position(|o| self.modules[o.module].uri == Some(uri) && o.node.id() == node_id)
             .ok_or_else(|| "the server could not read the code around it".to_string())
+    }
+
+    /// The field in the record type that the one at the node belongs to. Where
+    /// values pass through several, it is the one that the fewest joins lead to.
+    fn declaration_of(&self, uri: &str, node_id: usize) -> Result<FieldEdit, String> {
+        let mut reached = vec![self.occurrences[self.occurrence_at(uri, node_id)?].slot];
+        let mut next = 0;
+        while let Some(&slot) = reached.get(next) {
+            next += 1;
+            let declared = |o: &&Occurrence| o.slot == slot && o.owner != Owner::Use;
+            if let Some(o) = self.occurrences.iter().find(declared) {
+                return Ok(FieldEdit {
+                    uri: self.modules[o.module].uri.unwrap_or("").to_string(),
+                    range: range_of(o.node),
+                });
+            }
+            for &(a, b, _) in &self.joins {
+                let other = if a == slot { b } else { a };
+                if (a == slot || b == slot) && !reached.contains(&other) {
+                    reached.push(other);
+                }
+            }
+        }
+        Err("no record type of the project declares it".to_string())
     }
 
     /// The places of the occurrences, and of the variables that their record patterns bind
