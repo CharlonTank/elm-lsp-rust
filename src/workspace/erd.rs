@@ -311,53 +311,23 @@ impl Workspace {
         let (cardinality, inner_type) = self.detect_erd_cardinality(field_type_str);
 
         // Check for Id foreign key pattern: "Id XxxId" -> relationship to "Xxx"
-        if let Some(target_entity) = self.extract_id_fk_target(&inner_type) {
+        let target = match self.extract_id_fk_target(&inner_type) {
             // Skip self-references via "id" field (primary key, not FK)
-            if field_name == "id" && target_entity == parent_type {
-                return;
-            }
+            Some(target) if field_name == "id" && target == parent_type => return,
+            Some(target) => target,
+            None => match self.extract_erd_entity_type(&inner_type) {
+                Some(name) if !self.is_erd_scalar_type(&name) => name,
+                _ => return,
+            },
+        };
 
-            relationships.push(ErdRelationship {
-                from: parent_type.to_string(),
-                to: target_entity.clone(),
-                field_name: field_name.to_string(),
-                cardinality,
-            });
-
-            // Recursively process the target entity
-            self.collect_erd_entities(
-                &target_entity,
-                current_module,
-                visited,
-                entities,
-                relationships,
-            );
-            return;
-        }
-
-        // Extract the entity type name from inner_type
-        if let Some(entity_name) = self.extract_erd_entity_type(&inner_type) {
-            if self.is_erd_scalar_type(&entity_name) {
-                return;
-            }
-
-            // Add relationship
-            relationships.push(ErdRelationship {
-                from: parent_type.to_string(),
-                to: entity_name.clone(),
-                field_name: field_name.to_string(),
-                cardinality,
-            });
-
-            // Recursively process the entity type
-            self.collect_erd_entities(
-                &entity_name,
-                current_module,
-                visited,
-                entities,
-                relationships,
-            );
-        }
+        relationships.push(ErdRelationship {
+            from: parent_type.to_string(),
+            to: target.clone(),
+            field_name: field_name.to_string(),
+            cardinality,
+        });
+        self.collect_erd_entities(&target, current_module, visited, entities, relationships);
     }
 
     /// Extract FK target from "Id XxxId" pattern -> "Xxx"
