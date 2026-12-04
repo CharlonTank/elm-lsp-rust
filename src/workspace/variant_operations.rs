@@ -1232,8 +1232,8 @@ enum Sig {
 const MOST_STEPS: usize = 100_000;
 
 /// A pattern of a branch for the check. `in_patterns` has the variants of
-/// the type that loses one, by where their names begin, and their type
-/// then has `variants`. The resolver gives those of any other variant's type.
+/// the type that changes, by where their names begin, and their type then
+/// has `variants`. The resolver gives those of any other variant's type.
 fn read_pattern(
     node: tree_sitter::Node,
     module: &ModuleUsesOfEach,
