@@ -54,8 +54,6 @@ pub struct ErdResult {
     pub entities: Vec<ErdEntity>,
     /// Relationships between entities
     pub relationships: Vec<ErdRelationship>,
-    /// Any warnings during generation
-    pub warnings: Vec<String>,
 }
 
 impl ErdResult {
@@ -170,7 +168,6 @@ impl Workspace {
             root_type: type_name.to_string(),
             entities,
             relationships,
-            warnings: Vec::new(),
         })
     }
 

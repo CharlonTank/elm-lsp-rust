@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
-use super::{ElmModule, ExposingInfo, ImportInfo, SymbolReference, Workspace};
+use super::{ElmModule, ExposingInfo, ImportInfo, Workspace};
 use crate::field_inference::{child_of_kind, range_of, text};
 
 /// The kind of thing a name names. Each kind has names of its own.
@@ -675,7 +675,7 @@ impl Workspace {
         &self,
         target: &Target,
         new_name: &str,
-    ) -> anyhow::Result<Result<Vec<SymbolReference>, String>> {
+    ) -> anyhow::Result<Result<Vec<Location>, String>> {
         let views = self.module_views()?;
         let declared = declarations(&views);
         let findings = self.resolve_target_in(&views, &declared, target, new_name);
@@ -686,14 +686,8 @@ impl Workspace {
             .iter()
             .zip(findings)
             .flat_map(|(view, found)| {
-                let uri = view.uri.clone();
-                found.uses.into_iter().map(move |range| SymbolReference {
-                    uri: uri.clone(),
-                    range,
-                    is_definition: false,
-                    kind: None,
-                    type_context: None,
-                })
+                let locate = |range| Location::new(view.uri.clone(), range);
+                found.uses.into_iter().map(locate)
             })
             .collect()))
     }

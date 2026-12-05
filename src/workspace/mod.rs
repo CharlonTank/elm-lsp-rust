@@ -378,16 +378,6 @@ pub enum ExposingInfo {
     Explicit(Vec<String>),
 }
 
-/// Cross-file symbol reference
-#[derive(Debug, Clone)]
-pub struct SymbolReference {
-    pub uri: Url,
-    pub range: Range,
-    pub is_definition: bool,
-    pub kind: Option<SymbolKind>,
-    pub type_context: Option<String>,
-}
-
 /// Global symbol entry in the index
 #[derive(Debug, Clone)]
 pub struct GlobalSymbol {

@@ -10,9 +10,7 @@ use tower_lsp::LanguageServer;
 use crate::diagnostics::{get_diagnostics, NoVerdict};
 use crate::document::{Document, ElmSymbol};
 use crate::parser::ElmParser;
-use crate::workspace::{
-    FieldUsageType, Namespace, PrepareAddVariantResult, SymbolReference, Target, Workspace,
-};
+use crate::workspace::{FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace};
 
 /// The places a rename of the target changes, or the reason it must not be
 /// done, which names the place. Such a rename would change what a name means.
@@ -20,7 +18,7 @@ fn resolved_rename(
     workspace: &Workspace,
     target: &Target,
     new_name: &str,
-) -> Result<Vec<SymbolReference>> {
+) -> Result<Vec<Location>> {
     let refusal = |reason: String| Error {
         code: tower_lsp::jsonrpc::ErrorCode::InvalidRequest,
         message: format!(
@@ -931,8 +929,7 @@ impl LanguageServer for ElmLanguageServer {
                         "success": true,
                         "mermaid": erd.to_mermaid(),
                         "entities": erd.entities.len(),
-                        "relationships": erd.relationships.len(),
-                        "warnings": erd.warnings
+                        "relationships": erd.relationships.len()
                     }),
                     Err(e) => json!({ "success": false, "error": e.to_string() }),
                 }))
