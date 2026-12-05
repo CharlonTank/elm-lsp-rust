@@ -480,7 +480,6 @@ impl Workspace {
 
     /// Add a new variant to a custom type and update all case expressions
     /// If `branches` is provided, each element corresponds to the case expression at that index.
-    /// Each branch has { imports: [...], code: "..." }. Empty code = Debug.todo.
     /// When branches is provided, must match exact count of cases needing branches.
     pub fn add_variant(
         &self,

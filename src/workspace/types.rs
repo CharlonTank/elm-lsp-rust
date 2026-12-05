@@ -32,7 +32,7 @@ pub struct VariantUsage {
 }
 
 /// Result of a remove variant operation
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 pub struct RemoveVariantResult {
     pub success: bool,
     pub message: String,
@@ -111,7 +111,7 @@ impl BranchPattern {
 }
 
 /// Result of preparing to add a variant
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 pub struct PrepareAddVariantResult {
     pub success: bool,
     pub message: String,
@@ -147,7 +147,7 @@ impl PrepareAddVariantResult {
 /// - `"AddDebug"` → inserts Debug.todo
 /// - `{"AddCode": "LightTheme"}` → inserts custom code
 /// - `{"AddCodeWithImports": {"imports": ["Module"], "code": "expr"}}` → code + imports
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum BranchConfig {
     /// Use Debug.todo for this branch
@@ -158,17 +158,17 @@ pub enum BranchConfig {
     CodeWithImports(CodeWithImportsVariant),
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub enum DebugVariant {
     AddDebug,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub enum CodeVariant {
     AddCode(String),
 }
 
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub enum CodeWithImportsVariant {
     AddCodeWithImports { imports: Vec<String>, code: String },
 }
@@ -200,14 +200,13 @@ impl BranchConfig {
 }
 
 /// Result of adding a variant
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug)]
 pub struct AddVariantResult {
     pub success: bool,
     pub message: String,
     pub changes: Option<HashMap<Url, Vec<TextEdit>>>,
-    /// When there's an error about too many branch_codes, include the prepare info
+    /// When there's an error about the number of branches, include the prepare info
     /// so the caller knows exactly how many are needed
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare_info: Option<PrepareAddVariantResult>,
 }
 
