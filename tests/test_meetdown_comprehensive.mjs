@@ -2726,9 +2726,7 @@ async function main() {
   }
 
   // ===== TEST 54: Rename field (FrontendUser.name → userName) =====
-  // NOTE: 'name' is a very common field (10+ types have it). Single-field record updates
-  // like { a | name = value } can't be safely renamed due to type ambiguity.
-  // This test verifies the rename works for unambiguous usages.
+  // More than ten other types have a field of this name
   startTest(54, "Rename field (FrontendUser.name → userName)");
   {
     backupMeetdown();
@@ -2754,16 +2752,9 @@ async function main() {
         logTest("Has edits", totalEdits >= 1);
         console.log(`     → Files changed: ${filesChanged}, Total edits: ${totalEdits}`);
 
-        // NOTE: Compilation may fail for common field names like 'name' because
-        // single-field record updates can't be safely resolved without full type inference.
-        // This is a known limitation to prevent false positives.
         await applyEdits(renameResult.changes, client);
         const compileResult = compileMeetdown();
-        // Log but don't fail the test - common field limitation is documented
-        console.log(`     → Compilation: ${compileResult.success ? "success" : "failed (known limitation for common fields)"}`);
-        if (!compileResult.success && compileResult.error) {
-          console.log(`     → Error: ${compileResult.error.substring(0, 1500)}`);
-        }
+        logTest("Code compiles after rename", compileResult.success, compileResult.error?.substring(0, 200));
       } else {
         logTest("Rename returned changes", false);
       }
@@ -2897,9 +2888,7 @@ async function main() {
   }
 
   // ===== TEST 58: Rename field round-trip (FrontendUser.description → bio → description) =====
-  // NOTE: 'description' is a very common field (12+ types have it). Single-field record updates
-  // can't be safely renamed due to type ambiguity. This test verifies the round-trip works
-  // for unambiguous usages, even if compilation fails.
+  // More than ten other types have a field of this name
   startTest(58, "Rename field round-trip (FrontendUser.description → bio → description)");
   {
     backupMeetdown();
@@ -2922,8 +2911,7 @@ async function main() {
       if (result1?.changes) {
         await applyEdits(result1.changes, client);
         const compile1 = compileMeetdown();
-        // NOTE: Compilation may fail for common field names - this is a known limitation
-        console.log(`     → Step 1 compilation: ${compile1.success ? "success" : "failed (known limitation for common fields)"}`);
+        logTest("Step 1: Code compiles", compile1.success, compile1.error?.substring(0, 200));
 
         // Verify the rename happened
         const content1 = readFileSync(frontendUserFile, "utf-8");
@@ -2935,9 +2923,7 @@ async function main() {
         if (result2?.changes) {
           await applyEdits(result2.changes, client);
           const compile2 = compileMeetdown();
-          // NOTE: Compilation may fail for common field names - this is a known limitation
-          console.log(`     → Step 2 compilation: ${compile2.success ? "success" : "failed (known limitation for common fields)"}`);
-
+          logTest("Step 2: Code compiles (round-trip)", compile2.success, compile2.error?.substring(0, 200));
 
           const content2 = readFileSync(frontendUserFile, "utf-8");
           logTest("Step 2: Field restored to description", content2.includes("description :") || content2.includes("description:"));
