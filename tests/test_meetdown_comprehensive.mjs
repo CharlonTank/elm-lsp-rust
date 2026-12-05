@@ -83,32 +83,6 @@ class LSPClient {
     });
   }
 
-  async closeFile(path) {
-    await this.notify("textDocument/didClose", {
-      textDocument: { uri: `file://${path}` }
-    });
-  }
-
-  async notifyFileCreated(path) {
-    await this.notify("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: `file://${path}`, type: 1 }] // 1 = Created
-    });
-  }
-
-  async notifyFileDeleted(path) {
-    await this.notify("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: `file://${path}`, type: 3 }] // 3 = Deleted
-    });
-  }
-
-  async notifyFileChanged(path) {
-    // Use didChangeWatchedFiles with type 2 (Changed) to notify LSP of file changes
-    // This works even if the file wasn't opened yet (unlike textDocument/didChange)
-    await this.notify("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: `file://${path}`, type: 2 }] // 2 = Changed
-    });
-  }
-
   async prepareRemoveVariant(path, line, char) {
     return this.send("workspace/executeCommand", {
       command: "elm.prepareRemoveVariant",
@@ -301,14 +275,6 @@ class LSPClient {
     });
   }
 
-  async format(path) {
-    const content = readFileSync(path, "utf-8");
-    return this.send("textDocument/formatting", {
-      textDocument: { uri: `file://${path}`, text: content },
-      options: { tabSize: 4, insertSpaces: true }
-    });
-  }
-
   async diagnostics(path) {
     return this.send("workspace/executeCommand", {
       command: "elm.diagnostics",
@@ -328,8 +294,8 @@ class LSPClient {
   }
 
   // The tools bring the index in step with the files on disk before each call.
-  // This client writes the edits of a refactoring itself and tells the server
-  // of none of them, so a second one would be computed from the old text.
+  // This client writes the edits of a refactoring itself, so a second one
+  // would be computed from the old text.
   async syncWithDisk() {
     const result = await this.send("workspace/executeCommand", {
       command: "elm.syncWithDisk",
@@ -340,46 +306,18 @@ class LSPClient {
     }
   }
 
-  async renameVariant(path, line, char, newName) {
-    await this.syncWithDisk();
-    const result = await this.send("workspace/executeCommand", {
-      command: "elm.renameVariant",
+  // kind is "Function", "Type" or "Variant"
+  async renameDeclaration(kind, path, line, char, newName) {
+    return this.send("workspace/executeCommand", {
+      command: `elm.rename${kind}`,
       arguments: [`file://${path}`, line, char, newName]
     });
+  }
 
-    // Apply the workspace edits if successful
-    if (result?.success && result?.changes) {
-      for (const [uri, edits] of Object.entries(result.changes)) {
-        const filePath = uri.replace("file://", "");
-        if (!existsSync(filePath)) continue;
-
-        let content = readFileSync(filePath, "utf-8");
-        const lines = content.split("\n");
-
-        // Sort edits by position (reverse order to apply from end first)
-        const sortedEdits = [...edits].sort((a, b) => {
-          if (b.range.start.line !== a.range.start.line) {
-            return b.range.start.line - a.range.start.line;
-          }
-          return b.range.start.character - a.range.start.character;
-        });
-
-        for (const edit of sortedEdits) {
-          const startLine = edit.range.start.line;
-          const startChar = edit.range.start.character;
-          const endLine = edit.range.end.line;
-          const endChar = edit.range.end.character;
-
-          if (startLine === endLine) {
-            const line = lines[startLine] || "";
-            lines[startLine] = line.slice(0, startChar) + edit.newText + line.slice(endChar);
-          }
-        }
-
-        writeFileSync(filePath, lines.join("\n"));
-      }
-    }
-
+  async renameVariant(path, line, char, newName) {
+    await this.syncWithDisk();
+    const result = await this.renameDeclaration("Variant", path, line, char, newName);
+    await applyEdits(result?.changes);
     return result;
   }
 
@@ -446,18 +384,13 @@ async function restoreMeetdown(lspClient = null) {
     copyFileSync(join(backupSrcDir, file), join(srcDir, file));
   }
 
-  // Notify LSP about all restored files to refresh its cache
-  if (lspClient) {
-    for (const file of files) {
-      await lspClient.notifyFileChanged(join(srcDir, file));
-    }
-  }
+  // Have the server read the restored files
+  await lspClient?.syncWithDisk();
 }
 
-// Apply workspace edits to the filesystem and notify LSP
+// Apply workspace edits to the filesystem and have the server read them
 async function applyEdits(changes, lspClient = null) {
   if (!changes) return;
-  const changedFiles = [];
 
   for (const [uri, edits] of Object.entries(changes)) {
     const filePath = uri.replace("file://", "");
@@ -500,15 +433,9 @@ async function applyEdits(changes, lspClient = null) {
     }
 
     writeFileSync(filePath, lines.join("\n"));
-    changedFiles.push(filePath);
   }
 
-  // Notify LSP about all changed files so it updates its cache
-  if (lspClient) {
-    for (const filePath of changedFiles) {
-      await lspClient.notifyFileChanged(filePath);
-    }
-  }
+  await lspClient?.syncWithDisk();
 }
 
 // Compile meetdown project
@@ -1327,8 +1254,8 @@ async function main() {
     logTest("Original has function body", originalHasFunctionBody);
 
     // Rename newEvent to createEvent (line 69, 0-indexed = function definition)
-    const renameResult = await client.rename(eventFile, 69, 0, "createEvent");
-    logTest("Rename returned result", renameResult !== null);
+    const renameResult = await client.renameDeclaration("Function", eventFile, 69, 0, "createEvent");
+    logTest("Rename succeeded", renameResult.success === true);
 
     if (renameResult?.changes) {
       // Apply the edits manually like MCP wrapper does
@@ -1414,7 +1341,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(descFile, defLine, 0, "display");
+      const renameResult = await client.renameDeclaration("Function", descFile, defLine, 0, "display");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1469,7 +1396,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(groupFile, defLine, 0, "getGroupName");
+      const renameResult = await client.renameDeclaration("Function", groupFile, defLine, 0, "getGroupName");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1522,7 +1449,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(routeFile, defLine, 0, "encodeRoute");
+      const renameResult = await client.renameDeclaration("Function", routeFile, defLine, 0, "encodeRoute");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1577,7 +1504,7 @@ async function main() {
 
       // STEP 1: Rename cryptoHashToString → idToString
       console.log(`     → STEP 1: Renaming cryptoHashToString → idToString`);
-      const result1 = await client.rename(idFile, defLine, 0, "idToString");
+      const result1 = await client.renameDeclaration("Function", idFile, defLine, 0, "idToString");
 
       if (result1?.changes) {
         await applyEdits(result1.changes, client);
@@ -1586,7 +1513,7 @@ async function main() {
 
         // STEP 2: Rename back
         console.log(`     → STEP 2: Renaming idToString → cryptoHashToString`);
-        const result2 = await client.rename(idFile, defLine, 0, "cryptoHashToString");
+        const result2 = await client.renameDeclaration("Function", idFile, defLine, 0, "cryptoHashToString");
         if (result2?.changes) {
           await applyEdits(result2.changes, client);
           const compile2 = compileMeetdown();
@@ -1626,7 +1553,7 @@ async function main() {
     logTest("Found references in multiple files", refsBeforeCount > 5);
 
     // Now test rename (same position: line 7, column 11)
-    const renameResult = await client.rename(frontendUserFile, 7, 11, "AppUser");
+    const renameResult = await client.renameDeclaration("Type", frontendUserFile, 7, 11, "AppUser");
 
     if (renameResult?.changes) {
       const filesChanged = Object.keys(renameResult.changes).length;
@@ -1670,7 +1597,7 @@ async function main() {
     console.log(`     → Model occurrences in GroupPage.elm: ${modelCount}`);
 
     // Rename Model to PageModel (line 81, 0-indexed = 80, "type alias Model =" column 11)
-    const renameResult = await client.rename(groupPageFile, 80, 11, "PageModel");
+    const renameResult = await client.renameDeclaration("Type", groupPageFile, 80, 11, "PageModel");
 
     if (renameResult?.changes) {
       const groupPageUri = `file://${groupPageFile}`;
@@ -1750,7 +1677,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(groupFile, defLine, 5, "GroupEventId");
+      const renameResult = await client.renameDeclaration("Type", groupFile, defLine, 5, "GroupEventId");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1803,7 +1730,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(typesFile, defLine, 5, "UserLoginStatus");
+      const renameResult = await client.renameDeclaration("Type", typesFile, defLine, 5, "UserLoginStatus");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1856,7 +1783,7 @@ async function main() {
       }
       console.log(`     → Definition found at line ${defLine + 1}`);
 
-      const renameResult = await client.rename(routeFile, defLine, 5, "AppRoute");
+      const renameResult = await client.renameDeclaration("Type", routeFile, defLine, 5, "AppRoute");
 
       if (renameResult?.changes) {
         const filesChanged = Object.keys(renameResult.changes).length;
@@ -1979,65 +1906,6 @@ async function main() {
       logTest("Found Model/Msg types", typeAliasNames.length > 0);
       console.log(`     → ${result.length} symbols total`);
       console.log(`     → Types: ${result.slice(0, 5).map(s => s.name).join(", ")}...`);
-    }
-    console.log();
-  }
-
-  // ===== TEST 39: Format small file =====
-  startTest(39, "Format small file (Env.elm)");
-  {
-    backupMeetdown();
-    try {
-      const file = join(MEETDOWN, "src/Env.elm");
-      await client.openFile(file);
-
-      const result = await client.format(file);
-      // Format may return null/undefined if file is already formatted
-      logTest("Format request completed", true); // Just completing without error is success
-      if (result && result.length > 0) {
-        console.log(`     → ${result.length} edits returned`);
-        // Apply format edits
-        const changes = { [`file://${file}`]: result };
-        await applyEdits(changes, client);
-        const compileResult = compileMeetdown();
-        logTest("Code compiles after format", compileResult.success, compileResult.error?.substring(0, 200));
-      } else {
-        console.log(`     → File already formatted (0 edits)`);
-        logTest("Already formatted compiles", true);
-      }
-    } finally {
-      await restoreMeetdown(client);
-    }
-    console.log();
-  }
-
-  // ===== TEST 40: Format large file =====
-  startTest(40, "Format large file (GroupPage.elm)");
-  {
-    backupMeetdown();
-    try {
-      const file = join(MEETDOWN, "src/GroupPage.elm");
-      await client.openFile(file);
-
-      const start = Date.now();
-      const result = await client.format(file);
-      const elapsed = Date.now() - start;
-
-      logTest("Format request completed", true); // Just completing without error is success
-      logTest("Response under 3s", elapsed < 3000);
-      console.log(`     → Format took ${elapsed}ms`);
-
-      if (result && result.length > 0) {
-        // Apply format edits
-        const changes = { [`file://${file}`]: result };
-        await applyEdits(changes, client);
-        const compileResult = compileMeetdown();
-        logTest("Code compiles after format", compileResult.success, compileResult.error?.substring(0, 200));
-      } else {
-        logTest("Already formatted compiles", true);
-      }
-    } finally {
-      await restoreMeetdown(client);
     }
     console.log();
   }
@@ -2572,11 +2440,7 @@ async function main() {
       const compile1 = compileMeetdown();
       logTest("Step 1: Code compiles", compile1.success, compile1.error?.substring(0, 200));
 
-      // Notify LSP about file changes and re-open
       const newFile = join(MEETDOWN, "src/Identifier.elm");
-      await client.closeFile(testFile);
-      await client.notifyFileDeleted(testFile);
-      await client.notifyFileCreated(newFile);
       await client.openFile(newFile);
 
       // STEP 2: Rename back Identifier.elm → Id.elm
@@ -2628,11 +2492,7 @@ async function main() {
       const compile1 = compileMeetdown();
       logTest("Step 1: Code compiles", compile1.success, compile1.error?.substring(0, 200));
 
-      // Notify LSP and re-open
       const newFile = join(MEETDOWN, "src/AppRoute.elm");
-      await client.closeFile(testFile);
-      await client.notifyFileDeleted(testFile);
-      await client.notifyFileCreated(newFile);
       await client.openFile(newFile);
 
       // STEP 2: Rename back
@@ -2674,11 +2534,7 @@ async function main() {
       const compile1 = compileMeetdown();
       logTest("Step 1: Code compiles", compile1.success, compile1.error?.substring(0, 200));
 
-      // Notify LSP and re-open
       const newFile = join(MEETDOWN, "src/CalendarEvent.elm");
-      await client.closeFile(testFile);
-      await client.notifyFileDeleted(testFile);
-      await client.notifyFileCreated(newFile);
       await client.openFile(newFile);
 
       // STEP 2: Rename back

@@ -12,29 +12,6 @@ use crate::document::{Document, ElmSymbol};
 use crate::parser::ElmParser;
 use crate::workspace::{FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace};
 
-/// The places a rename of the target changes, or the reason it must not be
-/// done, which names the place. Such a rename would change what a name means.
-fn resolved_rename(
-    workspace: &Workspace,
-    target: &Target,
-    new_name: &str,
-) -> Result<Vec<Location>> {
-    let refusal = |reason: String| Error {
-        code: tower_lsp::jsonrpc::ErrorCode::InvalidRequest,
-        message: format!(
-            "Cannot rename {} to {}: {}. No file was changed",
-            target.name, new_name, reason
-        )
-        .into(),
-        data: None,
-    };
-    match workspace.rename_references(target, new_name) {
-        Ok(Ok(references)) => Ok(references),
-        Ok(Err(reason)) => Err(refusal(reason)),
-        Err(e) => Err(refusal(e.to_string())),
-    }
-}
-
 /// The argument of a command at this place. One that is missing reads as null.
 fn argument<T: serde::de::DeserializeOwned>(params: &ExecuteCommandParams, at: usize) -> Result<T> {
     let value = params.arguments.get(at).cloned().unwrap_or_default();
@@ -181,12 +158,6 @@ impl ElmLanguageServer {
         Err(Error::invalid_params(message))
     }
 
-    /// Drop a file that is gone from the open documents and from the index.
-    fn forget_file(&self, uri: &Url) {
-        self.documents.remove(uri);
-        self.update_workspace(|workspace| workspace.remove_file(uri));
-    }
-
     /// The word at a position of an open document, with its qualifier if
     /// `qualified` says so
     fn word_at(&self, uri: &Url, position: Position, qualified: bool) -> Option<String> {
@@ -296,14 +267,15 @@ impl ElmLanguageServer {
     /// The edits that rename a variant, a type or a function that the file
     /// declares: its declaration and the uses that resolve to it, and no
     /// namesake. `None` for what is declared in no module of the index, such
-    /// as a function in a `let`.
+    /// as a function in a `let`, and an error, which names the place, for a
+    /// rename that would change what a name means.
     fn rename_symbol(
         &self,
         uri: &Url,
         kind: &str,
         name: &str,
         new_name: &str,
-    ) -> Result<Option<HashMap<Url, Vec<TextEdit>>>> {
+    ) -> anyhow::Result<Option<HashMap<Url, Vec<TextEdit>>>> {
         let ws = self.workspace.read().ok();
         let Some(workspace) = ws.as_ref().and_then(|ws| ws.as_ref()) else {
             return Ok(None);
@@ -312,10 +284,10 @@ impl ElmLanguageServer {
         let namespaces = match kind {
             "variant" => vec![Namespace::Constructor],
             "type" if workspace.is_protected_lamdera_type(name) => {
-                return Err(Error::invalid_params(format!(
+                anyhow::bail!(
                     "Cannot rename {} in a Lamdera project - this type is required by Lamdera",
                     name
-                )))
+                )
             }
             "type" => namespaces_of(workspace, &module, name, Namespace::Type),
             _ => vec![Namespace::Value],
@@ -327,7 +299,18 @@ impl ElmLanguageServer {
                 name,
                 namespace,
             };
-            for place in resolved_rename(workspace, &target, new_name)? {
+            let places = workspace
+                .rename_references(&target, new_name)
+                .unwrap_or_else(|e| Err(e.to_string()))
+                .map_err(|reason| {
+                    anyhow::anyhow!(
+                        "Cannot rename {} to {}: {}. No file was changed",
+                        name,
+                        new_name,
+                        reason
+                    )
+                })?;
+            for place in places {
                 let edits = changes.entry(place.uri).or_default();
                 // The name of a record alias is found as a type and as a constructor
                 if !edits.iter().any(|edit| edit.range == place.range) {
@@ -373,7 +356,6 @@ impl LanguageServer for ElmLanguageServer {
                     work_done_progress_options: Default::default(),
                 })),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
-                document_formatting_provider: Some(OneOf::Left(true)),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -394,35 +376,6 @@ impl LanguageServer for ElmLanguageServer {
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         if let Some(change) = params.content_changes.into_iter().next() {
             self.on_change(params.text_document.uri, change.text);
-        }
-    }
-
-    async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents.remove(&params.text_document.uri);
-    }
-
-    async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        tracing::info!("did_change_watched_files: {} changes", params.changes.len());
-        for change in params.changes {
-            let uri = change.uri;
-            match change.typ {
-                FileChangeType::CREATED | FileChangeType::CHANGED => {
-                    tracing::info!("File changed/created: {}", uri);
-                    // Re-read and reindex the file
-                    if let Ok(path) = uri.to_file_path() {
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            self.update_workspace(|workspace| {
-                                workspace.update_file(&uri, &content)
-                            });
-                        }
-                    }
-                }
-                FileChangeType::DELETED => {
-                    tracing::info!("File deleted: {}", uri);
-                    self.forget_file(&uri);
-                }
-                _ => {}
-            }
         }
     }
 
@@ -550,25 +503,22 @@ impl LanguageServer for ElmLanguageServer {
         let new_name = params.new_name;
         self.refuse_a_waiting_file(uri)?;
 
-        // First check if this is a field rename. Type inference tells which
-        // record each use of the field belongs to, and where it cannot be
-        // sure, the rename is refused rather than guessed.
+        // A field, which is all that the wrapper sends here. Type inference
+        // tells which record each use of it belongs to, and where it cannot
+        // be sure, the rename is refused rather than guessed.
         let plan = self
             .with_workspace(|workspace| Ok(workspace.rename_field_at(uri, position, &new_name)));
-        let changes = if let Ok(Some(plan)) = plan {
-            let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
-            for place in plan.map_err(Error::invalid_params)? {
-                changes
-                    .entry(place.uri)
-                    .or_default()
-                    .push(TextEdit::new(place.range, new_name.clone()));
-            }
-            Some(changes)
-        } else {
-            let (kind, name) = self.symbol_at(uri, position);
-            self.rename_symbol(uri, kind, &name, &new_name)?
+        let Ok(Some(plan)) = plan else {
+            return Ok(None);
         };
-        Ok(changes.map(WorkspaceEdit::new))
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        for place in plan.map_err(Error::invalid_params)? {
+            changes
+                .entry(place.uri)
+                .or_default()
+                .push(TextEdit::new(place.range, new_name.clone()));
+        }
+        Ok(Some(WorkspaceEdit::new(changes)))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -746,7 +696,8 @@ impl LanguageServer for ElmLanguageServer {
                 // module name before the files that changed are read.
                 for path in &changes.deleted {
                     if let Ok(uri) = Url::from_file_path(path) {
-                        self.forget_file(&uri);
+                        self.documents.remove(&uri);
+                        self.update_workspace(|workspace| workspace.remove_file(&uri));
                     }
                 }
                 for path in &changes.changed {
@@ -898,7 +849,7 @@ impl LanguageServer for ElmLanguageServer {
                             "success": false,
                             "error": format!("Rename not possible for this {}", kind)
                         }),
-                        Err(e) => json!({ "success": false, "error": e.message }),
+                        Err(e) => json!({ "success": false, "error": e.to_string() }),
                     },
                 ))
             }
@@ -1064,111 +1015,5 @@ impl LanguageServer for ElmLanguageServer {
                 "error": format!("Unknown command: {}", params.command)
             }))),
         }
-    }
-
-    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
-        let uri = &params.text_document.uri;
-        tracing::info!("formatting: uri={}", uri);
-
-        // Get the file path
-        let file_path = match uri.to_file_path() {
-            Ok(path) => path,
-            Err(_) => {
-                tracing::error!("Could not convert URI to file path: {}", uri);
-                return Ok(None);
-            }
-        };
-
-        // Run elm-format on the file
-        let output = match std::process::Command::new("elm-format")
-            .args(["--stdin", "--elm-version=0.19"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                // Get current content from our document cache or read from file
-                let content = if let Some(doc) = self.documents.get(uri) {
-                    doc.text.clone()
-                } else {
-                    match std::fs::read_to_string(&file_path) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            tracing::error!("Could not read file: {}", e);
-                            return Ok(None);
-                        }
-                    }
-                };
-
-                // Write content to stdin
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    if let Err(e) = stdin.write_all(content.as_bytes()) {
-                        tracing::error!("Could not write to elm-format stdin: {}", e);
-                        return Ok(None);
-                    }
-                }
-
-                match child.wait_with_output() {
-                    Ok(out) => out,
-                    Err(e) => {
-                        tracing::error!("elm-format failed: {}", e);
-                        return Ok(None);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::error!("Could not spawn elm-format: {}", e);
-                return Ok(None);
-            }
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::warn!("elm-format exited with error: {}", stderr);
-            return Ok(None);
-        }
-
-        let formatted = match String::from_utf8(output.stdout) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("elm-format output was not valid UTF-8: {}", e);
-                return Ok(None);
-            }
-        };
-
-        // Get current content to compute line count
-        let current_content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            match std::fs::read_to_string(&file_path) {
-                Ok(c) => c,
-                Err(_) => return Ok(None),
-            }
-        };
-
-        // If content is the same, no edits needed
-        if formatted == current_content {
-            return Ok(Some(vec![]));
-        }
-
-        // Return a single edit replacing the entire document
-        let line_count = current_content.lines().count() as u32;
-        let last_line_len = current_content.lines().last().map(|l| l.len()).unwrap_or(0) as u32;
-
-        Ok(Some(vec![TextEdit {
-            range: Range {
-                start: Position {
-                    line: 0,
-                    character: 0,
-                },
-                end: Position {
-                    line: line_count,
-                    character: last_line_len,
-                },
-            },
-            new_text: formatted,
-        }]))
     }
 }
