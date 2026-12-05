@@ -20,43 +20,15 @@ pub struct FileOperationResult {
 // Variant Removal Types
 // ============================================================================
 
-/// Entry in a call chain showing how a function is called
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct CallChainEntry {
-    pub function: String,
-    pub file: String,
-    pub module_name: String,
-    pub line: u32,
-    pub is_entry_point: bool,
-}
-
-/// Type of variant usage - determines if it blocks removal
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub enum UsageType {
-    /// Constructor call like `let x = Blue` - BLOCKING
-    Constructor,
-    /// Pattern match like `Blue -> ...` - can be auto-removed
-    PatternMatch,
-}
-
 /// Information about a variant usage
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VariantUsage {
     pub uri: String,
     pub line: u32,
     pub character: u32,
-    pub is_blocking: bool,
     pub context: String,
     pub function_name: Option<String>,
     pub module_name: String,
-    pub call_chain: Vec<CallChainEntry>,
-    pub usage_type: UsageType,
-    /// Full range of the pattern branch (for auto-removal)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pattern_branch_range: Option<Range>,
-    /// Full range of the constructor expression (for Debug.todo replacement)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub constructor_usage_range: Option<Range>,
 }
 
 /// Result of a remove variant operation
@@ -94,13 +66,11 @@ impl RemoveVariantResult {
 pub struct CaseExpressionInfo {
     pub uri: String,
     pub line: u32,
-    pub character: u32,
     pub context: String,
     pub module_name: String,
     pub has_wildcard: bool,
     /// Range where to insert the new branch
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub insert_range: Option<Range>,
+    pub insert_range: Range,
     /// The indentation to use for the new branch
     pub indentation: String,
     /// The patterns of the branches that the case needs, none where a

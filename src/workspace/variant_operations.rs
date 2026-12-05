@@ -8,7 +8,7 @@ use tower_lsp::lsp_types::*;
 
 use super::move_function::collect_kind;
 use super::resolve::{holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target};
-use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
+use super::{RemoveVariantResult, VariantUsage, Workspace};
 use crate::field_inference::{child_of_kind, range_of};
 
 impl Workspace {
@@ -19,14 +19,7 @@ impl Workspace {
         uri: &Url,
         type_name: &str,
         variant_name: &str,
-        _variant_index: usize,
-        total_variants: usize,
     ) -> anyhow::Result<RemoveVariantResult> {
-        if total_variants <= 1 {
-            return Ok(RemoveVariantResult::error(
-                "Cannot remove the only variant from a type",
-            ));
-        }
         let removal = match self.plan_variant_removal(uri, type_name, variant_name)? {
             Ok(removal) => removal,
             Err(reason) => {
@@ -206,9 +199,7 @@ impl Workspace {
             for (index, branch) in branches.iter().enumerate() {
                 if doomed.contains(&branch.id()) {
                     going.push(index);
-                    removal
-                        .removed
-                        .push(self.usage_of(module, *branch, UsageType::PatternMatch));
+                    removal.removed.push(self.usage_of(module, *branch));
                     continue;
                 }
                 let Some(pattern) = branch.child_by_field_name("pattern") else {
@@ -231,7 +222,7 @@ impl Workspace {
                     (true, _) => kept.push(row),
                     (false, false) => {
                         going.push(index);
-                        removal.redundant.push(self.usage_of(module, *branch, UsageType::PatternMatch));
+                        removal.redundant.push(self.usage_of(module, *branch));
                     }
                     (false, true) => {
                         return Err(format!(
@@ -305,9 +296,7 @@ impl Workspace {
                     format!("({})", todo)
                 },
             });
-            removal
-                .replaced
-                .push(self.usage_of(module, node, UsageType::Constructor));
+            removal.replaced.push(self.usage_of(module, node));
         }
 
         // Two edits that overlap would mangle the file. The places above are
@@ -327,20 +316,12 @@ impl Workspace {
     }
 
     /// A place that the removal changes, as the preview lists it
-    fn usage_of(
-        &self,
-        module: &ModuleUsesOfEach,
-        node: tree_sitter::Node,
-        usage_type: UsageType,
-    ) -> VariantUsage {
-        let range = range_of(node);
-        let line = range.start.line;
-        let is_blocking = usage_type == UsageType::Constructor;
+    fn usage_of(&self, module: &ModuleUsesOfEach, node: tree_sitter::Node) -> VariantUsage {
+        let Position { line, character } = range_of(node).start;
         VariantUsage {
             uri: module.uri.to_string(),
             line,
-            character: range.start.character,
-            is_blocking,
+            character,
             context: module
                 .source
                 .lines()
@@ -356,10 +337,6 @@ impl Workspace {
                 .find(|symbol| (symbol.range.start.line..=symbol.range.end.line).contains(&line))
                 .map(|symbol| symbol.name.clone()),
             module_name: module.module_name.clone(),
-            call_chain: Vec::new(),
-            usage_type,
-            pattern_branch_range: (!is_blocking).then_some(range),
-            constructor_usage_range: is_blocking.then_some(range),
         }
     }
 
@@ -583,9 +560,6 @@ impl Workspace {
         let needing_branch = prep.case_expressions.iter().filter(|c| !c.has_wildcard);
 
         for (index, case_info) in needing_branch.enumerate() {
-            let Some(insert_range) = case_info.insert_range else {
-                continue;
-            };
             let case_uri =
                 Url::parse(&case_info.uri).map_err(|_| anyhow::anyhow!("Invalid case URI"))?;
             let config = branches.and_then(|branches| branches.get(index));
@@ -615,7 +589,7 @@ impl Workspace {
                 })
                 .collect();
             changes.entry(case_uri).or_default().push(TextEdit {
-                range: insert_range,
+                range: case_info.insert_range,
                 new_text: branch_text,
             });
             branches_added += case_info.patterns.len();
@@ -756,9 +730,9 @@ fn cases_in_module(
             tellable &= variant_paths(*pattern, content, &in_patterns, &mut Vec::new(), &mut paths);
             found_in.resize(paths.len(), index);
         }
-        if paths.is_empty() && tellable {
+        let Some(last_branch) = branches.last().filter(|_| !paths.is_empty() || !tellable) else {
             continue;
-        }
+        };
 
         let mut new_patterns = Vec::new();
         if !patterns.iter().any(|pattern| is_catch_all(*pattern)) {
@@ -785,23 +759,15 @@ fn cases_in_module(
 
         // The new branches go below the last one, lined up with it, and
         // below a comment at the end of its last line
-        let last_branch = branches.last();
-        let insert_range = last_branch.map(|branch| {
-            let at = behind_the_line_comment(code_end(*branch), content);
-            Range::new(to_position(at), to_position(at))
-        });
-        let indentation =
-            " ".repeat(last_branch.map_or(8, |branch| branch.start_position().column));
-
+        let at = to_position(behind_the_line_comment(code_end(*last_branch), content));
         cases.push(super::CaseExpressionInfo {
             uri: module.uri.to_string(),
             line: case_node.start_position().row as u32,
-            character: case_node.start_position().column as u32,
             context: line_of(case_node),
             module_name: module.module_name.clone(),
             has_wildcard: new_patterns.is_empty(),
-            insert_range,
-            indentation,
+            insert_range: Range::new(at, at),
+            indentation: " ".repeat(last_branch.start_position().column),
             patterns: new_patterns,
         });
     }
@@ -1442,7 +1408,7 @@ fn specialize(rows: &[Vec<Pat>], name: &str, arity: usize) -> Vec<Vec<Pat>> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{edited, project, uri_of};
-    use super::super::{BranchConfig, CodeVariant, UsageType};
+    use super::super::{BranchConfig, CodeVariant};
     use tempfile::TempDir;
     use tower_lsp::lsp_types::Url;
 
@@ -1558,7 +1524,7 @@ kind k =
             let shown = |usage: &super::super::VariantUsage| {
                 let path = Url::parse(&usage.uri).unwrap().to_file_path().unwrap();
                 let shown = path.strip_prefix(dir.path()).unwrap().display().to_string();
-                (shown, usage.line, usage.character, usage.usage_type.clone())
+                (shown, usage.line, usage.character)
             };
             let removed: Vec<_> = removal.removed.iter().map(shown).collect();
             let replaced: Vec<_> = removal.replaced.iter().map(shown).collect();
@@ -1567,33 +1533,18 @@ kind k =
         assert_eq!(
             places("Geo/Shape.elm", "Shape"),
             (
-                vec![(
-                    "src/Geo/Shape.elm".to_string(),
-                    16,
-                    8,
-                    UsageType::PatternMatch
-                )],
+                vec![("src/Geo/Shape.elm".to_string(), 16, 8)],
                 vec![
-                    (
-                        "src/Geo/Shape.elm".to_string(),
-                        27,
-                        18,
-                        UsageType::Constructor
-                    ),
-                    ("src/Main.elm".to_string(), 22, 58, UsageType::Constructor),
-                    (
-                        "tests/ShapeCheck.elm".to_string(),
-                        7,
-                        4,
-                        UsageType::Constructor
-                    ),
+                    ("src/Geo/Shape.elm".to_string(), 27, 18),
+                    ("src/Main.elm".to_string(), 22, 58),
+                    ("tests/ShapeCheck.elm".to_string(), 7, 4),
                 ]
             )
         );
 
         // Stamp's variant is found in the modules where it is Stamp's
         let (removed, replaced) = places("Stamp.elm", "Stamp");
-        let lines = |found: Vec<(String, u32, u32, UsageType)>| -> Vec<(String, u32)> {
+        let lines = |found: Vec<(String, u32, u32)>| -> Vec<(String, u32)> {
             found
                 .into_iter()
                 .map(|(file, line, ..)| (file, line))
@@ -2160,7 +2111,7 @@ pair one other =
     ) -> Result<(Vec<String>, String), String> {
         let (dir, workspace) = project(files);
         let result = workspace
-            .remove_variant(&uri_of(&dir, file), type_name, variant, 0, 2)
+            .remove_variant(&uri_of(&dir, file), type_name, variant)
             .unwrap();
         if !result.success {
             assert!(result.changes.is_none());

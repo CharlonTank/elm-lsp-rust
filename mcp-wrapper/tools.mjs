@@ -161,26 +161,6 @@ async function applyEdits(changes, client, workspaceRoot) {
   };
 }
 
-// Constructor usages that block or survive a variant removal, with call chains.
-function formatConstructorUsages(usages) {
-  const shown = usages.slice(0, 10).map((usage, index) => {
-    let text = `  ${index + 1}. ${usage.module_name}.${usage.function_name || "(top-level)"}:${usage.line + 1}\n`;
-    text += `     Context: "${usage.context}"\n`;
-
-    if (usage.call_chain && usage.call_chain.length > 0) {
-      text += `     Call chain:\n`;
-      usage.call_chain.forEach((call, depth) => {
-        const marker = call.is_entry_point ? " [ENTRY]" : "";
-        text += `${"       " + "  ".repeat(depth)}→ ${call.module_name}.${call.function}:${call.line + 1}${marker}\n`;
-      });
-    }
-    return text;
-  });
-
-  const more = usages.length > 10 ? `\n  ... and ${usages.length - 10} more usages` : "";
-  return shown.join("\n") + more;
-}
-
 // elm_rename_variant, elm_rename_type and elm_rename_function differ only in
 // the server command and in wording.
 function renameTool({ kind, command, description, fileDescription }) {
@@ -727,7 +707,13 @@ export const tools = [
 
       if (blockingUsages.length > 0) {
         text += `\n\nConstructor usages (will be replaced with Debug.todo):\n`;
-        text += formatConstructorUsages(blockingUsages);
+        text += blockingUsages
+          .slice(0, 10)
+          .map((u, idx) => `  ${idx + 1}. ${u.module_name}.${u.function_name || "(top-level)"}:${u.line + 1}\n     Context: "${u.context}"\n`)
+          .join("\n");
+        if (blockingUsages.length > 10) {
+          text += `\n  ... and ${blockingUsages.length - 10} more usages`;
+        }
       }
 
       if (patternUsages.length > 0 && result.canRemove) {
@@ -771,8 +757,7 @@ export const tools = [
         throw new ToolError(
           `Cannot remove variant '${result.variantName}' from type ${result.typeName}\n` +
             `Reason: ${result.message}\n\n` +
-            `Other variants you can use instead: [${result.otherVariants?.join(", ") || "none"}]\n\n` +
-            `Blocking usages:\n${formatConstructorUsages(result.blockingUsages)}`
+            `Other variants you can use instead: [${result.otherVariants?.join(", ") || "none"}]`
         );
       }
 

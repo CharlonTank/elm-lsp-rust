@@ -575,7 +575,6 @@ async function main() {
 
     logTest("Has constructor usages", result.blockingCount > 0);
     logTest("Can remove (constructors replaced with Debug.todo)", result.canRemove === true);
-    logTest("Detected constructor usages", result.blockingUsages?.some(u => u.usage_type === "Constructor"));
     logTest("Found pattern usages too", result.patternCount > 0);
     console.log(`     → ${result.blockingCount} constructor usages, ${result.patternCount} patterns\n`);
   }

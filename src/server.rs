@@ -786,41 +786,31 @@ impl LanguageServer for ElmLanguageServer {
                     })));
                 };
                 let variant = &symbol.variants[index];
-                let total = symbol.variants.len();
                 // The preview lists what the removal would change, and why it would change nothing
                 let planned = self.with_workspace(|workspace| {
                     workspace.plan_variant_removal(&uri, &symbol.name, &variant.name)
                 });
-                let (can_remove, reason, blocking_usages, pattern_usages, redundant_usages) =
-                    match planned {
-                        Ok(Ok(removal)) => (
-                            total > 1,
-                            None,
-                            removal.replaced,
-                            removal.removed,
-                            removal.redundant,
-                        ),
-                        Ok(Err(reason)) => {
-                            (false, Some(reason), Vec::new(), Vec::new(), Vec::new())
-                        }
-                        Err(e) => {
-                            return Ok(Some(json!({ "success": false, "message": e.to_string() })))
-                        }
-                    };
+                let (removal, reason) = match planned {
+                    Ok(Ok(removal)) => (removal, None),
+                    Ok(Err(reason)) => (Default::default(), Some(reason)),
+                    Err(e) => {
+                        return Ok(Some(json!({ "success": false, "message": e.to_string() })))
+                    }
+                };
                 Ok(Some(json!({
                     "success": true,
                     "typeName": symbol.name,
                     "variantName": variant.name,
                     "variantIndex": index,
-                    "totalVariants": total,
+                    "totalVariants": symbol.variants.len(),
                     "otherVariants": other_variants(&symbol, index),
-                    "blockingCount": blocking_usages.len(),
-                    "patternCount": pattern_usages.len(),
-                    "canRemove": can_remove,
+                    "blockingCount": removal.replaced.len(),
+                    "patternCount": removal.removed.len(),
+                    "canRemove": reason.is_none(),
                     "reason": reason,
-                    "blockingUsages": blocking_usages,
-                    "patternUsages": pattern_usages,
-                    "redundantUsages": redundant_usages,
+                    "blockingUsages": removal.replaced,
+                    "patternUsages": removal.removed,
+                    "redundantUsages": removal.redundant,
                     "range": variant.range
                 })))
             }
@@ -834,9 +824,8 @@ impl LanguageServer for ElmLanguageServer {
                     })));
                 };
                 let name = &symbol.variants[index].name;
-                let removed = self.with_workspace(|workspace| {
-                    workspace.remove_variant(&uri, &symbol.name, name, index, symbol.variants.len())
-                });
+                let removed = self
+                    .with_workspace(|workspace| workspace.remove_variant(&uri, &symbol.name, name));
                 Ok(Some(match removed {
                     // The caller applies the changes
                     Ok(result) => json!({

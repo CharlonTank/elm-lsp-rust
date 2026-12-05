@@ -177,11 +177,13 @@ for (const [what, variant_name, line, said, gone, left = ""] of [
   });
 }
 
-test("prepare remove variant: the uses, and the only variant of a type", async (t) => {
+test("prepare remove variant: the uses, and the only variant of a type, which stays", async (t) => {
   const prepare = async (line) => (await onVariants(t, "elm_prepare_remove_variant", { line: line - 1, character: 6 })).answer;
   assert.match(await prepare(19), /^Variant: Unused \(4\/4 in type Color\)\nOther variants: \[Red, Green, Blue\]\nUsages: 0\nCan remove: Yes\n/);
   assertContains(await prepare(18), "Constructor usages (replaced with Debug.todo): 1\n");
   assertContains(await prepare(34), "Can remove: No (only variant)");
+  const refused = await onVariants(t, "elm_remove_variant", { line: 33, character: 6, variant_name: "OnlyOne" });
+  assertContains(refused.answer, "Reason: No file was changed. Cannot remove the only variant from a type\n\nOther variants");
 });
 
 test("add variant: to a type without a case, and to one whose cases get a branch", async (t) => {
