@@ -27,8 +27,7 @@ impl Workspace {
         line: u32,
         character: u32,
     ) -> Option<Result<(String, String, Vec<String>, Vec<FieldUsage>), String>> {
-        let tree = self.type_checker.get_tree(uri.as_str())?;
-        let content = self.type_checker.get_source(uri.as_str())?;
+        let (tree, content) = self.parsed.get(uri.as_str())?;
         let point = tree_sitter::Point::new(line as usize, character as usize);
         let node = tree.root_node().descendant_for_point_range(point, point)?;
         let field_name = field_name_at(node, content)?.to_string();
@@ -68,10 +67,7 @@ impl Workspace {
         let mut usages = Vec::new();
         let bound = removal.bound.iter().map(|edit| (edit, true));
         for (edit, is_bound) in removal.fields.iter().map(|edit| (edit, false)).chain(bound) {
-            let (Some(tree), Some(source)) = (
-                self.type_checker.get_tree(&edit.uri),
-                self.type_checker.get_source(&edit.uri),
-            ) else {
+            let Some((tree, source)) = self.parsed.get(&edit.uri) else {
                 continue;
             };
             let start = tree_sitter::Point::new(
@@ -175,8 +171,7 @@ impl Workspace {
     /// The field that the identifier at `position` names, with its range. It
     /// says what stands there and nothing about the record it belongs to.
     pub fn field_name_at_position(&self, uri: &Url, position: Position) -> Option<(String, Range)> {
-        let tree = self.type_checker.get_tree(uri.as_str())?;
-        let source = self.type_checker.get_source(uri.as_str())?;
+        let (tree, source) = self.parsed.get(uri.as_str())?;
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let node = tree.root_node().descendant_for_point_range(point, point)?;
         let name = field_name_at(node, source)?;
@@ -222,12 +217,9 @@ impl Workspace {
             .collect();
         let modules: Vec<SourceModule> = uris
             .iter()
-            .filter_map(|module_uri| {
-                Some(SourceModule {
-                    uri: module_uri,
-                    source: self.type_checker.get_source(module_uri)?,
-                    tree: self.type_checker.get_tree(module_uri)?,
-                })
+            .filter_map(|uri| {
+                let (tree, source) = self.parsed.get(uri)?;
+                Some(SourceModule { uri, source, tree })
             })
             .collect();
         run(&modules, &self.package_dirs())
@@ -270,15 +262,9 @@ impl Workspace {
     /// that was opened among them. `None` where the server cannot tell it.
     pub fn field_definition_at(&self, uri: &Url, position: Position) -> Option<Location> {
         let modules: Vec<SourceModule> = self
-            .type_checker
-            .indexed_files()
-            .filter_map(|uri| {
-                Some(SourceModule {
-                    uri,
-                    source: self.type_checker.get_source(uri)?,
-                    tree: self.type_checker.get_tree(uri)?,
-                })
-            })
+            .parsed
+            .iter()
+            .map(|(uri, (tree, source))| SourceModule { uri, source, tree })
             .collect();
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let found = field_definition(&modules, &self.package_dirs(), uri.as_str(), point)?;

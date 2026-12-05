@@ -9,7 +9,6 @@ use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
 use crate::parser::{first_child_of_kind, ElmParser};
-use crate::type_checker::TypeChecker;
 
 mod erd;
 mod field_operations;
@@ -424,7 +423,8 @@ pub struct Workspace {
     pub modules: HashMap<String, ElmModule>,
     pub symbols: HashMap<String, Vec<GlobalSymbol>>,
     pub parser: ElmParser,
-    pub type_checker: TypeChecker,
+    /// The syntax tree and the text of each file of the index, by its URI
+    parsed: HashMap<String, (tree_sitter::Tree, String)>,
     pub is_lamdera_project: bool,
     /// Symbols from external packages (indexed separately)
     pub external_symbols: HashMap<String, Vec<GlobalSymbol>>,
@@ -457,7 +457,7 @@ impl Workspace {
             modules: HashMap::new(),
             symbols: HashMap::new(),
             parser: ElmParser::new(),
-            type_checker: TypeChecker::default(),
+            parsed: HashMap::new(),
             is_lamdera_project: false,
             external_symbols: HashMap::new(),
             file_stamps: HashMap::new(),
@@ -973,7 +973,8 @@ impl Workspace {
         let symbols = self.parser.extract_symbols(&tree, content);
         let imports = self.extract_imports(&tree, content);
         let exposing = self.extract_exposing(&tree, content);
-        self.type_checker.index_file(uri.as_str(), content, tree);
+        self.parsed
+            .insert(uri.to_string(), (tree, content.to_string()));
         for symbol in &symbols {
             self.symbols
                 .entry(symbol.name.clone())
@@ -1034,7 +1035,7 @@ impl Workspace {
         for symbols in self.symbols.values_mut() {
             symbols.retain(|s| s.definition_uri != *uri);
         }
-        self.type_checker.invalidate_file(uri.as_str());
+        self.parsed.remove(uri.as_str());
     }
 
     /// Take a file out of the index, with the module name if it holds one,
@@ -1206,12 +1207,8 @@ impl Workspace {
     /// such as a name of a package.
     pub fn namesakes(&self, name: &str) -> Vec<Location> {
         let mut places = Vec::new();
-        for file in self.type_checker.indexed_files() {
-            let (Some(tree), Some(source), Ok(uri)) = (
-                self.type_checker.get_tree(file),
-                self.type_checker.get_source(file),
-                Url::parse(file),
-            ) else {
+        for (file, (tree, source)) in &self.parsed {
+            let Ok(uri) = Url::parse(file) else {
                 continue;
             };
             let mut found = Vec::new();
@@ -1230,8 +1227,7 @@ impl Workspace {
     /// The binding of the local variable that a pattern, a parameter or a
     /// `let` binds at the position, and its uses. `None` where none is bound.
     pub fn local_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
-        let tree = self.type_checker.get_tree(uri.as_str())?;
-        let source = self.type_checker.get_source(uri.as_str())?;
+        let (tree, source) = self.parsed.get(uri.as_str())?;
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let binder = tree.root_node().descendant_for_point_range(point, point)?;
         let mut scope = binder.parent()?;

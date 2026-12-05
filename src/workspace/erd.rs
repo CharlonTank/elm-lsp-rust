@@ -226,8 +226,7 @@ impl Workspace {
             .chain(self.modules.values())
             .find_map(|module| {
                 let uri = Url::from_file_path(&module.path).ok()?;
-                let tree = self.type_checker.get_tree(uri.as_str())?;
-                let source = self.type_checker.get_source(uri.as_str())?;
+                let (tree, source) = self.parsed.get(uri.as_str())?;
                 let fields = self.find_type_fields_in_tree(tree, source, type_name)?;
                 Some((module.module_name.clone(), fields))
             })

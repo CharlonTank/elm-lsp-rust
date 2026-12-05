@@ -499,12 +499,9 @@ impl Workspace {
     pub(super) fn module_views(&self) -> anyhow::Result<Vec<ModuleView<'_>>> {
         let mut views = Vec::new();
         for (module, uri) in self.iter_non_evergreen_modules() {
-            let (tree, source) = match (
-                self.type_checker.get_tree(uri.as_str()),
-                self.type_checker.get_source(uri.as_str()),
-            ) {
-                (Some(tree), Some(source)) => (tree.clone(), source.to_string()),
-                _ => {
+            let (tree, source) = match self.parsed.get(uri.as_str()) {
+                Some(parsed) => parsed.clone(),
+                None => {
                     let source = std::fs::read_to_string(&module.path)?;
                     let tree = self.parser.parse(&source).ok_or_else(|| {
                         anyhow::anyhow!("{} could not be parsed", module.path.display())
@@ -654,10 +651,7 @@ impl Workspace {
         else {
             return false;
         };
-        let (Some(tree), Some(source)) = (
-            self.type_checker.get_tree(uri.as_str()),
-            self.type_checker.get_source(uri.as_str()),
-        ) else {
+        let Some((tree, source)) = self.parsed.get(uri.as_str()) else {
             return false;
         };
         Declared::of(tree.root_node(), source)
