@@ -641,10 +641,13 @@ main : String
 main =
     Colors.accent ++ Paint.primary
 "#;
+        // And here it is not imported at all, though it has a name that is used
+        let card = "module Card exposing (ink)\n\nimport Theme.Tints as Colors\n\n\nink : String\nink =\n    Colors.primary\n";
         let (dir, workspace) = project(&[
             ("Colors.elm", COLORS),
             ("Theme/Palette.elm", PALETTE),
             ("Main.elm", main),
+            ("Card.elm", card),
         ]);
         let renamed = workspace
             .rename_file(&uri_of(&dir, "Colors.elm"), "Shades.elm")
@@ -653,5 +656,6 @@ main =
             edited(&dir, &renamed.changes, "Main.elm"),
             main.replace("import Colors as Paint", "import Shades as Paint")
         );
+        assert_eq!(edited(&dir, &renamed.changes, "Card.elm"), card);
     }
 }
