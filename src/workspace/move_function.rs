@@ -11,7 +11,8 @@ use super::resolve::{
     CORE_VARIANTS,
 };
 use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
-use crate::field_inference::{range_of, text};
+use crate::field_inference::text;
+use crate::parser::range_of;
 
 /// The modules every Elm module imports without a line for it, each with the
 /// qualifier it goes by.

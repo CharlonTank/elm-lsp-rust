@@ -12,8 +12,8 @@ use super::{
     composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
     LAMDERA_PROTECTED_FILES,
 };
-use crate::field_inference::{range_of, text};
-use crate::parser::ElmParser;
+use crate::field_inference::text;
+use crate::parser::{range_of, ElmParser};
 
 /// `path` with each part that the disk does not hold yet in the form a
 /// module's name has, every accent written as one letter. A file system that
@@ -236,7 +236,7 @@ impl Workspace {
                 .collect();
             for (_, name) in &imports {
                 changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: self.parser.node_to_range(*name),
+                    range: range_of(*name),
                     new_text: new_module.to_string(),
                 });
                 files_updated += 1;
@@ -439,10 +439,7 @@ fn declared_name(content: &str) -> Option<(String, Range)> {
     let name = header_clauses(&tree)
         .into_iter()
         .find_map(|(clause, name)| name.filter(|_| clause.kind() == "module_declaration"))?;
-    Some((
-        content[name.byte_range()].to_string(),
-        parser.node_to_range(name),
-    ))
+    Some((content[name.byte_range()].to_string(), range_of(name)))
 }
 
 /// The name of the module that a file declares, read from its text

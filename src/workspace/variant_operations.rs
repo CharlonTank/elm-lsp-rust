@@ -9,7 +9,7 @@ use tower_lsp::lsp_types::*;
 use super::move_function::collect_kind;
 use super::resolve::{holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target};
 use super::{RemoveVariantResult, VariantUsage, Workspace};
-use crate::field_inference::{child_of_kind, range_of};
+use crate::parser::{child_of_kind, range_of};
 
 impl Workspace {
     /// Remove a variant from a custom type. Where the tool cannot make the

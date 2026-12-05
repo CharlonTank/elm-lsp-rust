@@ -29,8 +29,8 @@ impl ElmParser {
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
             if child.kind() == "type_annotation" {
-                if let Some(name) = first_child_of_kind(child, "lower_case_identifier") {
-                    type_annotations.insert(&source[name.byte_range()], self.node_to_range(name));
+                if let Some(name) = child_of_kind(child, "lower_case_identifier") {
+                    type_annotations.insert(&source[name.byte_range()], range_of(name));
                 }
             }
         }
@@ -50,7 +50,7 @@ impl ElmParser {
         let mut cursor = root.walk();
         root.children(&mut cursor)
             .filter(|child| child.has_error())
-            .map(|child| self.node_to_range(child))
+            .map(|child| range_of(child))
             .collect()
     }
 
@@ -61,22 +61,23 @@ impl ElmParser {
         symbols: &mut Vec<ElmSymbol>,
         type_annotations: &HashMap<&str, Range>,
     ) {
-        let declared = match node.kind() {
-            "value_declaration" => first_child_of_kind(node, "function_declaration_left")
-                .and_then(|left| left.child(0))
-                .map(|name| (name, SymbolKind::FUNCTION)),
-            "type_declaration" => first_child_of_kind(node, "upper_case_identifier")
-                .map(|name| (name, SymbolKind::ENUM)),
-            "type_alias_declaration" => first_child_of_kind(node, "upper_case_identifier")
-                .map(|name| (name, SymbolKind::STRUCT)),
-            "port_annotation" => first_child_of_kind(node, "lower_case_identifier")
-                .map(|name| (name, SymbolKind::INTERFACE)),
-            _ => None,
-        };
+        let declared =
+            match node.kind() {
+                "value_declaration" => child_of_kind(node, "function_declaration_left")
+                    .and_then(|left| left.child(0))
+                    .map(|name| (name, SymbolKind::FUNCTION)),
+                "type_declaration" => child_of_kind(node, "upper_case_identifier")
+                    .map(|name| (name, SymbolKind::ENUM)),
+                "type_alias_declaration" => child_of_kind(node, "upper_case_identifier")
+                    .map(|name| (name, SymbolKind::STRUCT)),
+                "port_annotation" => child_of_kind(node, "lower_case_identifier")
+                    .map(|name| (name, SymbolKind::INTERFACE)),
+                _ => None,
+            };
         let mut cursor = node.walk();
         if let Some((name_node, kind)) = declared {
             let name = &source[name_node.byte_range()];
-            let mut range = self.node_to_range(node);
+            let mut range = range_of(node);
             let type_annotation_range = type_annotations
                 .get(name)
                 .copied()
@@ -91,14 +92,14 @@ impl ElmParser {
                 .filter_map(|variant| variant.child(0))
                 .map(|name| VariantInfo {
                     name: source[name.byte_range()].to_string(),
-                    range: self.node_to_range(name),
+                    range: range_of(name),
                 })
                 .collect();
             symbols.push(ElmSymbol {
                 name: name.to_string(),
                 kind,
                 range,
-                definition_range: self.node_to_range(name_node),
+                definition_range: range_of(name_node),
                 type_annotation_range,
                 variants,
             });
@@ -108,18 +109,17 @@ impl ElmParser {
             self.walk_node(child, source, symbols, type_annotations);
         }
     }
+}
 
-    pub(crate) fn node_to_range(&self, node: tree_sitter::Node) -> Range {
-        let start = node.start_position();
-        let end = node.end_position();
-        Range {
-            start: Position::new(start.row as u32, start.column as u32),
-            end: Position::new(end.row as u32, end.column as u32),
-        }
+pub(crate) fn range_of(node: Node) -> Range {
+    let (start, end) = (node.start_position(), node.end_position());
+    Range {
+        start: Position::new(start.row as u32, start.column as u32),
+        end: Position::new(end.row as u32, end.column as u32),
     }
 }
 
-pub(crate) fn first_child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     let mut cursor = node.walk();
     let found = node
         .children(&mut cursor)

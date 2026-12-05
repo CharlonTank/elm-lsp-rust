@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tower_lsp::lsp_types::*;
 
 use super::{ElmModule, ExposingInfo, ImportInfo, Workspace};
-use crate::field_inference::{child_of_kind, range_of, text};
+use crate::field_inference::{bound_names, collect_pattern_names, text};
+use crate::parser::{child_of_kind, range_of};
 
 /// The kind of thing a name names. Each kind has names of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,33 +183,6 @@ pub(super) struct Occurrence<'s> {
     pub(super) site: Site<'s>,
 }
 
-/// The names that patterns bind, which hide a value of the same name in the
-/// expressions they reach.
-fn pattern_binders<'s>(node: tree_sitter::Node, source: &'s str, out: &mut Vec<&'s str>) {
-    if node.kind() == "lower_pattern" {
-        out.push(text(node, source));
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        pattern_binders(child, source, out);
-    }
-}
-
-/// The names a `let` binds for all of its declarations and its body.
-fn let_binders<'s>(node: tree_sitter::Node, source: &'s str, out: &mut Vec<&'s str>) {
-    let mut cursor = node.walk();
-    for declaration in node.children_by_field_name("valueDeclaration", &mut cursor) {
-        if let Some(left) = declaration.child_by_field_name("functionDeclarationLeft") {
-            if let Some(name) = left.child(0) {
-                out.push(text(name, source));
-            }
-        } else if let Some(pattern) = declaration.child_by_field_name("pattern") {
-            pattern_binders(pattern, source, out);
-        }
-    }
-}
-
 /// A qualified or unqualified name: the qualifier, if any, and the last part.
 pub(super) fn split_qid<'s>(
     qid: tree_sitter::Node<'s>,
@@ -376,21 +350,27 @@ pub(super) fn walk<'s>(
                             emit(Namespace::Value, None, child, Site::OwnModule, bound);
                         }
                     } else {
-                        pattern_binders(child, source, bound);
+                        collect_pattern_names(child, source, bound);
                     }
                 }
             }
         }
-        "let_in_expr" => let_binders(node, source, bound),
+        // Each name counts in all the declarations and in the body
+        "let_in_expr" => {
+            let mut cursor = node.walk();
+            for declaration in node.children_by_field_name("valueDeclaration", &mut cursor) {
+                bound.extend(bound_names(declaration, source));
+            }
+        }
         "anonymous_function_expr" => {
             let mut cursor = node.walk();
             for param in node.children_by_field_name("param", &mut cursor) {
-                pattern_binders(param, source, bound);
+                collect_pattern_names(param, source, bound);
             }
         }
         "case_of_branch" => {
             if let Some(pattern) = node.child_by_field_name("pattern") {
-                pattern_binders(pattern, source, bound);
+                collect_pattern_names(pattern, source, bound);
             }
         }
         _ => {}

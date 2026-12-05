@@ -23,8 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use tower_lsp::lsp_types::{Position, Range, Url};
+use tower_lsp::lsp_types::{Range, Url};
 use tree_sitter::{Node, Tree};
+
+use crate::parser::{child_of_kind, range_of};
 
 type Name = Rc<str>;
 
@@ -305,12 +307,6 @@ fn field_children<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
         .collect()
 }
 
-pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    let mut cursor = node.walk();
-    let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
-    found
-}
-
 fn read_exposing(list: Node, source: &str) -> Exposing {
     let mut exposed = Exposed::default();
     for child in named_children(list) {
@@ -470,7 +466,7 @@ impl<'t> Module<'t> {
                 "value_declaration" => {
                     if let Some(name) = declared_name(child, source) {
                         module.values.insert(
-                            name,
+                            name.into(),
                             Value {
                                 declaration: Some(child),
                                 annotation: None,
@@ -543,10 +539,10 @@ impl<'t> Module<'t> {
 }
 
 /// The name that a value declaration gives, `f` in `f x = ...`
-fn declared_name(declaration: Node, source: &str) -> Option<Name> {
+fn declared_name<'s>(declaration: Node, source: &'s str) -> Option<&'s str> {
     let left = declaration.child_by_field_name("functionDeclarationLeft")?;
     let name = child_of_kind(left, "lower_case_identifier")?;
-    Some(text(name, source).into())
+    Some(text(name, source))
 }
 
 impl Import {
@@ -891,7 +887,7 @@ impl<'t> Inference<'t> {
                     }
                     ("value_declaration", _) => {
                         if let Some(name) = declared_name(child, source) {
-                            self.check_value(m, &name);
+                            self.check_value(m, name);
                         }
                     }
                     _ => {}
@@ -2140,7 +2136,7 @@ impl<'t> Inference<'t> {
         let mut rest = Vec::new();
         for declaration in &declarations {
             let name = declared_name(*declaration, source);
-            match name.as_ref().and_then(|n| annotations.get(n)) {
+            match name.and_then(|n| annotations.get(n)) {
                 Some(annotation) => {
                     self.level = level + 1;
                     let mut vars = TypeVars::new(NewVars::Rigid);
@@ -2151,7 +2147,7 @@ impl<'t> Inference<'t> {
                     }
                     let scheme = self.generalize(&ty, vars.tainted);
                     let name = name.expect("an annotated binding has a name");
-                    self.bind_local(name, scheme, None);
+                    self.bind_local(name.into(), scheme, None);
                     annotated.push((*declaration, ty, vars.map));
                 }
                 None => rest.push(*declaration),
@@ -2159,14 +2155,14 @@ impl<'t> Inference<'t> {
         }
 
         // The others in the order of what they use, each group of mutually recursive ones generalized together
-        let names: Vec<Vec<Name>> = rest.iter().map(|d| bound_names(*d, source)).collect();
+        let names: Vec<Vec<&str>> = rest.iter().map(|d| bound_names(*d, source)).collect();
         for group in dependency_groups(&rest, &names, source) {
             self.level = level + 1;
             let mut placeholders = Vec::new();
             for &index in &group {
                 if let Some(name) = declared_name(rest[index], source) {
                     let placeholder = self.fresh();
-                    self.bind_local(name, Scheme::mono(placeholder.clone()), None);
+                    self.bind_local(name.into(), Scheme::mono(placeholder.clone()), None);
                     placeholders.push((index, placeholder));
                 }
             }
@@ -2197,7 +2193,7 @@ impl<'t> Inference<'t> {
             for (index, placeholder) in placeholders {
                 if let Some(name) = declared_name(rest[index], source) {
                     let scheme = self.generalize(&placeholder, false);
-                    self.bind_local(name, scheme, None);
+                    self.bind_local(name.into(), scheme, None);
                 }
             }
             for (name, local) in bound {
@@ -2735,7 +2731,7 @@ fn record_type_of(node: Node) -> Option<Node> {
 }
 
 /// The names that a let declaration binds: its function's, or those of its pattern
-fn bound_names(declaration: Node, source: &str) -> Vec<Name> {
+pub(crate) fn bound_names<'s>(declaration: Node, source: &'s str) -> Vec<&'s str> {
     if let Some(name) = declared_name(declaration, source) {
         return vec![name];
     }
@@ -2746,9 +2742,10 @@ fn bound_names(declaration: Node, source: &str) -> Vec<Name> {
     names
 }
 
-fn collect_pattern_names(node: Node, source: &str, names: &mut Vec<Name>) {
+/// The names that a pattern binds
+pub(crate) fn collect_pattern_names<'s>(node: Node, source: &'s str, names: &mut Vec<&'s str>) {
     if node.kind() == "lower_pattern" {
-        names.push(text(node, source).into());
+        names.push(text(node, source));
         return;
     }
     for child in named_children(node) {
@@ -2757,11 +2754,11 @@ fn collect_pattern_names(node: Node, source: &str, names: &mut Vec<Name>) {
 }
 
 /// The groups of let declarations that use one another, each after the ones it uses
-fn dependency_groups(declarations: &[Node], names: &[Vec<Name>], source: &str) -> Vec<Vec<usize>> {
+fn dependency_groups(declarations: &[Node], names: &[Vec<&str>], source: &str) -> Vec<Vec<usize>> {
     let owner_of: HashMap<&str, usize> = names
         .iter()
         .enumerate()
-        .flat_map(|(i, names)| names.iter().map(move |n| (&**n, i)))
+        .flat_map(|(i, names)| names.iter().map(move |n| (*n, i)))
         .collect();
     let uses: Vec<Vec<usize>> = declarations
         .iter()
@@ -2896,14 +2893,6 @@ fn binds_name(node: Node, source: &str, name: &str) -> bool {
     named_children(node)
         .into_iter()
         .any(|c| binds_name(c, source, name))
-}
-
-pub(crate) fn range_of(node: Node) -> Range {
-    let (start, end) = (node.start_position(), node.end_position());
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
 }
 
 fn url_path(uri: &str) -> String {

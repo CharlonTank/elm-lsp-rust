@@ -8,7 +8,7 @@ use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
-use crate::parser::{first_child_of_kind, ElmParser};
+use crate::parser::{child_of_kind, range_of, ElmParser};
 
 mod erd;
 mod field_operations;
@@ -1149,8 +1149,8 @@ impl Workspace {
     }
 
     fn extract_module_name(&self, tree: &tree_sitter::Tree, source: &str) -> Option<String> {
-        let name = first_child_of_kind(tree.root_node(), "module_declaration")
-            .and_then(|declaration| first_child_of_kind(declaration, "upper_case_qid"))?;
+        let name = child_of_kind(tree.root_node(), "module_declaration")
+            .and_then(|declaration| child_of_kind(declaration, "upper_case_qid"))?;
         Some(source[name.byte_range()].to_string())
     }
 
@@ -1162,9 +1162,9 @@ impl Workspace {
             .filter(|child| child.kind() == "import_clause")
             .filter_map(|import| {
                 Some(ImportInfo {
-                    module_name: text(first_child_of_kind(import, "upper_case_qid")?),
-                    alias: first_child_of_kind(import, "as_clause")
-                        .and_then(|clause| first_child_of_kind(clause, "upper_case_identifier"))
+                    module_name: text(child_of_kind(import, "upper_case_qid")?),
+                    alias: child_of_kind(import, "as_clause")
+                        .and_then(|clause| child_of_kind(clause, "upper_case_identifier"))
                         .map(text),
                     exposing: self.parse_exposing_list(import, source),
                 })
@@ -1173,7 +1173,7 @@ impl Workspace {
     }
 
     fn extract_exposing(&self, tree: &tree_sitter::Tree, source: &str) -> ExposingInfo {
-        match first_child_of_kind(tree.root_node(), "module_declaration") {
+        match child_of_kind(tree.root_node(), "module_declaration") {
             Some(declaration) => self.parse_exposing_list(declaration, source),
             None => ExposingInfo::Explicit(Vec::new()),
         }
@@ -1183,17 +1183,17 @@ impl Workspace {
     /// variants is listed as "EventType(..)".
     fn parse_exposing_list(&self, header: tree_sitter::Node, source: &str) -> ExposingInfo {
         let mut exposed = Vec::new();
-        if let Some(list) = first_child_of_kind(header, "exposing_list") {
+        if let Some(list) = child_of_kind(header, "exposing_list") {
             let mut cursor = list.walk();
             for entry in list.children(&mut cursor) {
                 let name = match entry.kind() {
                     "double_dot" => return ExposingInfo::All,
-                    "exposed_value" => first_child_of_kind(entry, "lower_case_identifier"),
-                    "exposed_type" => first_child_of_kind(entry, "upper_case_identifier"),
+                    "exposed_value" => child_of_kind(entry, "lower_case_identifier"),
+                    "exposed_type" => child_of_kind(entry, "upper_case_identifier"),
                     _ => None,
                 };
                 if let Some(name) = name {
-                    let variants = first_child_of_kind(entry, "exposed_union_constructors");
+                    let variants = child_of_kind(entry, "exposed_union_constructors");
                     let variants = if variants.is_some() { "(..)" } else { "" };
                     exposed.push(format!("{}{}", &source[name.byte_range()], variants));
                 }
@@ -1217,7 +1217,7 @@ impl Workspace {
                 found
                     .into_iter()
                     .filter(|node| !is_declaration(*node))
-                    .map(|node| Location::new(uri.clone(), self.parser.node_to_range(node))),
+                    .map(|node| Location::new(uri.clone(), range_of(node))),
             );
         }
         places.sort_by(|a, b| (&a.uri, a.range.start).cmp(&(&b.uri, b.range.start)));
@@ -1275,7 +1275,7 @@ impl Workspace {
         Some(
             found
                 .into_iter()
-                .map(|node| Location::new(uri.clone(), self.parser.node_to_range(node)))
+                .map(|node| Location::new(uri.clone(), range_of(node)))
                 .collect(),
         )
     }

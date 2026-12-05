@@ -12,6 +12,7 @@ use crate::field_inference::{
     field_definition, field_name_at, field_references, remove_field, rename_field, FieldEdit,
     FieldRemoval, SourceModule,
 };
+use crate::parser::range_of;
 
 use super::{FieldUsage, FieldUsageType, Workspace};
 
@@ -175,7 +176,7 @@ impl Workspace {
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let node = tree.root_node().descendant_for_point_range(point, point)?;
         let name = field_name_at(node, source)?;
-        Some((name.to_string(), node_range(node)))
+        Some((name.to_string(), range_of(node)))
     }
 
     /// The directories of the packages that elm.json names, as the cache of
@@ -292,14 +293,6 @@ fn collect_fields(node: tree_sitter::Node, source: &str, fields: &mut Vec<String
     }
 }
 
-fn node_range(node: tree_sitter::Node) -> Range {
-    let (start, end) = (node.start_position(), node.end_position());
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
-}
-
 /// The type variable of the type alias around the field at the identifier
 /// `node` that no part of the alias uses but this field, if there is one
 fn type_variable_left_unused(node: tree_sitter::Node, source: &str) -> Option<String> {
@@ -353,12 +346,12 @@ fn removal_at(
     match parent.kind() {
         "field_access_expr" => Some((
             FieldUsageType::FieldAccess,
-            node_range(parent),
+            range_of(parent),
             format!("(Debug.todo \"FIXME: Field Removal: {}\")", field_name),
         )),
         "field_accessor_function_expr" => Some((
             FieldUsageType::FieldAccessor,
-            node_range(parent),
+            range_of(parent),
             format!(
                 "(\\_ -> Debug.todo \"FIXME: Field Removal: {}\")",
                 field_name
@@ -423,7 +416,7 @@ fn removal_from_list(
         None if usage_type == FieldUsageType::RecordPattern => "_".to_string(),
         None => "{}".to_string(),
     };
-    Some((usage_type, node_range(container), replacement))
+    Some((usage_type, range_of(container), replacement))
 }
 
 #[cfg(test)]
