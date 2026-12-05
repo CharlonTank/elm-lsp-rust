@@ -1,14 +1,18 @@
 use dashmap::DashMap;
+use serde_json::json;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
-use tower_lsp::jsonrpc::Result;
+use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::*;
-use tower_lsp::{Client, LanguageServer};
+use tower_lsp::LanguageServer;
 
-use crate::diagnostics::{DiagnosticsProvider, NoVerdict};
-use crate::document::{Document, VariantInfo};
+use crate::diagnostics::{get_diagnostics, NoVerdict};
+use crate::document::{Document, ElmSymbol};
 use crate::parser::ElmParser;
-use crate::workspace::{BranchConfig, Namespace, SymbolReference, Target, Workspace};
+use crate::workspace::{
+    FieldUsageType, Namespace, PrepareAddVariantResult, SymbolReference, Target, Workspace,
+};
 
 /// The places a rename of the target changes, or the reason it must not be
 /// done, which names the place. Such a rename would change what a name means.
@@ -17,7 +21,7 @@ fn resolved_rename(
     target: &Target,
     new_name: &str,
 ) -> Result<Vec<SymbolReference>> {
-    let refusal = |reason: String| tower_lsp::jsonrpc::Error {
+    let refusal = |reason: String| Error {
         code: tower_lsp::jsonrpc::ErrorCode::InvalidRequest,
         message: format!(
             "Cannot rename {} to {}: {}. No file was changed",
@@ -31,6 +35,40 @@ fn resolved_rename(
         Ok(Err(reason)) => Err(refusal(reason)),
         Err(e) => Err(refusal(e.to_string())),
     }
+}
+
+/// The argument of a command at this place. One that is missing reads as null.
+fn argument<T: serde::de::DeserializeOwned>(params: &ExecuteCommandParams, at: usize) -> Result<T> {
+    let value = params.arguments.get(at).cloned().unwrap_or_default();
+    serde_json::from_value(value).map_err(|e| Error::invalid_params(e.to_string()))
+}
+
+/// The line and the character that follow the file in the arguments of a command
+fn position_of(params: &ExecuteCommandParams) -> Result<Position> {
+    Ok(Position::new(argument(params, 1)?, argument(params, 2)?))
+}
+
+/// The namespaces in which a declaration has its name. A record alias takes
+/// along its constructor, which is the alias itself. A variant called like
+/// its type is not, and keeps its name.
+fn namespaces_of(
+    workspace: &Workspace,
+    module: &str,
+    name: &str,
+    namespace: Namespace,
+) -> Vec<Namespace> {
+    if namespace != Namespace::Value && workspace.is_record_alias(module, name) {
+        vec![Namespace::Type, Namespace::Constructor]
+    } else {
+        vec![namespace]
+    }
+}
+
+/// The variants of the type but the one at `index`
+fn other_variants(symbol: &ElmSymbol, index: usize) -> Vec<&str> {
+    let mut names: Vec<&str> = symbol.variants.iter().map(|v| v.name.as_str()).collect();
+    names.remove(index);
+    names
 }
 
 // Custom commands
@@ -52,8 +90,8 @@ const CMD_ADD_VARIANT: &str = "elm.addVariant";
 const CMD_SYNC_WITH_DISK: &str = "elm.syncWithDisk";
 const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 
+#[derive(Default)]
 pub struct ElmLanguageServer {
-    client: Client,
     documents: DashMap<Url, Document>,
     parser: ElmParser,
     /// The project directory the client named when it connected
@@ -63,45 +101,38 @@ pub struct ElmLanguageServer {
     /// The files beyond the source directories that the last index held,
     /// kept while there is none, for the next one to take over
     beyond_the_walk: RwLock<Vec<PathBuf>>,
-    diagnostics_provider: RwLock<DiagnosticsProvider>,
 }
 
 impl ElmLanguageServer {
-    pub fn new(client: Client) -> Self {
-        Self {
-            client,
-            documents: DashMap::new(),
-            parser: ElmParser::new(),
-            root: RwLock::new(None),
-            workspace: RwLock::new(None),
-            beyond_the_walk: RwLock::new(Vec::new()),
-            diagnostics_provider: RwLock::new(DiagnosticsProvider::new()),
+    /// Run on the index. There is none while elm.json cannot be read.
+    fn with_workspace<T>(
+        &self,
+        run: impl FnOnce(&Workspace) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        match self.workspace.read() {
+            Ok(ws) => match ws.as_ref() {
+                Some(workspace) => run(workspace),
+                None => Err(anyhow::anyhow!("Workspace not initialized")),
+            },
+            Err(_) => Err(anyhow::anyhow!("Could not acquire workspace lock")),
         }
+    }
+
+    /// Change the index, if there is one
+    fn update_workspace<T>(&self, change: impl FnOnce(&mut Workspace) -> T) -> Option<T> {
+        self.workspace.write().ok()?.as_mut().map(change)
     }
 
     /// Take in the new text of a document. This must not wait for anything:
     /// a client sends its request right behind the document, and that order
     /// holds only as long as a notification is done when its handler returns.
-    fn on_change(&self, uri: Url, text: String, version: i32) {
-        tracing::info!("on_change: uri={}", uri);
-        let doc = Document::new(uri.clone(), text.clone(), version);
-
-        if let Some(tree) = self.parser.parse(&text) {
-            let symbols = self.parser.extract_symbols(&tree, &text);
-            let mut doc = doc;
-            doc.symbols = symbols;
-            self.documents.insert(uri.clone(), doc);
-
-            // Update workspace index
-            if let Ok(mut ws) = self.workspace.write() {
-                if let Some(workspace) = ws.as_mut() {
-                    workspace.update_file(&uri, &text);
-                }
-            }
-        } else {
-            tracing::warn!("Failed to parse document");
-            self.documents.insert(uri.clone(), doc);
-        }
+    fn on_change(&self, uri: Url, text: String) {
+        let symbols = match self.parser.parse(&text) {
+            Some(tree) => self.parser.extract_symbols(&tree, &text),
+            None => Vec::new(),
+        };
+        self.update_workspace(|workspace| workspace.update_file(&uri, &text));
+        self.documents.insert(uri, Document { text, symbols });
 
         // No diagnostics are published here. They come from the Elm compiler,
         // which can take seconds, and every tool call opens its document
@@ -149,55 +180,21 @@ impl ElmLanguageServer {
                 holder.display()
             )
         };
-        Err(tower_lsp::jsonrpc::Error::invalid_params(message))
+        Err(Error::invalid_params(message))
     }
 
     /// Drop a file that is gone from the open documents and from the index.
     fn forget_file(&self, uri: &Url) {
         self.documents.remove(uri);
-        if let Ok(mut ws) = self.workspace.write() {
-            if let Some(workspace) = ws.as_mut() {
-                workspace.remove_file(uri);
-            }
-        }
+        self.update_workspace(|workspace| workspace.remove_file(uri));
     }
 
-    /// Get the word at a position in the document
-    fn get_word_at_position(&self, uri: &Url, position: Position) -> Option<String> {
-        // Try from open document first
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(line) = doc.get_line(position.line) {
-                return self.extract_word_from_line(line, position.character as usize);
-            }
-        }
-
-        // Fallback: read from disk if document not open
-        if let Ok(path) = uri.to_file_path() {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                if let Some(line) = content.lines().nth(position.line as usize) {
-                    return self.extract_word_from_line(line, position.character as usize);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn extract_word_from_line(&self, line: &str, col: usize) -> Option<String> {
-        self.extract_word_from_line_impl(line, col, true)
-    }
-
-    /// Extract just the immediate word (no dots) from a line
-    fn extract_simple_word_from_line(&self, line: &str, col: usize) -> Option<String> {
-        self.extract_word_from_line_impl(line, col, false)
-    }
-
-    fn extract_word_from_line_impl(
-        &self,
-        line: &str,
-        col: usize,
-        include_dots: bool,
-    ) -> Option<String> {
+    /// The word at a position of an open document, with its qualifier if
+    /// `qualified` says so
+    fn word_at(&self, uri: &Url, position: Position, qualified: bool) -> Option<String> {
+        let doc = self.documents.get(uri)?;
+        let line = doc.text.lines().nth(position.line as usize)?;
+        let col = position.character as usize;
         // `col` is a column in bytes, as every column of the language server
         // is: a result gives it so, and it comes back so. One past the end of
         // the line names no word. One inside a character of several bytes
@@ -211,7 +208,7 @@ impl ElmLanguageServer {
             .unwrap_or(0);
 
         let is_word_char =
-            |c: char| -> bool { c.is_alphanumeric() || c == '_' || (include_dots && c == '.') };
+            |c: char| -> bool { c.is_alphanumeric() || c == '_' || (qualified && c == '.') };
 
         // Find word boundaries
         let start = line[..col]
@@ -225,135 +222,44 @@ impl ElmLanguageServer {
             .find(|(_, c)| !is_word_char(*c))
             .map_or(line.len(), |(at, _)| col + at);
 
-        if start < end {
-            Some(line[start..end].to_string())
-        } else {
-            None
-        }
+        (start < end).then(|| line[start..end].to_string())
     }
 
-    fn get_variant_at_position(
-        &self,
-        uri: &Url,
-        position: Position,
-    ) -> Option<(String, VariantInfo, usize, usize, Vec<String>)> {
-        if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
-                if symbol.kind == SymbolKind::ENUM {
-                    for (idx, variant) in symbol.variants.iter().enumerate() {
-                        if variant.range.start.line == position.line
-                            && position.character >= variant.range.start.character
-                            && position.character <= variant.range.end.character
-                        {
-                            let all_variants: Vec<String> =
-                                symbol.variants.iter().map(|v| v.name.clone()).collect();
-                            return Some((
-                                symbol.name.clone(),
-                                variant.clone(),
-                                idx,
-                                symbol.variants.len(),
-                                all_variants,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        None
+    /// The custom type that declares a variant at the position, and the place
+    /// of the variant among its variants
+    fn variant_at(&self, uri: &Url, position: Position) -> Option<(ElmSymbol, usize)> {
+        self.documents.get(uri)?.symbols.iter().find_map(|symbol| {
+            let index = symbol.variants.iter().position(|variant| {
+                variant.range.start <= position && position <= variant.range.end
+            })?;
+            Some((symbol.clone(), index))
+        })
     }
 
-    /// Get the type (custom type or type alias) at a position
-    /// Returns (symbol_name, definition_range) if found
-    fn get_type_at_position(&self, uri: &Url, position: Position) -> Option<(String, Range)> {
-        if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
-                // ENUM = custom type, STRUCT = type alias
-                if symbol.kind == SymbolKind::ENUM || symbol.kind == SymbolKind::STRUCT {
-                    // Check if position is on the type name (definition_range)
-                    if let Some(def_range) = symbol.definition_range {
-                        if position.line == def_range.start.line
-                            && position.character >= def_range.start.character
-                            && position.character <= def_range.end.character
-                        {
-                            return Some((symbol.name.clone(), def_range));
-                        }
-                    }
-                }
-            }
+    /// What a rename finds at the position: "variant", "field", "type",
+    /// "function" or "unknown", and the name of a declaration
+    fn symbol_at(&self, uri: &Url, position: Position) -> (&'static str, String) {
+        if let Some((symbol, index)) = self.variant_at(uri, position) {
+            return ("variant", symbol.variants[index].name.clone());
         }
-        None
-    }
-
-    /// Get the function at a position
-    /// Returns (symbol_name, definition_range) if found
-    fn get_function_at_position(&self, uri: &Url, position: Position) -> Option<(String, Range)> {
-        if let Some(doc) = self.documents.get(uri) {
-            for symbol in &doc.symbols {
-                if symbol.kind == SymbolKind::FUNCTION {
-                    // Check if position is on the function name (definition_range)
-                    if let Some(def_range) = symbol.definition_range {
-                        if position.line == def_range.start.line
-                            && position.character >= def_range.start.character
-                            && position.character <= def_range.end.character
-                        {
-                            return Some((symbol.name.clone(), def_range));
-                        }
-                    }
-
-                    // Also check if position is on the type annotation name
-                    if let Some(annot_range) = symbol.type_annotation_range {
-                        if position.line == annot_range.start.line
-                            && position.character >= annot_range.start.character
-                            && position.character <= annot_range.end.character
-                        {
-                            // Return the definition_range for the actual rename operation
-                            if let Some(def_range) = symbol.definition_range {
-                                return Some((symbol.name.clone(), def_range));
-                            }
-                        }
-                    }
-                }
-            }
+        let field = self.with_workspace(|ws| Ok(ws.field_name_at_position(uri, position)));
+        if let Ok(Some((name, _))) = field {
+            return ("field", name);
         }
-        None
-    }
-
-    /// Classify what kind of symbol is at a position
-    /// Returns: "variant", "type", "function", "field", or "unknown"
-    fn get_symbol_kind_at_position(
-        &self,
-        uri: &Url,
-        position: Position,
-        text: &str,
-    ) -> &'static str {
-        // Check for variant first (most specific)
-        if self.get_variant_at_position(uri, position).is_some() {
-            return "variant";
-        }
-
-        // Check for field
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                if workspace
-                    .get_field_at_position(uri, position, text)
-                    .is_some()
-                {
-                    return "field";
-                }
-            }
-        }
-
-        // Check for type
-        if self.get_type_at_position(uri, position).is_some() {
-            return "type";
-        }
-
-        // Check for function
-        if self.get_function_at_position(uri, position).is_some() {
-            return "function";
-        }
-
-        "unknown"
+        let doc = self.documents.get(uri);
+        let declared = doc.iter().flat_map(|doc| &doc.symbols).find_map(|symbol| {
+            let kind = match symbol.kind {
+                SymbolKind::ENUM | SymbolKind::STRUCT => "type",
+                SymbolKind::FUNCTION => "function",
+                _ => return None,
+            };
+            let on_annotation = symbol
+                .type_annotation_range
+                .is_some_and(|name| name.start <= position && position <= name.end);
+            (on_annotation || symbol.is_position_on_name(position))
+                .then(|| (kind, symbol.name.clone()))
+        });
+        declared.unwrap_or(("unknown", String::new()))
     }
 
     /// The references of the function, the type or the variant that the name
@@ -361,311 +267,77 @@ impl ElmLanguageServer {
     /// no namesake. A record alias and its constructor are one name. `None`
     /// for anything else, such as a local variable or a field.
     fn resolved_references(
-        &self,
+        workspace: &Workspace,
         uri: &Url,
         position: Position,
-        include_declaration: bool,
     ) -> Option<Vec<Location>> {
-        let ws = self.workspace.read().ok()?;
-        let workspace = ws.as_ref()?;
         let (module, name, namespace) = workspace.target_at(uri, position).ok()??;
-        let namespaces =
-            if namespace != Namespace::Value && workspace.is_record_alias(&module, &name) {
-                vec![Namespace::Type, Namespace::Constructor]
-            } else {
-                vec![namespace]
-            };
         // In the order of the files and of the places in each. The name of a
         // record alias is both a type and a constructor, and counts once.
         let mut places = std::collections::BTreeSet::new();
-        for namespace in namespaces {
+        for namespace in namespaces_of(workspace, &module, &name, namespace) {
             let target = Target {
                 module: &module,
                 name: &name,
                 namespace,
             };
             for uses in workspace.uses_of(&target).ok()? {
-                for (range, is_declaration) in uses.places {
-                    if include_declaration || !is_declaration {
-                        places.insert((uses.uri.clone(), range.start, range.end));
-                    }
+                for (range, _) in uses.places {
+                    places.insert((uses.uri.clone(), range.start, range.end));
                 }
             }
         }
         Some(
             places
                 .into_iter()
-                .map(|(uri, start, end)| Location {
-                    uri,
-                    range: Range::new(start, end),
-                })
+                .map(|(uri, start, end)| Location::new(uri, Range::new(start, end)))
                 .collect(),
         )
     }
 
-    /// Rename a symbol by its name directly (without using position lookup)
-    fn rename_symbol_by_name(
+    /// The edits that rename a variant, a type or a function that the file
+    /// declares: its declaration and the uses that resolve to it, and no
+    /// namesake. `None` for what is declared in no module of the index, such
+    /// as a function in a `let`.
+    fn rename_symbol(
         &self,
         uri: &Url,
+        kind: &str,
         name: &str,
         new_name: &str,
-    ) -> Result<Option<WorkspaceEdit>> {
-        tracing::info!("Renaming {} to {}", name, new_name);
-
-        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-            std::collections::HashMap::new();
-
-        // Get cross-file references from workspace
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                // Add definition location - prefer definition in the current file, skip Evergreen
-                let definition = workspace
-                    .get_symbols(name)
-                    .into_iter()
-                    .find(|s| {
-                        &s.definition_uri == uri && !s.definition_uri.path().contains("/Evergreen/")
-                    })
-                    .or_else(|| {
-                        workspace
-                            .find_definition(name)
-                            .filter(|s| !s.definition_uri.path().contains("/Evergreen/"))
-                    });
-
-                // Track ranges we've already added to avoid duplicates
-                let mut seen_ranges: std::collections::HashSet<(String, u32, u32, u32, u32)> =
-                    std::collections::HashSet::new();
-
-                if let Some(symbol) = definition {
-                    let key = (
-                        symbol.definition_uri.to_string(),
-                        symbol.definition_range.start.line,
-                        symbol.definition_range.start.character,
-                        symbol.definition_range.end.line,
-                        symbol.definition_range.end.character,
-                    );
-                    seen_ranges.insert(key);
-                    changes
-                        .entry(symbol.definition_uri.clone())
-                        .or_default()
-                        .push(TextEdit {
-                            range: symbol.definition_range,
-                            new_text: new_name.to_string(),
-                        });
-
-                    // The uses that resolve to this declaration, and no namesake. A record
-                    // alias takes along its constructor, which is the alias itself. A
-                    // variant called like its type is not, and keeps its name.
-                    let namespaces: &[Namespace] = if symbol.kind == SymbolKind::FUNCTION
-                        || symbol.kind == SymbolKind::INTERFACE
-                    {
-                        &[Namespace::Value]
-                    } else if workspace.is_record_alias(&symbol.module_name, name) {
-                        &[Namespace::Type, Namespace::Constructor]
-                    } else {
-                        &[Namespace::Type]
-                    };
-                    let mut refs = Vec::new();
-                    for &namespace in namespaces {
-                        let target = Target {
-                            module: &symbol.module_name,
-                            name,
-                            namespace,
-                        };
-                        refs.extend(resolved_rename(workspace, &target, new_name)?);
-                    }
-                    for r in refs {
-                        // Skip if we already have an edit for this exact range
-                        let key = (
-                            r.uri.to_string(),
-                            r.range.start.line,
-                            r.range.start.character,
-                            r.range.end.line,
-                            r.range.end.character,
-                        );
-                        if seen_ranges.contains(&key) {
-                            continue;
-                        }
-                        seen_ranges.insert(key);
-                        changes.entry(r.uri).or_default().push(TextEdit {
-                            range: r.range,
-                            new_text: new_name.to_string(),
-                        });
-                    }
+    ) -> Result<Option<HashMap<Url, Vec<TextEdit>>>> {
+        let ws = self.workspace.read().ok();
+        let Some(workspace) = ws.as_ref().and_then(|ws| ws.as_ref()) else {
+            return Ok(None);
+        };
+        let module = workspace.get_module_name_from_uri(uri);
+        let namespaces = match kind {
+            "variant" => vec![Namespace::Constructor],
+            "type" if workspace.is_protected_lamdera_type(name) => {
+                return Err(Error::invalid_params(format!(
+                    "Cannot rename {} in a Lamdera project - this type is required by Lamdera",
+                    name
+                )))
+            }
+            "type" => namespaces_of(workspace, &module, name, Namespace::Type),
+            _ => vec![Namespace::Value],
+        };
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        for namespace in namespaces {
+            let target = Target {
+                module: &module,
+                name,
+                namespace,
+            };
+            for place in resolved_rename(workspace, &target, new_name)? {
+                let edits = changes.entry(place.uri).or_default();
+                // The name of a record alias is found as a type and as a constructor
+                if !edits.iter().any(|edit| edit.range == place.range) {
+                    edits.push(TextEdit::new(place.range, new_name.to_string()));
                 }
             }
         }
-
-        // Fallback to local rename if no workspace refs
-        if changes.is_empty() {
-            if let Some(doc) = self.documents.get(uri) {
-                if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
-                    // Use definition_range (just the name) instead of range (full body)
-                    let def_range = symbol.definition_range.unwrap_or(symbol.range);
-                    let mut edits = vec![TextEdit {
-                        range: def_range,
-                        new_text: new_name.to_string(),
-                    }];
-                    for range in &symbol.references {
-                        edits.push(TextEdit {
-                            range: *range,
-                            new_text: new_name.to_string(),
-                        });
-                    }
-                    changes.insert(uri.clone(), edits);
-                }
-            }
-        }
-
-        if !changes.is_empty() {
-            tracing::info!("Rename affects {} files", changes.len());
-            return Ok(Some(WorkspaceEdit {
-                changes: Some(changes),
-                ..Default::default()
-            }));
-        }
-
-        Ok(None)
-    }
-
-    /// Rename a variant using its definition range directly
-    /// Variants are not indexed as top-level symbols, so we need this specialized function
-    fn rename_variant_by_range(
-        &self,
-        uri: &Url,
-        variant_name: &str,
-        variant_definition_range: Range,
-        new_name: &str,
-    ) -> Result<Option<WorkspaceEdit>> {
-        tracing::info!(
-            "Renaming variant {} to {} (range: {:?})",
-            variant_name,
-            new_name,
-            variant_definition_range
-        );
-        let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-            std::collections::HashMap::new();
-
-        // Track ranges we've already added to avoid duplicates
-        let mut seen_ranges: std::collections::HashSet<(String, u32, u32, u32, u32)> =
-            std::collections::HashSet::new();
-
-        // Add the definition edit using the provided range
-        let def_key = (
-            uri.to_string(),
-            variant_definition_range.start.line,
-            variant_definition_range.start.character,
-            variant_definition_range.end.line,
-            variant_definition_range.end.character,
-        );
-        seen_ranges.insert(def_key);
-        changes.entry(uri.clone()).or_default().push(TextEdit {
-            range: variant_definition_range,
-            new_text: new_name.to_string(),
-        });
-
-        // The uses that resolve to this variant, and no variant or type of its name
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                let module_name = workspace.get_module_name_from_uri(uri);
-                let target = Target {
-                    module: &module_name,
-                    name: variant_name,
-                    namespace: Namespace::Constructor,
-                };
-                let refs = resolved_rename(workspace, &target, new_name)?;
-                for r in refs {
-                    // Skip if we already have an edit for this exact range
-                    let key = (
-                        r.uri.to_string(),
-                        r.range.start.line,
-                        r.range.start.character,
-                        r.range.end.line,
-                        r.range.end.character,
-                    );
-                    if seen_ranges.contains(&key) {
-                        continue;
-                    }
-                    seen_ranges.insert(key);
-                    changes.entry(r.uri).or_default().push(TextEdit {
-                        range: r.range,
-                        new_text: new_name.to_string(),
-                    });
-                }
-            }
-        }
-
-        if !changes.is_empty() {
-            tracing::info!("Variant rename affects {} files", changes.len());
-            return Ok(Some(WorkspaceEdit {
-                changes: Some(changes),
-                ..Default::default()
-            }));
-        }
-
-        Ok(None)
-    }
-
-    /// Find a node at a specific point in the tree
-    fn find_node_at_point(
-        node: tree_sitter::Node,
-        point: tree_sitter::Point,
-    ) -> Option<tree_sitter::Node> {
-        if !Self::point_in_range(point, node.start_position(), node.end_position()) {
-            return None;
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if let Some(found) = Self::find_node_at_point(child, point) {
-                return Some(found);
-            }
-        }
-
-        Some(node)
-    }
-
-    fn point_in_range(
-        point: tree_sitter::Point,
-        start: tree_sitter::Point,
-        end: tree_sitter::Point,
-    ) -> bool {
-        if point.row < start.row || point.row > end.row {
-            return false;
-        }
-        if point.row == start.row && point.column < start.column {
-            return false;
-        }
-        if point.row == end.row && point.column > end.column {
-            return false;
-        }
-        true
-    }
-
-    /// Check if parent node contains child node
-    fn node_contains(parent: tree_sitter::Node, child: tree_sitter::Node) -> bool {
-        let ps = parent.start_position();
-        let pe = parent.end_position();
-        let cs = child.start_position();
-        let ce = child.end_position();
-
-        (cs.row > ps.row || (cs.row == ps.row && cs.column >= ps.column))
-            && (ce.row < pe.row || (ce.row == pe.row && ce.column <= pe.column))
-    }
-
-    /// Find a node by its ID
-    fn find_node_by_id(node: tree_sitter::Node, target_id: usize) -> Option<tree_sitter::Node> {
-        if node.id() == target_id {
-            return Some(node);
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if let Some(found) = Self::find_node_by_id(child, target_id) {
-                return Some(found);
-            }
-        }
-
-        None
+        Ok(Some(changes).filter(|changes| !changes.is_empty()))
     }
 }
 
@@ -674,35 +346,19 @@ impl LanguageServer for ElmLanguageServer {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         tracing::info!("initialize: received request");
 
-        // Initialize workspace if we have a root
-        if let Some(root_uri) = params.root_uri {
-            if let Ok(path) = root_uri.to_file_path() {
-                tracing::info!("Initializing workspace at {:?}", path);
-
-                // Set diagnostics provider workspace root
-                if let Ok(mut diag) = self.diagnostics_provider.write() {
-                    diag.set_workspace_root(&path.to_string_lossy());
-                }
-                if let Ok(mut root) = self.root.write() {
-                    *root = Some(path.clone());
-                }
-
-                let mut workspace = Workspace::new(path);
-                if let Err(e) = workspace.initialize() {
-                    tracing::error!("Failed to initialize workspace: {}", e);
-                } else {
-                    let module_count = workspace.modules.len();
-                    let symbol_count: usize = workspace.symbols.values().map(|v| v.len()).sum();
-                    tracing::info!(
-                        "Workspace initialized: {} modules, {} symbols",
-                        module_count,
-                        symbol_count
-                    );
-
+        // Index the project if the client names its directory
+        if let Some(path) = params.root_uri.and_then(|uri| uri.to_file_path().ok()) {
+            let mut workspace = Workspace::new(path.clone());
+            if let Ok(mut root) = self.root.write() {
+                *root = Some(path);
+            }
+            match workspace.initialize() {
+                Ok(()) => {
                     if let Ok(mut ws) = self.workspace.write() {
                         *ws = Some(workspace);
                     }
                 }
+                Err(e) => tracing::error!("Failed to initialize workspace: {}", e),
             }
         }
 
@@ -711,39 +367,15 @@ impl LanguageServer for ElmLanguageServer {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
                     TextDocumentSyncKind::FULL,
                 )),
-                hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 references_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
-                workspace_symbol_provider: Some(OneOf::Left(true)),
-                completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".to_string()]),
-                    ..Default::default()
-                }),
                 rename_provider: Some(OneOf::Right(RenameOptions {
                     prepare_provider: Some(true),
                     work_done_progress_options: Default::default(),
                 })),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
                 document_formatting_provider: Some(OneOf::Left(true)),
-                execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec![
-                        CMD_PLAN_MOVE_FUNCTION.to_string(),
-                        CMD_GET_DIAGNOSTICS.to_string(),
-                        CMD_PREPARE_REMOVE_VARIANT.to_string(),
-                        CMD_REMOVE_VARIANT.to_string(),
-                        CMD_RENAME_FILE.to_string(),
-                        CMD_MOVE_FILE.to_string(),
-                        CMD_GENERATE_ERD.to_string(),
-                        CMD_PREPARE_REMOVE_FIELD.to_string(),
-                        CMD_REMOVE_FIELD.to_string(),
-                        CMD_PREPARE_ADD_VARIANT.to_string(),
-                        CMD_ADD_VARIANT.to_string(),
-                        CMD_SYNC_WITH_DISK.to_string(),
-                        CMD_UNREAD_RANGES.to_string(),
-                    ],
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
             server_info: Some(ServerInfo {
@@ -753,45 +385,17 @@ impl LanguageServer for ElmLanguageServer {
         })
     }
 
-    async fn initialized(&self, _: InitializedParams) {
-        tracing::info!("initialized: received notification");
-
-        // Log workspace status - get message first, then await
-        let message = {
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    format!(
-                        "Elm LSP (Rust) initialized: {} modules indexed",
-                        workspace.modules.len()
-                    )
-                } else {
-                    "Elm LSP (Rust) initialized (no workspace)".to_string()
-                }
-            } else {
-                "Elm LSP (Rust) initialized".to_string()
-            }
-        };
-
-        self.client.log_message(MessageType::INFO, message).await;
-    }
-
     async fn shutdown(&self) -> Result<()> {
         Ok(())
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        tracing::info!("did_open: uri={}", params.text_document.uri);
-        let uri = params.text_document.uri;
-        let text = params.text_document.text;
-        let version = params.text_document.version;
-        self.on_change(uri, text, version);
+        self.on_change(params.text_document.uri, params.text_document.text);
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        let uri = params.text_document.uri;
-        let version = params.text_document.version;
         if let Some(change) = params.content_changes.into_iter().next() {
-            self.on_change(uri, change.text, version);
+            self.on_change(params.text_document.uri, change.text);
         }
     }
 
@@ -809,12 +413,9 @@ impl LanguageServer for ElmLanguageServer {
                     // Re-read and reindex the file
                     if let Ok(path) = uri.to_file_path() {
                         if let Ok(content) = std::fs::read_to_string(&path) {
-                            // Update the document in the workspace
-                            if let Ok(mut ws) = self.workspace.write() {
-                                if let Some(workspace) = ws.as_mut() {
-                                    workspace.update_file(&uri, &content);
-                                }
-                            }
+                            self.update_workspace(|workspace| {
+                                workspace.update_file(&uri, &content)
+                            });
                         }
                     }
                 }
@@ -827,52 +428,6 @@ impl LanguageServer for ElmLanguageServer {
         }
     }
 
-    async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        let uri = &params.text_document_position_params.text_document.uri;
-        let position = params.text_document_position_params.position;
-        self.refuse_a_waiting_file(uri)?;
-
-        // First try local document
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.get_symbol_at_position(position) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: format!(
-                            "```elm\n{}\n```\n\n{}",
-                            symbol.signature.as_deref().unwrap_or(&symbol.name),
-                            symbol.documentation.as_deref().unwrap_or("")
-                        ),
-                    }),
-                    range: Some(symbol.range),
-                }));
-            }
-        }
-
-        // Try workspace lookup
-        if let Some(word) = self.get_word_at_position(uri, position) {
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    if let Some(symbol) = workspace.find_definition(&word) {
-                        return Ok(Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: format!(
-                                    "```elm\n{}\n```\n\n*Defined in {}*",
-                                    symbol.signature.as_deref().unwrap_or(&symbol.name),
-                                    symbol.module_name
-                                ),
-                            }),
-                            range: None,
-                        }));
-                    }
-                }
-            }
-        }
-
-        Ok(None)
-    }
-
     async fn goto_definition(
         &self,
         params: GotoDefinitionParams,
@@ -881,277 +436,68 @@ impl LanguageServer for ElmLanguageServer {
         let position = params.text_document_position_params.position;
         self.refuse_a_waiting_file(uri)?;
 
-        // Get document content for type-aware lookups
-        let content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            String::new()
-        };
-
-        // First, check if we're on a field access expression (record.field)
-        // This needs special handling to go to the field definition in the type alias
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                if let Some(tree) = workspace.type_checker.get_tree(uri.as_str()) {
-                    let point = tree_sitter::Point::new(
-                        position.line as usize,
-                        position.character as usize,
-                    );
-                    if let Some(node) = Self::find_node_at_point(tree.root_node(), point) {
-                        // Check if this is a field in a field_access_expr
-                        if let Some(parent) = node.parent() {
-                            if parent.kind() == "field_access_expr"
-                                && node.kind() == "lower_case_identifier"
-                            {
-                                // This is the field part of record.field
-                                // Check if we're clicking on the field (after the dot), not the record
-                                if let Some(target) = parent.child_by_field_name("target") {
-                                    // If node is NOT inside target, we're clicking on the field
-                                    if !Self::node_contains(target, node) {
-                                        tracing::info!("Field access detected, using type checker");
-                                        if let Some(field_def) = workspace
-                                            .type_checker
-                                            .find_field_definition(uri.as_str(), node, &content)
-                                        {
-                                            // Convert field definition URI to Url
-                                            if let Ok(def_uri) = Url::parse(&field_def.uri) {
-                                                // Find the actual range of the field in the type alias
-                                                if let Some(def_tree) =
-                                                    workspace.type_checker.get_tree(&field_def.uri)
-                                                {
-                                                    if workspace
-                                                        .type_checker
-                                                        .get_source(&field_def.uri)
-                                                        .is_some()
-                                                    {
-                                                        if let Some(field_node) =
-                                                            Self::find_node_by_id(
-                                                                def_tree.root_node(),
-                                                                field_def.node_id,
-                                                            )
-                                                        {
-                                                            let range = Range {
-                                                                start: Position::new(
-                                                                    field_node.start_position().row
-                                                                        as u32,
-                                                                    field_node
-                                                                        .start_position()
-                                                                        .column
-                                                                        as u32,
-                                                                ),
-                                                                end: Position::new(
-                                                                    field_node.end_position().row
-                                                                        as u32,
-                                                                    field_node.end_position().column
-                                                                        as u32,
-                                                                ),
-                                                            };
-                                                            tracing::info!("Found field definition in {} at {:?}", field_def.uri, range);
-                                                            return Ok(Some(
-                                                                GotoDefinitionResponse::Scalar(
-                                                                    Location {
-                                                                        uri: def_uri,
-                                                                        range,
-                                                                    },
-                                                                ),
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        // The name of a field is no name of a declaration, so where type inference
+        // cannot tell its record there is no definition to offer
+        let field = self.with_workspace(|workspace| {
+            Ok(workspace
+                .field_name_at_position(uri, position)
+                .map(|_| workspace.field_definition_at(uri, position)))
+        });
+        if let Ok(Some(definition)) = field {
+            return Ok(definition.map(GotoDefinitionResponse::Scalar));
         }
 
-        // Try local document symbols (top-level declarations)
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.get_symbol_at_position(position) {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: uri.clone(),
-                    range: symbol.definition_range.unwrap_or(symbol.range),
-                })));
-            }
-        }
-
-        // Try workspace lookup for cross-file definition
-        // Use simple word extraction (no dots) to avoid the pageConfig.width -> width issue
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(line) = doc.get_line(position.line) {
-                if let Some(word) =
-                    self.extract_simple_word_from_line(line, position.character as usize)
-                {
-                    tracing::info!("Looking up definition for: {}", word);
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            if let Some(symbol) = workspace.find_definition(&word) {
-                                tracing::info!("Found definition in {}", symbol.module_name);
-                                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                                    uri: symbol.definition_uri.clone(),
-                                    range: symbol.definition_range,
-                                })));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(None)
+        // A declaration of the file itself, then the first one of that name anywhere
+        let declared = self.documents.get(uri).and_then(|doc| {
+            let symbol = doc.get_symbol_at_position(position)?;
+            Some(Location::new(uri.clone(), symbol.definition_range))
+        });
+        let location = declared.or_else(|| {
+            let word = self.word_at(uri, position, false)?;
+            let found = self.with_workspace(|workspace| {
+                Ok(workspace.find_definition(&word).map(|symbol| {
+                    Location::new(symbol.definition_uri.clone(), symbol.definition_range)
+                }))
+            });
+            found.ok()?
+        });
+        Ok(location.map(GotoDefinitionResponse::Scalar))
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = &params.text_document_position.text_document.uri;
-        let position = params.text_document_position.position;
+        let mut position = params.text_document_position.position;
         self.refuse_a_waiting_file(uri)?;
 
-        if let Some(locations) =
-            self.resolved_references(uri, position, params.context.include_declaration)
-        {
+        // The first word of a declaration can be a keyword, and then stands for the name
+        if let Some(doc) = self.documents.get(uri) {
+            if let Some(symbol) = doc.symbols.iter().find(|s| s.range.start == position) {
+                position = symbol.definition_range.start;
+            }
+        }
+        let word = self.word_at(uri, position, true);
+
+        let ws = self.workspace.read().ok();
+        let Some(workspace) = ws.as_ref().and_then(|ws| ws.as_ref()) else {
+            return Ok(None);
+        };
+        if let Some(locations) = Self::resolved_references(workspace, uri, position) {
             return Ok(Some(locations));
         }
-
-        // Get file content for type-aware field finding
-        let content = if let Some(doc) = self.documents.get(uri) {
-            doc.text.clone()
-        } else {
-            String::new()
-        };
-
         // A field: type inference tells which record each use belongs to, and
         // where it cannot be sure, the answer says so instead of a list
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                if let Some(found) = workspace.field_references_at(uri, position) {
-                    let refs = found.map_err(tower_lsp::jsonrpc::Error::invalid_params)?;
-                    return Ok(Some(
-                        refs.into_iter()
-                            .map(|r| Location {
-                                uri: r.uri,
-                                range: r.range,
-                            })
-                            .collect(),
-                    ));
-                }
-            }
+        if let Some(found) = workspace.field_references_at(uri, position) {
+            return found.map(Some).map_err(Error::invalid_params);
         }
-
-        // Try to classify the symbol at position for type-aware finding
-        let symbol = if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                workspace.classify_definition_at_position(uri, position)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Use type-aware reference finding if we can classify the symbol
-        if let Some(ref sym) = symbol {
-            tracing::info!("Finding references for {:?} {}", sym.kind, sym.name);
-
-            let refs = if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    match sym.kind {
-                        crate::binder::BoundSymbolKind::Function => {
-                            workspace.find_function_references_typed(sym)
-                        }
-                        crate::binder::BoundSymbolKind::Type
-                        | crate::binder::BoundSymbolKind::TypeAlias => {
-                            workspace.find_type_references_typed(sym)
-                        }
-                        crate::binder::BoundSymbolKind::UnionConstructor => {
-                            workspace.find_constructor_references_typed(sym)
-                        }
-                        crate::binder::BoundSymbolKind::FieldType => {
-                            workspace.find_field_references_typed(sym, &content)
-                        }
-                        crate::binder::BoundSymbolKind::Port => {
-                            workspace.find_port_references_typed(sym)
-                        }
-                        // Local variables: scope the search to their containing block
-                        crate::binder::BoundSymbolKind::FunctionParameter
-                        | crate::binder::BoundSymbolKind::CasePattern
-                        | crate::binder::BoundSymbolKind::AnonymousFunctionParameter => {
-                            workspace.find_local_references(sym, &content)
-                        }
-                        _ => workspace.find_references(&sym.name, sym.module_name.as_deref()),
-                    }
-                } else {
-                    vec![]
-                }
-            } else {
-                vec![]
-            };
-
-            if !refs.is_empty() {
-                let locations: Vec<Location> = refs
-                    .into_iter()
-                    .map(|r| Location {
-                        uri: r.uri,
-                        range: r.range,
-                    })
-                    .collect();
-                tracing::info!("Found {} references", locations.len());
-                return Ok(Some(locations));
-            }
+        if let Some(locations) = workspace.local_references(uri, position) {
+            return Ok(Some(locations));
         }
-
-        // Fallback to text-based finding
-        let symbol_name = if let Some(doc) = self.documents.get(uri) {
-            doc.get_symbol_at_position(position).map(|s| s.name.clone())
-        } else {
-            None
-        };
-
-        let symbol_name = symbol_name.or_else(|| self.get_word_at_position(uri, position));
-
-        if let Some(name) = symbol_name {
-            tracing::info!("Finding references for (fallback): {}", name);
-
-            // Get cross-file references from workspace
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    let refs = workspace.find_references(&name, None);
-                    if !refs.is_empty() {
-                        let locations: Vec<Location> = refs
-                            .into_iter()
-                            .map(|r| Location {
-                                uri: r.uri,
-                                range: r.range,
-                            })
-                            .collect();
-                        tracing::info!("Found {} references", locations.len());
-                        return Ok(Some(locations));
-                    }
-                }
-            }
-
-            // Fallback to local references
-            if let Some(doc) = self.documents.get(uri) {
-                if let Some(symbol) = doc.symbols.iter().find(|s| s.name == name) {
-                    let mut locations: Vec<Location> = vec![Location {
-                        uri: uri.clone(),
-                        range: symbol.range,
-                    }];
-                    for range in &symbol.references {
-                        locations.push(Location {
-                            uri: uri.clone(),
-                            range: *range,
-                        });
-                    }
-                    return Ok(Some(locations));
-                }
-            }
-        }
-
-        Ok(None)
+        // Anything else by its text, such as a name of a package or the use of a local variable
+        let namesakes = word
+            .as_deref()
+            .and_then(|word| word.rsplit('.').next())
+            .map(|name| workspace.namesakes(name));
+        Ok(namesakes.filter(|places| !places.is_empty()))
     }
 
     async fn document_symbol(
@@ -1186,116 +532,6 @@ impl LanguageServer for ElmLanguageServer {
         Ok(None)
     }
 
-    async fn symbol(
-        &self,
-        params: WorkspaceSymbolParams,
-    ) -> Result<Option<Vec<SymbolInformation>>> {
-        let query = params.query.to_lowercase();
-        let mut results = Vec::new();
-
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                for (name, symbols) in &workspace.symbols {
-                    if name.to_lowercase().contains(&query) {
-                        for sym in symbols {
-                            #[allow(deprecated)]
-                            results.push(SymbolInformation {
-                                name: format!("{}.{}", sym.module_name, sym.name),
-                                kind: sym.kind,
-                                tags: None,
-                                deprecated: None,
-                                location: Location {
-                                    uri: sym.definition_uri.clone(),
-                                    range: sym.definition_range,
-                                },
-                                container_name: Some(sym.module_name.clone()),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if results.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(results))
-        }
-    }
-
-    async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        use std::collections::HashSet;
-
-        let uri = &params.text_document_position.text_document.uri;
-        let mut items = Vec::new();
-        let mut seen_labels: HashSet<String> = HashSet::new();
-        self.refuse_a_waiting_file(uri)?;
-
-        // Limit to prevent timeout on large workspaces
-        const MAX_COMPLETION_ITEMS: usize = 1000;
-
-        // Local symbols (prioritized)
-        if let Some(doc) = self.documents.get(uri) {
-            for s in doc.symbols.iter() {
-                if items.len() >= MAX_COMPLETION_ITEMS {
-                    break;
-                }
-                seen_labels.insert(s.name.clone());
-                items.push(CompletionItem {
-                    label: s.name.clone(),
-                    kind: Some(match s.kind {
-                        SymbolKind::FUNCTION => CompletionItemKind::FUNCTION,
-                        SymbolKind::CONSTANT => CompletionItemKind::CONSTANT,
-                        SymbolKind::STRUCT => CompletionItemKind::STRUCT,
-                        SymbolKind::ENUM => CompletionItemKind::ENUM,
-                        SymbolKind::ENUM_MEMBER => CompletionItemKind::ENUM_MEMBER,
-                        _ => CompletionItemKind::TEXT,
-                    }),
-                    detail: s.signature.clone(),
-                    ..Default::default()
-                });
-            }
-        }
-
-        // Workspace symbols (non-blocking to avoid timeout while workspace is indexing)
-        if let Ok(ws) = self.workspace.try_read() {
-            if let Some(workspace) = ws.as_ref() {
-                'outer: for symbols in workspace.symbols.values() {
-                    for sym in symbols {
-                        if items.len() >= MAX_COMPLETION_ITEMS {
-                            break 'outer;
-                        }
-                        // Use HashSet for O(1) duplicate check instead of O(n)
-                        if !seen_labels.contains(&sym.name) {
-                            seen_labels.insert(sym.name.clone());
-                            items.push(CompletionItem {
-                                label: sym.name.clone(),
-                                kind: Some(match sym.kind {
-                                    SymbolKind::FUNCTION => CompletionItemKind::FUNCTION,
-                                    SymbolKind::STRUCT => CompletionItemKind::STRUCT,
-                                    SymbolKind::ENUM => CompletionItemKind::ENUM,
-                                    _ => CompletionItemKind::TEXT,
-                                }),
-                                detail: sym.signature.clone(),
-                                label_details: Some(CompletionItemLabelDetails {
-                                    detail: Some(format!(" ({})", sym.module_name)),
-                                    description: None,
-                                }),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if items.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(CompletionResponse::Array(items)))
-        }
-    }
-
     async fn prepare_rename(
         &self,
         params: TextDocumentPositionParams,
@@ -1304,50 +540,10 @@ impl LanguageServer for ElmLanguageServer {
         let position = params.position;
         self.refuse_a_waiting_file(uri)?;
 
-        // First check if this is a field rename
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                if let Some((name, range)) = workspace.field_name_at_position(uri, position) {
-                    return Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
-                        range,
-                        placeholder: name,
-                    }));
-                }
-            }
-        }
-
-        // Check if this is a variant
-        if let Some((_type_name, variant_info, _, _, _)) =
-            self.get_variant_at_position(uri, position)
-        {
-            return Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
-                range: variant_info.range,
-                placeholder: variant_info.name.clone(),
-            }));
-        }
-
-        // Fall back to symbol rename
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.get_symbol_at_position(position) {
-                // Check if this is a protected Lamdera type
-                if let Ok(ws) = self.workspace.read() {
-                    if let Some(workspace) = ws.as_ref() {
-                        if workspace.is_protected_lamdera_type(&symbol.name) {
-                            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
-                                "Cannot rename '{}' - this type is required by Lamdera",
-                                symbol.name
-                            )));
-                        }
-                    }
-                }
-                return Ok(Some(PrepareRenameResponse::RangeWithPlaceholder {
-                    range: symbol.definition_range.unwrap_or(symbol.range),
-                    placeholder: symbol.name.clone(),
-                }));
-            }
-        }
-
-        Ok(None)
+        let field = self.with_workspace(|ws| Ok(ws.field_name_at_position(uri, position)));
+        Ok(field.ok().flatten().map(|(placeholder, range)| {
+            PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }
+        }))
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
@@ -1359,78 +555,22 @@ impl LanguageServer for ElmLanguageServer {
         // First check if this is a field rename. Type inference tells which
         // record each use of the field belongs to, and where it cannot be
         // sure, the rename is refused rather than guessed.
-        if let Ok(ws) = self.workspace.read() {
-            if let Some(workspace) = ws.as_ref() {
-                if let Some(plan) = workspace.rename_field_at(uri, position, &new_name) {
-                    let refs = plan.map_err(tower_lsp::jsonrpc::Error::invalid_params)?;
-                    let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
-                        std::collections::HashMap::new();
-                    for r in refs {
-                        changes.entry(r.uri).or_default().push(TextEdit {
-                            range: r.range,
-                            new_text: new_name.clone(),
-                        });
-                    }
-                    tracing::info!(
-                        "Field rename affects {} files, {} edits",
-                        changes.len(),
-                        changes.values().map(|v| v.len()).sum::<usize>()
-                    );
-                    return Ok(Some(WorkspaceEdit {
-                        changes: Some(changes),
-                        ..Default::default()
-                    }));
-                }
+        let plan = self
+            .with_workspace(|workspace| Ok(workspace.rename_field_at(uri, position, &new_name)));
+        let changes = if let Ok(Some(plan)) = plan {
+            let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+            for place in plan.map_err(Error::invalid_params)? {
+                changes
+                    .entry(place.uri)
+                    .or_default()
+                    .push(TextEdit::new(place.range, new_name.clone()));
             }
-        }
-        // Check if this is a variant rename
-        if let Some((_type_name, variant_info, _, _, _)) =
-            self.get_variant_at_position(uri, position)
-        {
-            // Validate that variant name starts with uppercase
-            if !new_name
-                .chars()
-                .next()
-                .map(|c| c.is_uppercase())
-                .unwrap_or(false)
-            {
-                return Err(tower_lsp::jsonrpc::Error::invalid_params(
-                    "Variant names must start with an uppercase letter",
-                ));
-            }
-            tracing::info!("Renaming variant {} to {}", variant_info.name, new_name);
-            return self.rename_variant_by_range(
-                uri,
-                &variant_info.name,
-                variant_info.range,
-                &new_name,
-            );
-        }
-
-        // Fall back to symbol rename
-        let symbol_name = if let Some(doc) = self.documents.get(uri) {
-            doc.get_symbol_at_position(position).map(|s| s.name.clone())
+            Some(changes)
         } else {
-            None
+            let (kind, name) = self.symbol_at(uri, position);
+            self.rename_symbol(uri, kind, &name, &new_name)?
         };
-
-        let symbol_name = symbol_name.or_else(|| self.get_word_at_position(uri, position));
-
-        if let Some(name) = symbol_name {
-            // Check if this is a protected Lamdera type
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    if workspace.is_protected_lamdera_type(&name) {
-                        tracing::info!("Blocked rename of protected Lamdera type: {}", name);
-                        return Ok(None);
-                    }
-                }
-            }
-
-            return self.rename_symbol_by_name(uri, &name, &new_name);
-        }
-
-        Ok(None)
+        Ok(changes.map(WorkspaceEdit::new))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -1439,46 +579,24 @@ impl LanguageServer for ElmLanguageServer {
         let mut actions = Vec::new();
         self.refuse_a_waiting_file(uri)?;
 
-        // Get word at start of range
-        if let Some(word) = self.get_word_at_position(uri, range.start) {
-            // Check if it's an undefined symbol that could be imported
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    let symbols = workspace.get_symbols(&word);
-                    for sym in symbols {
-                        // Create "Add import" action
-                        let import_line =
-                            format!("import {} exposing ({})\n", sym.module_name, sym.name);
-
-                        let edit = TextEdit {
-                            range: Range {
-                                start: Position {
-                                    line: 2,
-                                    character: 0,
-                                }, // After module declaration
-                                end: Position {
-                                    line: 2,
-                                    character: 0,
-                                },
-                            },
-                            new_text: import_line,
-                        };
-
-                        let mut changes = std::collections::HashMap::new();
-                        changes.insert(uri.clone(), vec![edit]);
-
-                        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                            title: format!("Import {} from {}", sym.name, sym.module_name),
-                            kind: Some(CodeActionKind::QUICKFIX),
-                            edit: Some(WorkspaceEdit {
-                                changes: Some(changes),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }));
-                    }
-                }
-            }
+        // An import for each symbol that the word at the start of the range can mean
+        let word = self.word_at(uri, range.start, true).unwrap_or_default();
+        let symbols = self.with_workspace(|workspace| Ok(workspace.get_symbols(&word)));
+        for sym in symbols.unwrap_or_default() {
+            // Below the module declaration
+            let edit = TextEdit::new(
+                Range::new(Position::new(2, 0), Position::new(2, 0)),
+                format!("import {} exposing ({})\n", sym.module_name, sym.name),
+            );
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: format!("Import {} from {}", sym.name, sym.module_name),
+                kind: Some(CodeActionKind::QUICKFIX),
+                edit: Some(WorkspaceEdit::new(HashMap::from([(
+                    uri.clone(),
+                    vec![edit],
+                )]))),
+                ..Default::default()
+            }));
         }
 
         // Check if cursor is on a function that could be exposed
@@ -1532,127 +650,47 @@ impl LanguageServer for ElmLanguageServer {
                 // Expected arguments: [source_uri, function_name, target_uri]. The
                 // reply has "plan", what the move changes beyond the lines of the
                 // function, or "refusal", why it cannot be made right.
-                let argument = |at: usize| -> Result<String> {
-                    params
-                        .arguments
-                        .get(at)
-                        .cloned()
-                        .map(serde_json::from_value)
-                        .transpose()
-                        .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?
-                        .ok_or_else(|| {
-                            tower_lsp::jsonrpc::Error::invalid_params(
-                                "Expected 3 arguments: source_uri, function_name, target_uri",
-                            )
-                        })
+                let path_at = |at: usize| {
+                    let uri: Url = argument(&params, at)?;
+                    uri.to_file_path()
+                        .map_err(|_| Error::invalid_params(format!("{} is no file", uri)))
                 };
-                let path_of = |uri: String| {
-                    Url::parse(&uri)
-                        .ok()
-                        .and_then(|uri| uri.to_file_path().ok())
-                        .ok_or_else(|| {
-                            tower_lsp::jsonrpc::Error::invalid_params(format!(
-                                "Invalid URI: {}",
-                                uri
-                            ))
-                        })
-                };
-                let source_path = path_of(argument(0)?)?;
-                let function_name = argument(1)?;
-                let target_path = path_of(argument(2)?)?;
-
-                let planned = match self.workspace.read() {
-                    Ok(ws) => match ws.as_ref() {
-                        Some(workspace) => {
-                            workspace.plan_move(&source_path, &function_name, &target_path)
-                        }
-                        None => Err(anyhow::anyhow!("Workspace not initialized")),
-                    },
-                    Err(_) => Err(anyhow::anyhow!("Could not acquire workspace lock")),
-                };
+                let (source, target) = (path_at(0)?, path_at(2)?);
+                let function_name: String = argument(&params, 1)?;
+                let planned =
+                    self.with_workspace(|ws| ws.plan_move(&source, &function_name, &target));
                 Ok(Some(match planned {
-                    Ok(Ok(plan)) => serde_json::json!({ "plan": plan }),
-                    Ok(Err(refusal)) => serde_json::json!({ "refusal": refusal }),
-                    Err(e) => serde_json::json!({ "error": e.to_string() }),
+                    Ok(Ok(plan)) => json!({ "plan": plan }),
+                    Ok(Err(refusal)) => json!({ "refusal": refusal }),
+                    Err(e) => json!({ "error": e.to_string() }),
                 }))
             }
             CMD_GET_DIAGNOSTICS => {
                 // Expected arguments: [file_uri]
-                if params.arguments.is_empty() {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 1 argument: file_uri"
-                    })));
-                }
-
-                let file_uri: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&file_uri).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                tracing::info!("Getting diagnostics for {}", uri);
-
-                let report = self
-                    .diagnostics_provider
-                    .read()
-                    .map_err(|_| {
-                        NoVerdict::Other("The diagnostics provider is unavailable".to_string())
-                    })
-                    .and_then(|provider| provider.get_diagnostics(&uri));
-                let report = match report {
-                    Ok(report) => report,
+                let uri: Url = argument(&params, 0)?;
+                let root = self.root.read().ok().and_then(|root| root.clone());
+                let report = root
+                    .ok_or_else(|| NoVerdict::Other(format!("No elm.json found for {}", uri)))
+                    .and_then(|root| get_diagnostics(&root, &uri));
+                Ok(Some(match report {
+                    Ok(report) => json!({
+                        "uri": uri,
+                        "diagnostics": report.diagnostics,
+                        "elsewhere": report.elsewhere
+                    }),
                     // No verdict from the compiler. The caller must not take that for a clean build.
-                    Err(no_verdict) => {
-                        return Ok(Some(serde_json::json!({
-                            "error": no_verdict.to_string(),
-                            "noCompiler": no_verdict == NoVerdict::NoCompiler
-                        })))
-                    }
-                };
-
-                // Convert diagnostics to JSON-serializable format
-                let diagnostics_json: Vec<serde_json::Value> = report.diagnostics.iter().map(|d| {
-                    serde_json::json!({
-                        "range": {
-                            "start": { "line": d.range.start.line, "character": d.range.start.character },
-                            "end": { "line": d.range.end.line, "character": d.range.end.character }
-                        },
-                        "severity": match d.severity {
-                            Some(DiagnosticSeverity::ERROR) => 1,
-                            Some(DiagnosticSeverity::WARNING) => 2,
-                            Some(DiagnosticSeverity::INFORMATION) => 3,
-                            Some(DiagnosticSeverity::HINT) => 4,
-                            _ => 1
-                        },
-                        "message": d.message,
-                        "source": d.source
-                    })
-                }).collect();
-
-                let elsewhere_json: Vec<serde_json::Value> = report
-                    .elsewhere
-                    .iter()
-                    .map(
-                        |p| serde_json::json!({ "path": p.path, "line": p.line, "title": p.title }),
-                    )
-                    .collect();
-
-                Ok(Some(serde_json::json!({
-                    "uri": file_uri,
-                    "diagnostics": diagnostics_json,
-                    "elsewhere": elsewhere_json
-                })))
+                    Err(no_verdict) => json!({
+                        "error": no_verdict.to_string(),
+                        "noCompiler": no_verdict == NoVerdict::NoCompiler
+                    }),
+                }))
             }
             CMD_SYNC_WITH_DISK => {
                 // No arguments. Brings the index in step with the project on
                 // disk, which an agent edits with its own tools between calls.
                 // The reply has "synced": true, or false with the reason in "error".
-                let not_synced = |reason: String| {
-                    Ok(Some(
-                        serde_json::json!({ "synced": false, "error": reason }),
-                    ))
-                };
+                let not_synced =
+                    |reason: String| Ok(Some(json!({ "synced": false, "error": reason })));
                 let Some(root) = self.root.read().ok().and_then(|root| root.clone()) else {
                     return not_synced(
                         "The language server was started without a project directory".to_string(),
@@ -1697,9 +735,7 @@ impl LanguageServer for ElmLanguageServer {
                         self.documents.clear();
                         return match incomplete {
                             Some(problem) => not_synced(problem),
-                            None => Ok(Some(
-                                serde_json::json!({ "synced": true, "reindexed": true }),
-                            )),
+                            None => Ok(Some(json!({ "synced": true, "reindexed": true }))),
                         };
                     }
 
@@ -1718,16 +754,12 @@ impl LanguageServer for ElmLanguageServer {
                 for path in &changes.changed {
                     let read = std::fs::read_to_string(path);
                     if let (Ok(uri), Ok(text)) = (Url::from_file_path(path), &read) {
-                        self.on_change(uri, text.clone(), 0);
+                        self.on_change(uri, text.clone());
                     }
-                    if let Ok(mut ws) = self.workspace.write() {
-                        if let Some(workspace) = ws.as_mut() {
-                            match read {
-                                Ok(_) => workspace.mark_read(path),
-                                Err(e) => workspace.mark_unreadable(path, e.to_string()),
-                            }
-                        }
-                    }
+                    self.update_workspace(|workspace| match read {
+                        Ok(_) => workspace.mark_read(path),
+                        Err(e) => workspace.mark_unreadable(path, e.to_string()),
+                    });
                 }
 
                 // A file the index could not read is a file a refactoring would pass over
@@ -1737,7 +769,7 @@ impl LanguageServer for ElmLanguageServer {
                 });
                 match incomplete {
                     Some(problem) => not_synced(problem),
-                    None => Ok(Some(serde_json::json!({
+                    None => Ok(Some(json!({
                         "synced": true,
                         "changed": changes.changed.len(),
                         "deleted": changes.deleted.len()
@@ -1746,1160 +778,309 @@ impl LanguageServer for ElmLanguageServer {
             }
             CMD_PREPARE_REMOVE_VARIANT => {
                 // Expected arguments: [uri, line, character]
-                if params.arguments.len() != 3 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3 arguments: uri, line, character"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let position = Position { line, character };
-
-                if let Some((type_name, variant, idx, total, all_variants)) =
-                    self.get_variant_at_position(&uri, position)
-                {
-                    // The preview lists what the removal would change, and why it would change nothing
-                    let planned = match self.workspace.read() {
-                        Ok(ws) => match ws.as_ref() {
-                            Some(workspace) => {
-                                workspace.plan_variant_removal(&uri, &type_name, &variant.name)
-                            }
-                            None => Err(anyhow::anyhow!("Workspace not initialized")),
-                        },
-                        Err(_) => Err(anyhow::anyhow!("Could not acquire workspace lock")),
-                    };
-                    let planned = match planned {
-                        Ok(planned) => planned,
-                        Err(e) => {
-                            return Ok(Some(serde_json::json!({
-                                "success": false,
-                                "message": e.to_string()
-                            })))
-                        }
-                    };
-                    let (can_remove, reason, blocking_usages, pattern_usages, redundant_usages) =
-                        match planned {
-                            Ok(removal) => (
-                                total > 1,
-                                None,
-                                removal.replaced,
-                                removal.removed,
-                                removal.redundant,
-                            ),
-                            Err(reason) => {
-                                (false, Some(reason), Vec::new(), Vec::new(), Vec::new())
-                            }
-                        };
-                    let blocking_count = blocking_usages.len();
-                    let pattern_count = pattern_usages.len();
-
-                    // Other variants (excluding the one being removed)
-                    let other_variants: Vec<&String> = all_variants
-                        .iter()
-                        .filter(|v| *v != &variant.name)
-                        .collect();
-
-                    Ok(Some(serde_json::json!({
-                        "success": true,
-                        "typeName": type_name,
-                        "variantName": variant.name,
-                        "variantIndex": idx,
-                        "totalVariants": total,
-                        "otherVariants": other_variants,
-                        "blockingCount": blocking_count,
-                        "patternCount": pattern_count,
-                        "canRemove": can_remove,
-                        "reason": reason,
-                        "blockingUsages": blocking_usages,
-                        "patternUsages": pattern_usages,
-                        "redundantUsages": redundant_usages,
-                        "range": {
-                            "start": { "line": variant.range.start.line, "character": variant.range.start.character },
-                            "end": { "line": variant.range.end.line, "character": variant.range.end.character }
-                        }
-                    })))
-                } else {
-                    Ok(Some(serde_json::json!({
+                let uri: Url = argument(&params, 0)?;
+                let Some((symbol, index)) = self.variant_at(&uri, position_of(&params)?) else {
+                    return Ok(Some(json!({
                         "success": false,
                         "message": "No variant found at this position"
-                    })))
-                }
+                    })));
+                };
+                let variant = &symbol.variants[index];
+                let total = symbol.variants.len();
+                // The preview lists what the removal would change, and why it would change nothing
+                let planned = self.with_workspace(|workspace| {
+                    workspace.plan_variant_removal(&uri, &symbol.name, &variant.name)
+                });
+                let (can_remove, reason, blocking_usages, pattern_usages, redundant_usages) =
+                    match planned {
+                        Ok(Ok(removal)) => (
+                            total > 1,
+                            None,
+                            removal.replaced,
+                            removal.removed,
+                            removal.redundant,
+                        ),
+                        Ok(Err(reason)) => {
+                            (false, Some(reason), Vec::new(), Vec::new(), Vec::new())
+                        }
+                        Err(e) => {
+                            return Ok(Some(json!({ "success": false, "message": e.to_string() })))
+                        }
+                    };
+                Ok(Some(json!({
+                    "success": true,
+                    "typeName": symbol.name,
+                    "variantName": variant.name,
+                    "variantIndex": index,
+                    "totalVariants": total,
+                    "otherVariants": other_variants(&symbol, index),
+                    "blockingCount": blocking_usages.len(),
+                    "patternCount": pattern_usages.len(),
+                    "canRemove": can_remove,
+                    "reason": reason,
+                    "blockingUsages": blocking_usages,
+                    "patternUsages": pattern_usages,
+                    "redundantUsages": redundant_usages,
+                    "range": variant.range
+                })))
             }
             CMD_REMOVE_VARIANT => {
                 // Expected arguments: [uri, line, character]
-                if params.arguments.len() != 3 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3 arguments: uri, line, character"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let position = Position { line, character };
-
-                if let Some((type_name, variant, idx, total, all_variants)) =
-                    self.get_variant_at_position(&uri, position)
-                {
-                    // Other variants (excluding the one being removed)
-                    let other_variants: Vec<&String> = all_variants
-                        .iter()
-                        .filter(|v| *v != &variant.name)
-                        .collect();
-
-                    // Execute removal
-                    let remove_result = {
-                        if let Ok(ws) = self.workspace.read() {
-                            if let Some(workspace) = ws.as_ref() {
-                                workspace.remove_variant(
-                                    &uri,
-                                    &type_name,
-                                    &variant.name,
-                                    idx,
-                                    total,
-                                )
-                            } else {
-                                Err(anyhow::anyhow!("Workspace not initialized"))
-                            }
-                        } else {
-                            Err(anyhow::anyhow!("Could not acquire workspace lock"))
-                        }
-                    };
-
-                    match remove_result {
-                        Ok(result) => {
-                            if result.success {
-                                // Return the changes for the caller to apply
-                                // (instead of trying to apply via workspace/applyEdit which may not be supported)
-                                let changes_json = if let Some(ref changes) = result.changes {
-                                    let mut changes_map = serde_json::Map::new();
-                                    for (uri, edits) in changes {
-                                        let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                            serde_json::json!({
-                                                "range": {
-                                                    "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                    "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                                },
-                                                "newText": edit.new_text
-                                            })
-                                        }).collect();
-                                        changes_map
-                                            .insert(uri.to_string(), serde_json::json!(edits_json));
-                                    }
-                                    Some(serde_json::Value::Object(changes_map))
-                                } else {
-                                    None
-                                };
-
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "message": result.message,
-                                    "typeName": type_name,
-                                    "variantName": variant.name,
-                                    "changes": changes_json
-                                })))
-                            } else {
-                                Ok(Some(serde_json::json!({
-                                    "success": false,
-                                    "message": result.message,
-                                    "typeName": type_name,
-                                    "variantName": variant.name,
-                                    "otherVariants": other_variants,
-                                    "blockingUsages": result.blocking_usages
-                                })))
-                            }
-                        }
-                        Err(e) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "message": e.to_string()
-                        }))),
-                    }
-                } else {
-                    Ok(Some(serde_json::json!({
+                let uri: Url = argument(&params, 0)?;
+                let Some((symbol, index)) = self.variant_at(&uri, position_of(&params)?) else {
+                    return Ok(Some(json!({
                         "success": false,
                         "message": "No variant found at this position"
-                    })))
-                }
-            }
-            CMD_RENAME_FILE => {
-                // Expected arguments: [file_uri, new_name]
-                // new_name is just the filename without path, e.g. "NewName.elm"
-                if params.arguments.len() != 2 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 2 arguments: file_uri, new_name"
                     })));
-                }
-
-                let file_uri: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_name: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&file_uri).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                tracing::info!("Renaming file {} to {}", file_uri, new_name);
-
-                let rename_result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.rename_file(&uri, &new_name)
-                        } else {
-                            Err(anyhow::anyhow!("Workspace not initialized"))
-                        }
-                    } else {
-                        Err(anyhow::anyhow!("Could not acquire workspace lock"))
-                    }
                 };
-
-                match rename_result {
-                    Ok(result) => {
-                        // Convert changes to JSON
-                        let changes_json = {
-                            let mut changes_map = serde_json::Map::new();
-                            for (uri, edits) in &result.changes {
-                                let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                    serde_json::json!({
-                                        "range": {
-                                            "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                            "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                        },
-                                        "newText": edit.new_text
-                                    })
-                                }).collect();
-                                changes_map.insert(uri.to_string(), serde_json::json!(edits_json));
-                            }
-                            serde_json::Value::Object(changes_map)
-                        };
-
-                        Ok(Some(serde_json::json!({
-                            "success": true,
-                            "oldModuleName": result.old_module_name,
-                            "newModuleName": result.new_module_name,
-                            "oldPath": result.old_path,
-                            "newPath": result.new_path,
-                            "filesUpdated": result.files_updated,
-                            "changes": changes_json
-                        })))
-                    }
-                    Err(e) => Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": e.to_string()
-                    }))),
-                }
+                let name = &symbol.variants[index].name;
+                let removed = self.with_workspace(|workspace| {
+                    workspace.remove_variant(&uri, &symbol.name, name, index, symbol.variants.len())
+                });
+                Ok(Some(match removed {
+                    // The caller applies the changes
+                    Ok(result) => json!({
+                        "success": result.success,
+                        "message": result.message,
+                        "typeName": symbol.name,
+                        "variantName": name,
+                        "otherVariants": other_variants(&symbol, index),
+                        "changes": result.changes
+                    }),
+                    Err(e) => json!({ "success": false, "message": e.to_string() }),
+                }))
             }
-            CMD_MOVE_FILE => {
-                // Expected arguments: [file_uri, target_path]
-                // target_path is the full path where the file should be moved, e.g. "src/Utils/Helper.elm"
-                if params.arguments.len() != 2 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 2 arguments: file_uri, target_path"
-                    })));
-                }
-
-                let file_uri: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let target_path: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&file_uri).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                tracing::info!("Moving file {} to {}", file_uri, target_path);
-
-                let move_result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.move_file(&uri, &target_path)
-                        } else {
-                            Err(anyhow::anyhow!("Workspace not initialized"))
-                        }
+            CMD_RENAME_FILE | CMD_MOVE_FILE => {
+                // Expected arguments: [file_uri, target]. The target of a rename is
+                // a filename without a path, as "NewName.elm", and that of a move is
+                // where the file goes, as "src/Utils/Helper.elm".
+                let uri: Url = argument(&params, 0)?;
+                let target: String = argument(&params, 1)?;
+                let relocated = self.with_workspace(|workspace| {
+                    if params.command == CMD_RENAME_FILE {
+                        workspace.rename_file(&uri, &target)
                     } else {
-                        Err(anyhow::anyhow!("Could not acquire workspace lock"))
+                        workspace.move_file(&uri, &target)
                     }
+                });
+                Ok(Some(match relocated {
+                    Ok(result) => json!({
+                        "success": true,
+                        "oldModuleName": result.old_module_name,
+                        "newModuleName": result.new_module_name,
+                        "oldPath": result.old_path,
+                        "newPath": result.new_path,
+                        "filesUpdated": result.files_updated,
+                        "changes": result.changes
+                    }),
+                    Err(e) => json!({ "success": false, "error": e.to_string() }),
+                }))
+            }
+            CMD_RENAME_VARIANT | CMD_RENAME_TYPE | CMD_RENAME_FUNCTION => {
+                // Expected arguments: [uri, line, character, newName]
+                let uri: Url = argument(&params, 0)?;
+                let position = position_of(&params)?;
+                let new_name: String = argument(&params, 3)?;
+                let wanted = match params.command.as_str() {
+                    CMD_RENAME_VARIANT => "variant",
+                    CMD_RENAME_TYPE => "type",
+                    _ => "function",
                 };
-
-                match move_result {
-                    Ok(result) => {
-                        // Convert changes to JSON
-                        let changes_json = {
-                            let mut changes_map = serde_json::Map::new();
-                            for (uri, edits) in &result.changes {
-                                let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                    serde_json::json!({
-                                        "range": {
-                                            "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                            "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                        },
-                                        "newText": edit.new_text
-                                    })
-                                }).collect();
-                                changes_map.insert(uri.to_string(), serde_json::json!(edits_json));
-                            }
-                            serde_json::Value::Object(changes_map)
-                        };
-
-                        Ok(Some(serde_json::json!({
+                let (kind, old_name) = self.symbol_at(&uri, position);
+                if kind != wanted {
+                    return Ok(Some(json!({
+                        "success": false,
+                        "error": format!(
+                            "Position is not on a {}. Found '{}' instead. Use elm_rename_{} for this symbol.",
+                            wanted,
+                            kind,
+                            if kind == "unknown" { "..." } else { kind }
+                        )
+                    })));
+                }
+                Ok(Some(
+                    match self.rename_symbol(&uri, kind, &old_name, &new_name) {
+                        Ok(Some(changes)) => json!({
                             "success": true,
-                            "oldModuleName": result.old_module_name,
-                            "newModuleName": result.new_module_name,
-                            "oldPath": result.old_path,
-                            "newPath": result.new_path,
-                            "filesUpdated": result.files_updated,
-                            "changes": changes_json
-                        })))
-                    }
-                    Err(e) => Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": e.to_string()
-                    }))),
-                }
-            }
-            CMD_RENAME_VARIANT => {
-                // Expected arguments: [uri, line, character, newName]
-                if params.arguments.len() != 4 {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Expected 4 arguments: uri, line, character, newName"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_name: String = serde_json::from_value(params.arguments[3].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                // Validate that variant name starts with uppercase
-                if !new_name
-                    .chars()
-                    .next()
-                    .map(|c| c.is_uppercase())
-                    .unwrap_or(false)
-                {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Variant names must start with an uppercase letter"
-                    })));
-                }
-
-                let position = Position { line, character };
-
-                // First, verify this is a variant
-                if let Some((type_name, variant, _idx, _total, _all_variants)) =
-                    self.get_variant_at_position(&uri, position)
-                {
-                    // This IS a variant - proceed with rename using the variant's definition range
-                    let old_name = variant.name.clone();
-                    let variant_range = variant.range;
-
-                    // Use rename_variant_by_range with the variant's definition range directly
-                    match self.rename_variant_by_range(&uri, &old_name, variant_range, &new_name) {
-                        Ok(Some(edit)) => {
-                            // Convert WorkspaceEdit to JSON
-                            if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "typeName": type_name,
-                                    "symbolKind": "variant",
-                                    "changes": serde_json::Value::Object(changes_json)
-                                })))
-                            } else {
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "typeName": type_name,
-                                    "symbolKind": "variant",
-                                    "message": "No changes needed"
-                                })))
-                            }
-                        }
-                        Ok(None) => Ok(Some(serde_json::json!({
+                            "oldName": old_name,
+                            "newName": new_name,
+                            "typeName": self.variant_at(&uri, position).map(|(symbol, _)| symbol.name),
+                            "changes": changes
+                        }),
+                        Ok(None) => json!({
                             "success": false,
-                            "error": "Rename not possible for this variant"
-                        }))),
-                        Err(e) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "error": e.message
-                        }))),
-                    }
-                } else {
-                    // Not a variant - detect what it actually is and return error
-                    let actual_kind = if let Some(doc) = self.documents.get(&uri) {
-                        self.get_symbol_kind_at_position(&uri, position, &doc.text)
-                    } else {
-                        "unknown"
-                    };
-
-                    Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": format!(
-                            "Position is not on a variant. Found '{}' instead. Use elm_rename_{} for this symbol.",
-                            actual_kind,
-                            if actual_kind == "unknown" { "..." } else { actual_kind }
-                        ),
-                        "actualKind": actual_kind
-                    })))
-                }
-            }
-            CMD_RENAME_TYPE => {
-                // Expected arguments: [uri, line, character, newName]
-                if params.arguments.len() != 4 {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Expected 4 arguments: uri, line, character, newName"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_name: String = serde_json::from_value(params.arguments[3].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let position = Position { line, character };
-
-                // First, verify this is a type (custom type or type alias)
-                if let Some((type_name, _def_range)) = self.get_type_at_position(&uri, position) {
-                    // Check for protected Lamdera types
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            if workspace.is_protected_lamdera_type(&type_name) {
-                                return Ok(Some(serde_json::json!({
-                                    "success": false,
-                                    "error": format!("Cannot rename {} in a Lamdera project - this type is required by Lamdera", type_name)
-                                })));
-                            }
-                        }
-                    }
-
-                    let old_name = type_name.clone();
-
-                    // Use rename_symbol_by_name with the type name directly
-                    match self.rename_symbol_by_name(&uri, &old_name, &new_name) {
-                        Ok(Some(edit)) => {
-                            if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "symbolKind": "type",
-                                    "changes": serde_json::Value::Object(changes_json)
-                                })))
-                            } else {
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "symbolKind": "type",
-                                    "message": "No changes needed"
-                                })))
-                            }
-                        }
-                        Ok(None) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "error": "Rename not possible for this type"
-                        }))),
-                        Err(e) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "error": e.message
-                        }))),
-                    }
-                } else {
-                    // Not a type - detect what it actually is and return error
-                    let actual_kind = if let Some(doc) = self.documents.get(&uri) {
-                        self.get_symbol_kind_at_position(&uri, position, &doc.text)
-                    } else {
-                        "unknown"
-                    };
-
-                    Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": format!(
-                            "Position is not on a type. Found '{}' instead. Use elm_rename_{} for this symbol.",
-                            actual_kind,
-                            if actual_kind == "unknown" { "..." } else { actual_kind }
-                        ),
-                        "actualKind": actual_kind
-                    })))
-                }
-            }
-            CMD_RENAME_FUNCTION => {
-                // Expected arguments: [uri, line, character, newName]
-                if params.arguments.len() != 4 {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Expected 4 arguments: uri, line, character, newName"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_name: String = serde_json::from_value(params.arguments[3].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let position = Position { line, character };
-
-                // First, verify this is a function
-                if let Some((func_name, _def_range)) = self.get_function_at_position(&uri, position)
-                {
-                    let old_name = func_name.clone();
-
-                    // Use rename_symbol_by_name with the function name directly
-                    // (shadowing check is done inside rename_symbol_by_name)
-                    match self.rename_symbol_by_name(&uri, &old_name, &new_name) {
-                        Ok(Some(edit)) => {
-                            if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "symbolKind": "function",
-                                    "changes": serde_json::Value::Object(changes_json)
-                                })))
-                            } else {
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "oldName": old_name,
-                                    "newName": new_name,
-                                    "symbolKind": "function",
-                                    "message": "No changes needed"
-                                })))
-                            }
-                        }
-                        Ok(None) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "error": "Rename not possible for this function"
-                        }))),
-                        Err(e) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "error": e.message
-                        }))),
-                    }
-                } else {
-                    // Not a function - detect what it actually is and return error
-                    let actual_kind = if let Some(doc) = self.documents.get(&uri) {
-                        self.get_symbol_kind_at_position(&uri, position, &doc.text)
-                    } else {
-                        "unknown"
-                    };
-
-                    Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": format!(
-                            "Position is not on a function. Found '{}' instead. Use elm_rename_{} for this symbol.",
-                            actual_kind,
-                            if actual_kind == "unknown" { "..." } else { actual_kind }
-                        ),
-                        "actualKind": actual_kind
-                    })))
-                }
+                            "error": format!("Rename not possible for this {}", kind)
+                        }),
+                        Err(e) => json!({ "success": false, "error": e.message }),
+                    },
+                ))
             }
             CMD_NOTIFY_FILE_RENAMED => {
                 // Expected arguments: [old_path, new_path]
                 // Updates workspace index after file rename/move
-                if params.arguments.len() != 2 {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Expected 2 arguments: old_path, new_path"
-                    })));
-                }
-
-                let old_path: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_path: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                tracing::info!("Notifying file renamed: {} -> {}", old_path, new_path);
-
-                let result = {
-                    if let Ok(mut ws) = self.workspace.write() {
-                        if let Some(workspace) = ws.as_mut() {
-                            workspace.notify_file_renamed(
-                                std::path::Path::new(&old_path),
-                                std::path::Path::new(&new_path),
-                            )
-                        } else {
-                            Err(anyhow::anyhow!("Workspace not initialized"))
-                        }
-                    } else {
-                        Err(anyhow::anyhow!("Could not acquire workspace lock"))
-                    }
-                };
-
-                match result {
-                    Ok(()) => Ok(Some(serde_json::json!({
-                        "success": true,
-                        "message": format!("Updated index: {} -> {}", old_path, new_path)
-                    }))),
-                    Err(e) => Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": e.to_string()
-                    }))),
-                }
+                let old_path: PathBuf = argument(&params, 0)?;
+                let new_path: PathBuf = argument(&params, 1)?;
+                let notified = self
+                    .update_workspace(|ws| ws.notify_file_renamed(&old_path, &new_path))
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("Workspace not initialized")));
+                Ok(Some(match notified {
+                    Ok(()) => json!({ "success": true }),
+                    Err(e) => json!({ "success": false, "error": e.to_string() }),
+                }))
             }
             CMD_GENERATE_ERD => {
                 // Expected arguments: [file_uri, type_name]
-                if params.arguments.len() != 2 {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": "Expected 2 arguments: file_uri, type_name"
-                    })));
-                }
-
-                let file_uri: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let type_name: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&file_uri).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                tracing::info!("Generating ERD for type {} in {}", type_name, uri);
-
-                let erd_result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.generate_erd(&type_name, &uri)
-                        } else {
-                            Err("Workspace not initialized".to_string())
-                        }
-                    } else {
-                        Err("Could not acquire workspace lock".to_string())
-                    }
-                };
-
-                match erd_result {
-                    Ok(result) => {
-                        let mermaid = result.to_mermaid();
-                        Ok(Some(serde_json::json!({
-                            "success": true,
-                            "mermaid": mermaid,
-                            "entities": result.entities.len(),
-                            "relationships": result.relationships.len(),
-                            "warnings": result.warnings
-                        })))
-                    }
-                    Err(e) => Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": e
-                    }))),
-                }
-            }
-            CMD_PREPARE_REMOVE_FIELD => {
-                // Expected arguments: [uri, line, character]
-                if params.arguments.len() != 3 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3 arguments: uri, line, character"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.prepare_remove_field(&uri, line, character)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                if let Some(Err(reason)) = result {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": reason
-                    })));
-                }
-                if let Some(Ok((type_name, field_name, all_fields, usages))) = result {
-                    let other_fields: Vec<&String> =
-                        all_fields.iter().filter(|f| *f != &field_name).collect();
-
-                    let can_remove = all_fields.len() > 1;
-
-                    // Group usages by type
-                    let definition_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::Definition)
-                        .count();
-                    let field_access_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::FieldAccess)
-                        .count();
-                    let field_accessor_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::FieldAccessor)
-                        .count();
-                    let record_pattern_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordPattern)
-                        .count();
-                    let record_literal_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordLiteral)
-                        .count();
-                    let record_update_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordUpdate)
-                        .count();
-                    let pattern_variable_count = usages
-                        .iter()
-                        .filter(|u| {
-                            u.usage_type == crate::workspace::FieldUsageType::PatternVariable
-                        })
-                        .count();
-
-                    Ok(Some(serde_json::json!({
+                let uri: Url = argument(&params, 0)?;
+                let type_name: String = argument(&params, 1)?;
+                let drawn = self.with_workspace(|workspace| {
+                    workspace
+                        .generate_erd(&type_name, &uri)
+                        .map_err(anyhow::Error::msg)
+                });
+                Ok(Some(match drawn {
+                    Ok(erd) => json!({
                         "success": true,
+                        "mermaid": erd.to_mermaid(),
+                        "entities": erd.entities.len(),
+                        "relationships": erd.relationships.len(),
+                        "warnings": erd.warnings
+                    }),
+                    Err(e) => json!({ "success": false, "error": e.to_string() }),
+                }))
+            }
+            CMD_PREPARE_REMOVE_FIELD | CMD_REMOVE_FIELD => {
+                // Expected arguments: [uri, line, character]
+                let uri: Url = argument(&params, 0)?;
+                let position = position_of(&params)?;
+                let prepared = self.with_workspace(|workspace| {
+                    workspace
+                        .prepare_remove_field(&uri, position.line, position.character)
+                        .unwrap_or_else(|| {
+                            Err(format!("No field found at line {}", position.line + 1))
+                        })
+                        .map_err(anyhow::Error::msg)
+                });
+                let (type_name, field_name, all_fields, usages) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(e) => return Ok(Some(json!({ "success": false, "error": e.to_string() }))),
+                };
+                let other_fields: Vec<&String> =
+                    all_fields.iter().filter(|f| *f != &field_name).collect();
+
+                if params.command == CMD_REMOVE_FIELD {
+                    let removed =
+                        Workspace::remove_field(&type_name, &field_name, all_fields.len(), &usages);
+                    let mut reply = json!({
+                        "success": removed.is_ok(),
                         "typeName": type_name,
                         "fieldName": field_name,
-                        "totalFields": all_fields.len(),
-                        "otherFields": other_fields,
-                        "canRemove": can_remove,
-                        "usages": usages,
-                        "definitionCount": definition_count,
-                        "fieldAccessCount": field_access_count,
-                        "fieldAccessorCount": field_accessor_count,
-                        "recordPatternCount": record_pattern_count,
-                        "recordLiteralCount": record_literal_count,
-                        "recordUpdateCount": record_update_count,
-                        "patternVariableCount": pattern_variable_count,
-                        "totalUsages": usages.len()
-                    })))
-                } else {
-                    Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": format!("No field found at line {}", line + 1)
-                    })))
-                }
-            }
-            CMD_REMOVE_FIELD => {
-                // Expected arguments: [uri, line, character]
-                if params.arguments.len() != 3 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3 arguments: uri, line, character"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let line: u32 = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let character: u32 = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                // First get the field info
-                let field_info = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.prepare_remove_field(&uri, line, character)
-                        } else {
-                            None
+                        "otherFields": other_fields
+                    });
+                    match removed {
+                        Ok((message, changes)) => {
+                            reply["message"] = message.into();
+                            reply["changes"] = json!(changes);
                         }
-                    } else {
-                        None
+                        Err(reason) => reply["error"] = reason.into(),
                     }
-                };
-
-                if let Some(Err(reason)) = field_info {
-                    return Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": reason
-                    })));
+                    return Ok(Some(reply));
                 }
-                if let Some(Ok((type_name, field_name, all_fields, usages))) = field_info {
-                    let other_fields: Vec<&String> =
-                        all_fields.iter().filter(|f| *f != &field_name).collect();
 
-                    // The edits of the uses that the inference found
-                    let remove_result = {
-                        if let Ok(ws) = self.workspace.read() {
-                            if let Some(workspace) = ws.as_ref() {
-                                Ok(workspace.remove_field(
-                                    &type_name,
-                                    &field_name,
-                                    all_fields.len(),
-                                    &usages,
-                                ))
-                            } else {
-                                Err(anyhow::anyhow!("Workspace not initialized"))
-                            }
-                        } else {
-                            Err(anyhow::anyhow!("Could not acquire workspace lock"))
-                        }
-                    };
-
-                    match remove_result {
-                        Ok(result) => {
-                            if result.success {
-                                // Return the changes for the caller to apply
-                                let changes_json = if let Some(ref changes) = result.changes {
-                                    let mut changes_map = serde_json::Map::new();
-                                    for (uri, edits) in changes {
-                                        let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                            serde_json::json!({
-                                                "range": {
-                                                    "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                    "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                                },
-                                                "newText": edit.new_text
-                                            })
-                                        }).collect();
-                                        changes_map
-                                            .insert(uri.to_string(), serde_json::json!(edits_json));
-                                    }
-                                    Some(serde_json::Value::Object(changes_map))
-                                } else {
-                                    None
-                                };
-
-                                Ok(Some(serde_json::json!({
-                                    "success": true,
-                                    "typeName": type_name,
-                                    "fieldName": field_name,
-                                    "otherFields": other_fields,
-                                    "message": result.message,
-                                    "changes": changes_json
-                                })))
-                            } else {
-                                Ok(Some(serde_json::json!({
-                                    "success": false,
-                                    "typeName": type_name,
-                                    "fieldName": field_name,
-                                    "otherFields": other_fields,
-                                    "error": result.message
-                                })))
-                            }
-                        }
-                        Err(e) => Ok(Some(serde_json::json!({
-                            "success": false,
-                            "typeName": type_name,
-                            "fieldName": field_name,
-                            "otherFields": other_fields,
-                            "error": e.to_string()
-                        }))),
-                    }
-                } else {
-                    Ok(Some(serde_json::json!({
-                        "success": false,
-                        "error": format!("No field found at line {}", line + 1)
-                    })))
-                }
+                let count =
+                    |usage_type| usages.iter().filter(|u| u.usage_type == usage_type).count();
+                Ok(Some(json!({
+                    "success": true,
+                    "typeName": type_name,
+                    "fieldName": field_name,
+                    "otherFields": other_fields,
+                    "canRemove": all_fields.len() > 1,
+                    "definitionCount": count(FieldUsageType::Definition),
+                    "fieldAccessCount": count(FieldUsageType::FieldAccess),
+                    "fieldAccessorCount": count(FieldUsageType::FieldAccessor),
+                    "recordPatternCount": count(FieldUsageType::RecordPattern),
+                    "recordLiteralCount": count(FieldUsageType::RecordLiteral),
+                    "recordUpdateCount": count(FieldUsageType::RecordUpdate),
+                    "patternVariableCount": count(FieldUsageType::PatternVariable),
+                    "totalUsages": usages.len()
+                })))
             }
             CMD_PREPARE_ADD_VARIANT => {
                 // Expected arguments: [uri, type_name, new_variant_name]
-                if params.arguments.len() != 3 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3 arguments: uri, type_name, new_variant_name"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let type_name: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_variant_name: String = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.prepare_add_variant(&uri, &type_name, &new_variant_name)
-                        } else {
-                            crate::workspace::PrepareAddVariantResult::error(
-                                "Workspace not initialized",
-                            )
-                        }
-                    } else {
-                        crate::workspace::PrepareAddVariantResult::error(
-                            "Could not acquire workspace lock",
-                        )
-                    }
-                };
-
-                // Convert case_expressions to JSON
-                let case_expressions_json: Vec<serde_json::Value> = result
-                    .case_expressions
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "uri": c.uri,
-                            "line": c.line,
-                            "character": c.character,
-                            "context": c.context,
-                            "module_name": c.module_name,
-                            "has_wildcard": c.has_wildcard,
-                            "indentation": c.indentation
-                        })
+                let uri: Url = argument(&params, 0)?;
+                let type_name: String = argument(&params, 1)?;
+                let new_variant_name: String = argument(&params, 2)?;
+                let result = self
+                    .with_workspace(|workspace| {
+                        Ok(workspace.prepare_add_variant(&uri, &type_name, &new_variant_name))
                     })
-                    .collect();
-
-                Ok(Some(serde_json::json!({
+                    .unwrap_or_else(|e| PrepareAddVariantResult::error(&e.to_string()));
+                Ok(Some(json!({
                     "success": result.success,
                     "message": result.message,
                     "typeName": result.type_name,
                     "variantName": result.variant_name,
                     "existingVariants": result.existing_variants,
-                    "caseExpressions": case_expressions_json,
+                    "caseExpressions": result.case_expressions,
                     "casesNeedingBranch": result.cases_needing_branch,
                     "unhandled": result.unhandled
                 })))
             }
             CMD_ADD_VARIANT => {
                 // Expected arguments: [uri, type_name, new_variant_name, variant_args (optional), branches (optional)]
-                // branches is an array of {imports: [...], code: "..."}
-                if params.arguments.len() < 3 || params.arguments.len() > 5 {
-                    return Ok(Some(serde_json::json!({
-                        "error": "Expected 3-5 arguments: uri, type_name, new_variant_name, [variant_args], [branches]"
-                    })));
-                }
-
-                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let type_name: String = serde_json::from_value(params.arguments[1].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let new_variant_name: String = serde_json::from_value(params.arguments[2].clone())
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
-                let variant_args: Option<String> = if params.arguments.len() > 3 {
-                    serde_json::from_value(params.arguments[3].clone()).ok()
-                } else {
-                    None
-                };
-                let branches: Option<Vec<BranchConfig>> = if params.arguments.len() > 4 {
-                    serde_json::from_value(params.arguments[4].clone()).ok()
-                } else {
-                    None
-                };
-
-                let uri = Url::parse(&uri_str).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
-                let result = {
-                    if let Ok(ws) = self.workspace.read() {
-                        if let Some(workspace) = ws.as_ref() {
-                            workspace.add_variant(
-                                &uri,
-                                &type_name,
-                                &new_variant_name,
-                                variant_args.as_deref(),
-                                branches.as_deref(),
-                            )
-                        } else {
-                            Err(anyhow::anyhow!("Workspace not initialized"))
-                        }
-                    } else {
-                        Err(anyhow::anyhow!("Could not acquire workspace lock"))
-                    }
-                };
-
-                match result {
-                    Ok(add_result) => {
-                        if add_result.success {
-                            // Return the changes for the caller to apply
-                            let changes_json = if let Some(ref changes) = add_result.changes {
-                                let mut changes_map = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_map
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
-                                Some(serde_json::Value::Object(changes_map))
-                            } else {
-                                None
-                            };
-
-                            Ok(Some(serde_json::json!({
-                                "success": true,
-                                "message": add_result.message,
-                                "typeName": type_name,
-                                "variantName": new_variant_name,
-                                "changes": changes_json
-                            })))
-                        } else {
-                            // Include prepare_info if available (for branch count mismatch errors)
-                            let mut response = serde_json::json!({
-                                "success": false,
-                                "message": add_result.message,
-                                "typeName": type_name,
-                                "variantName": new_variant_name
-                            });
-                            if let Some(ref prep_info) = add_result.prepare_info {
-                                response["prepareInfo"] = serde_json::json!({
-                                    "casesNeedingBranch": prep_info.cases_needing_branch,
-                                    "existingVariants": prep_info.existing_variants,
-                                    "caseExpressions": prep_info.case_expressions.iter().map(|c| {
-                                        serde_json::json!({
-                                            "uri": c.uri,
-                                            "line": c.line,
-                                            "context": c.context,
-                                            "moduleName": c.module_name,
-                                            "hasWildcard": c.has_wildcard
-                                        })
-                                    }).collect::<Vec<_>>()
-                                });
-                            }
-                            Ok(Some(response))
-                        }
-                    }
-                    Err(e) => Ok(Some(serde_json::json!({
-                        "success": false,
-                        "message": e.to_string()
-                    }))),
-                }
+                let uri: Url = argument(&params, 0)?;
+                let type_name: String = argument(&params, 1)?;
+                let new_variant_name: String = argument(&params, 2)?;
+                let variant_args: Option<String> = argument(&params, 3)?;
+                let branches: Option<Vec<_>> = argument(&params, 4)?;
+                let added = self.with_workspace(|workspace| {
+                    workspace.add_variant(
+                        &uri,
+                        &type_name,
+                        &new_variant_name,
+                        variant_args.as_deref(),
+                        branches.as_deref(),
+                    )
+                });
+                Ok(Some(match added {
+                    Ok(result) => json!({
+                        "success": result.success,
+                        "message": result.message,
+                        "changes": result.changes,
+                        // With a wrong number of branches comes what the right one is
+                        "prepareInfo": result.prepare_info.map(|info| json!({
+                            "casesNeedingBranch": info.cases_needing_branch,
+                            "caseExpressions": info.case_expressions.iter().map(|case| json!({
+                                "context": case.context,
+                                "moduleName": case.module_name,
+                                "hasWildcard": case.has_wildcard
+                            })).collect::<Vec<_>>()
+                        }))
+                    }),
+                    Err(e) => json!({ "success": false, "message": e.to_string() }),
+                }))
             }
             CMD_UNREAD_RANGES => {
                 // Expected arguments: [file_uri], of an open file. The reply has
                 // "ranges", the stretches of it that the parser could not read.
-                let file_uri: String = params
-                    .arguments
-                    .first()
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?
-                    .unwrap_or_default();
-                let uri = Url::parse(&file_uri).map_err(|e| {
-                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
-                })?;
-
+                let uri: Url = argument(&params, 0)?;
                 let tree = self
                     .documents
                     .get(&uri)
                     .and_then(|doc| self.parser.parse(&doc.text));
                 Ok(Some(match tree {
                     Some(tree) => {
-                        serde_json::json!({ "ranges": self.parser.unread_ranges(&tree) })
+                        json!({ "ranges": self.parser.unread_ranges(&tree) })
                     }
-                    None => serde_json::json!({ "error": format!("{} is not open", uri) }),
+                    None => json!({ "error": format!("{} is not open", uri) }),
                 }))
             }
-            _ => Ok(Some(serde_json::json!({
+            _ => Ok(Some(json!({
                 "error": format!("Unknown command: {}", params.command)
             }))),
         }
     }
 
-    async fn formatting(
-        &self,
-        params: DocumentFormattingParams,
-    ) -> Result<Option<Vec<TextEdit>>> {
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = &params.text_document.uri;
         tracing::info!("formatting: uri={}", uri);
 
