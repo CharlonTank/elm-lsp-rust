@@ -5,7 +5,7 @@
  */
 
 /** The levels of a plan that is given no --levels */
-export const DEFAULT_LEVELS = [10, 50, 100];
+export const DEFAULT_LEVELS = [10, 50];
 
 // How far apart two sizes lie by their ratio, so 10 files and 20 lie as far apart as 50 and 100
 const apart = (a, b) => Math.abs(Math.log(a / b));

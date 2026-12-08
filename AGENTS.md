@@ -36,18 +36,20 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `src/server.rs` - LSP protocol handlers
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
 - `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
-- `mcp-wrapper/index.mjs` - MCP server (stdio and HTTP)
+- `mcp-wrapper/index.mjs` - Minimal-context MCP server (single `elm` tool over stdio and HTTP)
 - `mcp-wrapper/cli.mjs` - Command-line interface
 - `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
 - `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it
 - `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
 - `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
 - `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
-- `benchmarks/` - Benchmark of an agent's Elm refactorings with the server and without it; `benchmarks/lib/` includes `harness.mjs`, `harnesses/`, `compare.mjs`, `stats.mjs`, `problems.mjs`, `levels.mjs`, `entries.mjs`, `probe.mjs`, `move.mjs` and `remove.mjs`
+- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
 
-## MCP Tools
+## MCP Tool
 
-`elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_format`, `elm_code_actions`, `elm_apply_code_action`, `elm_rename_function`, `elm_rename_type`, `elm_rename_variant`, `elm_rename_field`, `elm_move_function`, `elm_rename_file`, `elm_move_file`, `elm_notify_file_changed`, `elm_prepare_add_variant`, `elm_add_variant`, `elm_prepare_remove_variant`, `elm_remove_variant`, `elm_prepare_remove_field`, `elm_remove_field`, `elm_generate_erd`
+Single unified tool `elm` accepting `{ action, params }` (~205 tokens vs ~6,100 for 22 tools).
+Actions: `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions` (list + `apply`), `rename` (`variant|type|function|field`), `move_function`, `rename_file`, `move_file`, `notify_file_changed`, `add_variant` (`dry_run` + execute), `remove_variant` (`dry_run` + execute), `remove_field` (`dry_run` + execute), `erd`, `help`.
+All 22 underlying `elm_*` tools remain exposed through `mcp-wrapper/cli.mjs`.
 
 ## Release
 

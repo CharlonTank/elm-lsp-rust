@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { readFileSync } from "fs";
 import { dirname, join, relative } from "path";
 import { BENCHMARK_SOURCES } from "../benchmarks/lib/agent.mjs";
-import { summarizeTranscript } from "../benchmarks/lib/harnesses/claude-code.mjs";
+import { summarizeTranscript } from "../benchmarks/lib/claude.mjs";
 import { REPO } from "./support.mjs";
 import { BENCH } from "./benchmark-support.mjs";
 

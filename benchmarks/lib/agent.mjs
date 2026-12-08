@@ -10,23 +10,13 @@ import { createWriteStream, lstatSync, readFileSync, readlinkSync, statSync } fr
 import { basename, join, relative, resolve } from "path";
 import { RUST_LSP_PATH } from "../../mcp-wrapper/lsp-client.mjs";
 import { ARMS, REPO_ROOT } from "./arms.mjs";
+import { BUILT_IN_TOOLS, claudeArguments, claudeEnvironment, isInit, summarizeTranscript } from "./claude.mjs";
 import { OWN_SETTINGS, ownEnvironment } from "./git.mjs";
 import { Interrupted, runGroup } from "./process.mjs";
 
-// What the binary of the language server is built from, as git pathspecs. The programs under
-// src/bin are binaries of their own, and an edit to one of them leaves the server as it was.
 const BINARY_SOURCES = ["src", ":(exclude)src/bin", "Cargo.toml", "Cargo.lock"];
-
-// What the language server is made of: the binary and the wrapper that runs it. A change to anything
-// else in this checkout, a document for one, leaves it the server it was, and a run that was started
-// with it can go on.
 const SERVER_SOURCES = [...BINARY_SOURCES, "mcp-wrapper"];
 
-// What the benchmark is made of: the code that picks the tasks, runs the sessions and judges them, and
-// the modules of the wrapper that it imports. workspace.mjs decides which source directories and entry
-// files count, harnesses.mjs how a command is quoted and how the server is registered, lsp-client.mjs
-// where the binary lies, and doctor.mjs whether the binary answers. The probe calls the tools of
-// tools.mjs, which imports move-function.mjs.
 export const BENCHMARK_SOURCES = [
   "benchmarks/bench.mjs",
   "benchmarks/lib",
@@ -34,8 +24,6 @@ export const BENCHMARK_SOURCES = [
   "mcp-wrapper/errors.mjs",
   "mcp-wrapper/harnesses.mjs",
   "mcp-wrapper/lsp-client.mjs",
-  "mcp-wrapper/move-function.mjs",
-  "mcp-wrapper/tools.mjs",
   "mcp-wrapper/workspace.mjs",
 ];
 
@@ -203,83 +191,25 @@ export async function assertMcpServer({ cwd = REPO_ROOT, timeoutMs = 10000, mcpS
   }
 }
 
-/**
- * A way to run a harness's executable for what a session needs before it starts, as the catalog
- * of its models. It runs as the session's own commands do, a process group that the benchmark
- * watches, ends when the benchmark is interrupted and kills when `deadline` has passed.
- * @returns {import("./harness.mjs").Exec}
- */
-export function execOf(command, { cwd, env, deadline }) {
-  return async (args, options = {}) => {
-    const named = [...command, ...args.slice(0, 2)].join(" ");
-    const lines = [];
-    const result = await runGroup([...command, ...args], {
-      cwd: options.cwd ?? cwd,
-      env: options.env ?? env,
-      timeoutMs: Math.max(1, deadline - Date.now()),
-      // All of it: a collected output is cut to its end, and a catalog of models is longer
-      onLine: (line) => lines.push(line),
-    });
-    if (result.timedOut) throw new Error(`${named} did not finish within the session's time limit.`);
-    if (result.code !== 0) throw new Error(`${named} failed: ${result.stderr.trim().split("\n")[0] || `it exited with ${result.code}`}`);
-    return lines.join("\n");
-  };
-}
-
-/**
- * Run one session in `cwd` and wait for it to end, with every process it
- * started. Rejects when the session cannot be started or was interrupted, and
- * when what the harness made for it could not be removed as it should.
- * @param {object} options
- * @param {import("./harness.mjs").Harness} options.harness
- * @param {string[]} options.command  The harness's executable, as argv. Tests pass a stand-in.
- * @param {string} [options.effort]  One of the harness's efforts, or none for its default for the model
- * @param {string[]} [options.tools]  Built-in tools of the session. Both arms get the same ones.
- * @param {number | null} [options.maxTokens]  Ends a session that has spent more, where the harness counts them as it goes
- * @param {number} options.timeoutMs  Holds what the harness does before the session, and the session itself
- * @param {string} options.transcriptPath  Every event is appended here as it arrives
- * @param {string} options.home  An empty directory for what the harness makes for the session, which the caller removes
- * @param {number} [options.graceMs]  How long a session over its time limit has to end by itself
- * @param {(session: import("./harness.mjs").Summary) => boolean} [options.stopIf]  Asked once an event that
- *   describes the session's setup is there. True ends the session at that point.
- * @returns {Promise<import("./harness.mjs").Summary & { wallMs: number, timedOut: boolean }>}  `wallMs` from the
- *   start of the session itself, after what the harness did before it
- */
-export async function runAgent({ harness, command, cwd, prompt, model, effort, arm, tools = harness.tools, maxBudgetUsd, maxTokens, timeoutMs, transcriptPath, home, graceMs, stopIf }) {
-  const deadline = Date.now() + timeoutMs;
-  const exec = execOf(command, { cwd, env: harness.environment(effort), deadline });
+export async function runAgent({ command, cwd, prompt, model, effort = null, arm, tools = BUILT_IN_TOOLS, maxBudgetUsd, timeoutMs, transcriptPath, graceMs, stopIf }) {
+  const args = claudeArguments({ prompt, model, effort, arm, tools, maxBudgetUsd });
+  const env = claudeEnvironment(effort);
   const events = [];
-  let session = null;
   let transcript = null;
-  let ended = false;
   try {
-    // A harness whose events name no version is asked for it, just before the session. One that updates
-    // itself between two sessions is another agent.
-    let version;
-    if (harness.version) {
-      try {
-        version = await harness.version(exec);
-      } catch (error) {
-        if (error instanceof Interrupted) throw error;
-        throw new Error(`${harness.name} did not say which version it is, so its session cannot be held to the run's. ${error.message}`);
-      }
-    }
-    session = await harness.start({ prompt, model, effort, arm, tools, maxBudgetUsd, home, exec });
     transcript = createWriteStream(transcriptPath);
-    // A transcript that cannot be written fails the session below, where it can be caught
     let unwritten = null;
     transcript.on("error", (error) => {
       unwritten ??= error;
     });
-    const summary = () => ({ ...harness.read(events, { arm, tools, given: session.given?.() ?? null }), ...(version === undefined ? {} : { agentVersion: version }) });
-    let ending = null;
+    const summary = () => summarizeTranscript(events, tools, arm);
+    let stoppedEarly = false;
     const started = Date.now();
-    const { timedOut } = await runGroup([...command, ...session.args], {
+    const { timedOut } = await runGroup([...command, ...args], {
       cwd,
-      env: session.env,
-      timeoutMs: Math.max(1, deadline - started),
+      env,
+      timeoutMs,
       stderr: "inherit",
-      // As Ctrl-C does in a terminal: the harness ends the turn and its shell commands, and says what it spent
       ask: "SIGINT",
       graceMs,
       onLine(line, end) {
@@ -288,31 +218,19 @@ export async function runAgent({ harness, command, cwd, prompt, model, effort, a
         try {
           event = JSON.parse(line);
         } catch {
-          // Not an event. The line is still in the transcript.
           return;
         }
-        // Nor is null, a number or a string, though each is JSON
         if (typeof event !== "object" || event === null) return;
         events.push(event);
-        // Each is asked to end once. A second end kills at once, and the session could not say what it spent.
-        if (ending) return;
-        if (harness.describesSetup(event) && stopIf?.(summary())) ending = "setup";
-        // Ended the way a session over its time limit is, so it can say what it spent
-        else if (maxTokens && harness.tokensSoFar(events) > maxTokens) ending = "tokens";
-        if (ending) end();
+        if (!stoppedEarly && isInit(event) && stopIf?.(summary())) {
+          stoppedEarly = true;
+          end();
+        }
       },
     });
     if (unwritten) throw new Error(`Could not write ${transcriptPath}: ${unwritten.message}`);
-    ended = true;
-    // A session that the benchmark ended for its tokens lost nothing, whatever the harness said as it stopped
-    const limited = ending === "tokens" ? { finished: false, stopReason: "token-limit", endedOnApiError: false, waitingForApi: false } : {};
-    return { ...summary(), ...limited, wallMs: Date.now() - started, timedOut };
+    return { ...summary(), wallMs: Date.now() - started, timedOut };
   } finally {
-    // What the harness made for the session goes, whatever became of the session. Where that went wrong, a
-    // session that ended is no result, and one that failed already says why it failed.
-    const left = session?.finish?.() ?? null;
     if (transcript) await new Promise((resolve) => (transcript.destroyed ? resolve() : transcript.end(resolve)));
-    if (left && ended) throw new Error(left);
-    if (left) console.error(left);
   }
 }

@@ -105,7 +105,11 @@ export async function connect(t, { args = [], cwd, env, server = SERVER } = {}) 
 }
 
 export async function callTool(client, name, args) {
-  const result = await client.callTool({ name, arguments: args });
+  const payload =
+    name === "elm"
+      ? { name: "elm", arguments: args }
+      : { name: "elm", arguments: { action: name, ...(args !== undefined && { params: args }) } };
+  const result = await client.callTool(payload);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }
 

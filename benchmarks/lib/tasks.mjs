@@ -31,7 +31,7 @@ import {
 } from "./elm-source.mjs";
 import { moveCandidates, movedFiles, movePairs } from "./move.mjs";
 import { difference, problem, tokenDifference } from "./problems.mjs";
-import { fieldCandidates, removalTrial, removedFrom, variantCandidates, withoutTodoMessages } from "./remove.mjs";
+import { removalTrial, removedFrom, variantCandidates, withoutTodoMessages } from "./remove.mjs";
 
 // Suffix of every new name. A target whose new name stands in the project's code already is left
 // out. A function without an annotation, a record alias or a variable of that name would clash
@@ -93,8 +93,8 @@ const closing = (check) =>
   `Change nothing else. The project compiles with \`${check}\`, run from the current directory. ` +
   `It must still compile when you are done. Do not create commits.`;
 
-// Functions to rename. `shared` asks for a name that other modules declare too.
-function functionCandidates(project, shared) {
+// Functions to rename whose name other modules also declare.
+function functionCandidates(project) {
   const declarations = countBy(project.flatMap((source) => source.functions));
   const taken = namesIn(project);
   const aliases = project.flatMap((source) => source.aliases.map((alias) => ({ file: source.file, alias })));
@@ -102,8 +102,7 @@ function functionCandidates(project, shared) {
   for (const source of project) {
     for (const name of source.functions) {
       const elsewhere = declarations.get(name) - 1;
-      if (name.length < MIN_NAME_LENGTH || taken.has(name + SUFFIX)) continue;
-      if (shared ? elsewhere < 3 : elsewhere !== 0) continue;
+      if (name.length < MIN_NAME_LENGTH || taken.has(name + SUFFIX) || elsewhere < 3) continue;
 
       const importers = importersOf(project, source.module);
       candidates.push({
@@ -164,75 +163,10 @@ const trialOfRemoval = (of, owner) => ({
 /** @type {TaskType[]} */
 export const TASK_TYPES = [
   {
-    id: "rename-function",
-    title: "Rename a function with a unique name",
-    candidates: (project) => functionCandidates(project, false),
-    build: buildFunctionRename,
-  },
-
-  {
     id: "rename-shared-function",
     title: "Rename a function whose name other modules also use",
-    candidates: (project) => functionCandidates(project, true),
+    candidates: (project) => functionCandidates(project),
     build: buildFunctionRename,
-  },
-
-  {
-    id: "rename-variant",
-    title: "Rename a variant of a custom type",
-    candidates(project) {
-      const types = project.flatMap((source) => source.types.map((type) => ({ file: source.file, type })));
-      const taken = namesIn(project);
-      const candidates = [];
-      for (const source of project) {
-        for (const type of source.types) {
-          for (const variant of type.variants) {
-            // In `type Email = Email String` the tokens of a use do not tell the type from its variant
-            if (variant.length < MIN_NAME_LENGTH || taken.has(variant + SUFFIX) || variant === type.name) continue;
-            const importers = importersOf(project, source.module);
-            candidates.push({
-              key: `${source.file}:${type.name}.${variant}`,
-              // No other module can name a variant that its own module keeps to itself
-              size: type.open ? importers.filter((importer) => refersTo(importer, source.module, variant, type.name)).length : 0,
-              file: source.file,
-              module: source.module,
-              affected: filesOf(importers),
-              type: type.name,
-              variant,
-              mayChange: [source.file, ...filesOf(importers)],
-              // Other types with a variant of the same name. A text replace renames those too.
-              namesakes: types
-                .filter((other) => other.type !== type && other.type.variants.includes(variant))
-                .map((other) => ({ file: other.file, type: other.type.name })),
-              // Types of the variant's own name, as in `type Page = Settings Settings`
-              types: filesOf(project.filter((other) => other.typeNames.includes(variant))),
-            });
-          }
-        }
-      }
-      return candidates;
-    },
-    build({ file, type, variant, mayChange, namesakes, types }, check) {
-      const newVariant = variant + SUFFIX;
-      const aside =
-        namesakes.length > 0
-          ? ` ${plural(namesakes.length, "other custom type has", "other custom types have")} a variant called \`${variant}\` too. It keeps that name there.`
-          : "";
-      return {
-        prompt:
-          `Rename the variant \`${variant}\` of the custom type \`${type}\` in \`${file}\` to \`${newVariant}\`, ` +
-          `and update every place that constructs it or matches on it.${aside}\n\n${closing(check)}`,
-        expect: [
-          { kind: "type-has-variant", file, type, variant: newVariant },
-          { kind: "type-lacks-variant", file, type, variant },
-          ...(namesakes.length > 0 ? [{ kind: "variants-kept", variant, types: namesakes }] : []),
-          ...(types.length > 0 ? [{ kind: "types-kept", name: variant, files: types }] : []),
-          { kind: "renames-only", of: "variant", from: variant, to: newVariant },
-          { kind: "changes-only-in", files: mayChange },
-          { kind: "only-elm-files" },
-        ],
-      };
-    },
   },
 
   {
@@ -288,53 +222,6 @@ export const TASK_TYPES = [
           ...(functions.length > 0 ? [{ kind: "functions-kept", name: field, files: functions }] : []),
           { kind: "renames-only", of: "field", from: field, to: newField },
           { kind: "only-elm-files" },
-        ],
-      };
-    },
-  },
-
-  {
-    id: "rename-module",
-    title: "Rename a module",
-    candidates(project, entries) {
-      const taken = namesIn(project);
-      return project
-        // The check command names its entry files by path, so those stay where they are.
-        // A module's name is taken where its last part is, in a module line or as an alias.
-        .filter((source) => !entries.includes(source.file) && !taken.has(source.module.split(".").at(-1) + SUFFIX))
-        .map((source) => {
-          const importers = importersOf(project, source.module);
-          const newFile = source.file.replace(/\.elm$/, `${SUFFIX}.elm`);
-          return {
-            key: source.file,
-            size: importers.length,
-            file: source.file,
-            affected: filesOf(importers),
-            module: source.module,
-            newFile,
-            mayChange: [source.file, newFile, ...filesOf(importers)],
-          };
-        });
-    },
-    build({ file, module, newFile, mayChange }, check, { exposed = [] } = {}) {
-      const newModule = module + SUFFIX;
-      // No import leads to the list of modules in a package's elm.json, and a build of one file does not read it
-      const listed = exposed.includes(module) ? " The package exposes the module, so change its name in the `exposed-modules` of `elm.json` as well." : "";
-      // A module is named in parts, and the last part is the one that changes
-      const lastPart = module.split(".").at(-1);
-      return {
-        prompt:
-          `Rename the module \`${module}\` to \`${newModule}\`. Move \`${file}\` to \`${newFile}\`, ` +
-          `and update every import of the module and every qualified reference to it.${listed}\n\n${closing(check)}`,
-        expect: [
-          { kind: "file-missing", file },
-          { kind: "declares-module", file: newFile, module: newModule },
-          { kind: "no-import-of", module },
-          { kind: "renames-only", of: "module", from: lastPart, to: lastPart + SUFFIX, moved: [file, newFile] },
-          { kind: "changes-only-in", files: mayChange },
-          // A package lists the modules it exposes in elm.json, where this one has to change its name too
-          { kind: "only-elm-files", except: ["elm.json"] },
-          { kind: "elm-json-renames-only", from: module, to: newModule },
         ],
       };
     },
@@ -520,30 +407,6 @@ export const TASK_TYPES = [
         expect: [
           { kind: "type-lacks-variant", file, type, variant },
           { kind: "removes-only", removal: { of: "variant", file, module, type, variant, users } },
-          { kind: "only-elm-files" },
-        ],
-      };
-    },
-  },
-
-  {
-    id: "remove-field",
-    title: "Remove a record field and replace every read of it",
-    candidates: (project) => fieldCandidates(project, REMOVABLE),
-    trial: trialOfRemoval("field", "alias"),
-    build({ file, module, alias, field, fields, users }, check) {
-      return {
-        prompt:
-          `Remove the field \`${field}\` from the record type alias \`${alias}\` in \`${file}\`. ` +
-          `Take it out of every record that is built with it, as in \`{ ${field} = ..., ... }\`, together with its value, and out of every record update that sets it, as in \`{ r | ${field} = ... }\`. ` +
-          `An update that sets no other field becomes the record alone, \`r\`. ` +
-          `Replace every read of the field with \`Debug.todo\` and a string literal of your choice for its message. ` +
-          `A read with a dot, as in \`user.${field}\` or \`(get id).${field}\`, is replaced together with the record in front of the dot, and a field read behind it stays, as in \`(Debug.todo "...").next\` for \`user.${field}.next\`. ` +
-          `An accessor function, \`.${field}\`, also in a pipeline as in \`user |> .${field}\`, becomes a function that ignores its argument, \`\\_ -> Debug.todo "..."\`. ` +
-          `No other record type of the project has a field \`${field}\`, no record pattern names it, and no code calls \`${alias}\` as a function. ${LEAVE_THE_REST}\n\n${closing(check)}`,
-        expect: [
-          { kind: "alias-lacks-field", file, alias, field },
-          { kind: "removes-only", removal: { of: "field", file, module, alias, field, fields, users } },
           { kind: "only-elm-files" },
         ],
       };

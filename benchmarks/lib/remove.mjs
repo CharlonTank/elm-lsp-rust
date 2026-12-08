@@ -1,29 +1,22 @@
 /**
- * The remove-variant and remove-field tasks: which variants and fields can be
- * removed with no choice left to the agent, the removal as the plan makes it,
- * and the text that each file should have once it is done. tasks.mjs words
- * the requests and holds a session to them.
+ * The remove-variant task: which variants can be removed with no choice left
+ * to the agent, the removal as the plan makes it, and the text that each file
+ * should have once it is done. tasks.mjs words the request and holds a
+ * session to it.
  *
  * A removal leaves no choice where the request can say what becomes of each
  * place that names the target. A branch of a case whose pattern names the
- * variant can no longer match, and goes. Every other use of the variant, and
- * every read of the field, becomes Debug.todo. A record that is built or
- * updated with the field loses it. What a reading of the source text cannot
- * tell apart is left out: a variant of the same name on another type, a field
- * of the same name on another record type, a record pattern that binds the
- * field, whose variable would be left without a value, and an alias that
- * builds its record as a function, whose arguments would change.
+ * variant can no longer match, and goes. Every other use of the variant
+ * becomes Debug.todo. What a reading of the source text cannot tell apart is
+ * left out: a variant of the same name on another type.
  *
  * The plan builds two changes before it takes a target. The removal has to
  * compile, which it does not where a catch-all branch would then match
  * nothing that the branches above it do not. The target renamed in every
- * place where the reading finds a use of it has to compile as well. A use
- * that the reading missed would no longer find its name, and one that it
- * took for a use, the field of a record of a package for one, would find the
- * renamed one where it does not belong.
+ * place where the reading finds a use of it has to compile as well.
  */
 
-import { countBy, filesOf, importersOf, isKeyword, mentions, namesIn, placedTokens, readersOf, refersTo, scanSource } from "./elm-source.mjs";
+import { countBy, filesOf, importersOf, isKeyword, namesIn, placedTokens, refersTo, scanSource } from "./elm-source.mjs";
 
 // The variants that every module can name without an import. A variant of the project that is
 // called like one of them would be told from it by the imports alone.
@@ -271,111 +264,12 @@ function variantInDeclaration(tokens, inside, type, variant) {
 }
 
 /**
- * The places where the tokens name the field: each read, by its first and
- * its last token and whether it is an accessor such as `.name`, each record
- * that is built or updated with it, and each record pattern that names it.
- * A name with a dot in front that belongs to a module, as in `Config.name`,
- * is no read.
- */
-function fieldPlaces(tokens, brackets, field) {
-  const { partner, inside } = brackets;
-  const reads = [];
-  const patterns = [];
-  for (const [index, token] of tokens.entries()) {
-    if (token.text !== field || token.type) continue;
-    const [dot, before] = [tokens[index - 1], tokens[index - 2]];
-    if (dot?.text === "." && adjacent(dot, token)) {
-      if (!adjacent(before, dot) || !endsAValue(before)) {
-        reads.push({ from: index - 1, to: index, accessor: true });
-        continue;
-      }
-      // Back over what the field is read from: names, brackets and the fields read from those
-      let from = index - 2;
-      for (;;) {
-        if (isCloser(tokens[from])) from = partner[from];
-        if (tokens[from - 1]?.text === "." && adjacent(tokens[from - 1], tokens[from]) && adjacent(tokens[from - 2], tokens[from - 1]) && endsAValue(tokens[from - 2])) from -= 2;
-        else break;
-      }
-      // Names that all begin with a capital letter are the parts of a module's name
-      const chain = tokens.slice(from, index - 1);
-      if (chain.every((part) => /^\p{Lu}/u.test(part.text) || part.text === ".")) continue;
-      reads.push({ from, to: index, accessor: false });
-    } else if (tokens[inside[index]]?.text === "{" && ["{", ","].includes(tokens[index - 1]?.text) && [",", "}"].includes(tokens[index + 1]?.text)) {
-      patterns.push(index);
-    }
-  }
-
-  // A record built with the field, `{ name = ... }`, and one updated with it, `{ user | name = ... }`
-  const records = [];
-  for (const [opener, token] of tokens.entries()) {
-    if (token.text !== "{" || token.type || !isName(tokens[opener + 1])) continue;
-    const update = tokens[opener + 2]?.text === "|";
-    const literal = tokens[opener + 2]?.text === "=" && !(tokens[opener + 3]?.text === "=" && adjacent(tokens[opener + 2], tokens[opener + 3]));
-    if (!update && !literal) continue;
-    const parts = partsBetween(tokens, inside, opener + (update ? 3 : 1), partner[opener], ",", opener);
-    const index = parts.findIndex((part) => tokens[part.from]?.text === field);
-    if (index !== -1) records.push({ opener, update, parts, index, labels: parts.map((part) => tokens[part.from]?.text) });
-  }
-  return { reads, records, patterns };
-}
-
-/**
- * The text of one file with the field removed, or renamed to `renamed` in
- * every place where the reading finds it. Null where the reading cannot make
- * the change: where a record pattern names the field, and where a record
- * built with it has other fields than the alias.
- * @param {{ alias: string, field: string, fields: string[], home: boolean }} view
- */
-function fieldChanged(text, { alias, field, fields, home }, renamed) {
-  const tokens = placedTokens(text);
-  const brackets = bracketsOf(tokens);
-  if (brackets === null) return null;
-  const { reads, records, patterns } = fieldPlaces(tokens, brackets, field);
-  if (patterns.length > 0) return null;
-
-  const edits = [];
-  const label = (index) => [tokens[index].at, tokens[index].end, renamed];
-  if (home) {
-    const declared = fieldInDeclaration(tokens, brackets, alias, field);
-    if (declared === null) return null;
-    edits.push(renamed === null ? declared.removal : label(declared.name));
-  }
-  for (const { opener, update, parts, index, labels } of records) {
-    // A record of another type, or the alias's own written with fields that it does not have
-    if (!update && (labels.length !== fields.length || !fields.every((name) => labels.includes(name)))) return null;
-    if (renamed !== null) edits.push(label(parts[index].from));
-    else if (update && parts.length === 1) edits.push([tokens[opener].at, tokens[brackets.partner[opener]].end, tokens[opener + 1].text]);
-    else edits.push(withoutPart(tokens, parts, index));
-  }
-  for (const { from, to, accessor } of reads) {
-    if (renamed !== null) edits.push(label(to));
-    else edits.push([tokens[from].at, tokens[to].end, accessor ? `(\\_ -> ${todo(field).slice(1, -1)})` : todo(field)]);
-  }
-  return applied(text, edits);
-}
-
-/**
- * Where the declaration of a record alias has the field: the token of its
- * label, and the edit that takes it out with its type and one comma. Null
- * where the text does not declare it so.
- */
-function fieldInDeclaration(tokens, { partner, inside }, alias, field) {
-  const start = tokens.findIndex((token, at) => token.text === "type" && token.column === 0 && tokens[at + 1]?.text === "alias" && tokens[at + 2]?.text === alias);
-  const brace = tokens.findIndex((token, at) => at > start + 3 && token.text === "{");
-  if (start === -1 || brace === -1 || tokens[brace - 1].text !== "=") return null;
-  const parts = partsBetween(tokens, inside, brace + 1, partner[brace], ",", brace);
-  const index = parts.findIndex((part) => tokens[part.from]?.text === field && tokens[part.from + 1]?.text === ":");
-  return index === -1 ? null : { name: parts[index].from, removal: withoutPart(tokens, parts, index) };
-}
-
-/**
  * What a file is to the target of a removal, from its own text: what it
- * declares, and how it can name the variant. Null for a variant where the
- * file cannot name it at all.
+ * declares, and how it can name the variant. Null where the file cannot name
+ * it at all.
  */
 function viewOf(removal, file, text) {
   const home = file === removal.file;
-  if (removal.of === "field") return { ...removal, home };
   if (home) return { ...removal, home, bare: true, qualifier: null };
   const imported = scanSource(file, text)?.imported.get(removal.module);
   return imported === undefined ? null : { ...removal, home, bare: imported.everything || imported.constructorsOf.includes(removal.type), qualifier: imported.qualifier };
@@ -386,12 +280,12 @@ function viewOf(removal, file, text) {
  * to `renamed` in every place where the reading finds it. The text as it is
  * where the file has no use of the target. Null where the reading cannot make
  * the change.
- * @param {{ of: "variant" | "field", file: string, module: string }} removal  The target, as the task's expectation holds it
+ * @param {{ of: "variant", file: string, module: string }} removal  The target, as the task's expectation holds it
  */
 export function removedFrom(removal, file, text, renamed = null) {
   const view = viewOf(removal, file, text);
   if (view === null) return text;
-  return removal.of === "variant" ? variantChanged(text, view, renamed) : fieldChanged(text, view, renamed);
+  return variantChanged(text, view, renamed);
 }
 
 /**
@@ -431,64 +325,6 @@ export function variantCandidates(project, { minNameLength, suffix }) {
           affected: filesOf(importers),
           type: type.name,
           variant,
-          users: filesOf(users),
-        });
-      }
-    }
-  }
-  return candidates;
-}
-
-// A record pattern, `{ name, email }`, with the names it binds
-const RECORD_PATTERN = /\{\s*(\p{Ll}[\p{L}0-9_]*(?:\s*,\s*\p{Ll}[\p{L}0-9_]*)*)\s*\}/gu;
-
-// A field's label in a record type, `{ name : String }` or `{ a | name : String }`
-const TYPE_LABEL = /(?<=[{,|]\s*)(\p{Ll}[\p{L}0-9_]*)\s*:(?!:)/gu;
-
-/**
- * The fields that can be removed with no choice left: of a record alias with
- * another field to keep, on no other record type of the project, named by no
- * record pattern, and of an alias that no code calls as a function. `users`
- * has the files that read the field or build a record with it, the one that
- * declares it among them, and the size counts them.
- */
-export function fieldCandidates(project, { minNameLength, suffix }) {
-  const taken = namesIn(project);
-  const labels = countBy(project.flatMap((source) => [...source.code.matchAll(TYPE_LABEL)].map((match) => match[1])));
-  const bound = new Set(project.flatMap((source) => [...source.code.matchAll(RECORD_PATTERN)].flatMap((match) => match[1].split(",").map((name) => name.trim()))));
-  const tokens = new Map(project.map((source) => [source.file, placedTokens(source.text)]));
-  // The names that begin with a capital letter and stand for a value: a variant, or an alias that builds its record
-  const values = new Set(
-    [...tokens.values()].flatMap((placed) =>
-      placed.filter((token, at) => !token.type && /^\p{Lu}/u.test(token.text) && !(placed[at + 1]?.text === "." && adjacent(token, placed[at + 1]))).map((token) => token.text)
-    )
-  );
-  const brackets = new Map();
-  const bracketsIn = (file) => {
-    if (!brackets.has(file)) brackets.set(file, bracketsOf(tokens.get(file)));
-    return brackets.get(file);
-  };
-  const candidates = [];
-  for (const source of project) {
-    for (const alias of source.aliases.filter((each) => each.fields.length >= 2 && !values.has(each.name))) {
-      for (const field of alias.fields) {
-        if (field.length < minNameLength || labels.get(field) !== 1 || bound.has(field) || taken.has(field + suffix)) continue;
-        const users = project.filter((user) => {
-          if (user === source) return true;
-          if (!mentions(user.code, field)) return false;
-          const placed = bracketsIn(user.file);
-          const { reads, records } = placed === null ? { reads: [], records: [] } : fieldPlaces(tokens.get(user.file), placed, field);
-          return placed === null || reads.length + records.length > 0;
-        });
-        candidates.push({
-          key: `${source.file}:${alias.name}.${field}`,
-          size: users.length,
-          file: source.file,
-          module: source.module,
-          affected: readersOf(project, source, field),
-          alias: alias.name,
-          field,
-          fields: alias.fields,
           users: filesOf(users),
         });
       }
