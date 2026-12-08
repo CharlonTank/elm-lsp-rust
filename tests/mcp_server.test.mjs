@@ -154,8 +154,8 @@ test("calls that arrive in one write take their turns in the order they were wri
     },
     { method: "notifications/initialized" },
     // A refactoring with five arguments, then a call with one. The SDK checks five arguments for longer.
-    { id: 2, method: "tools/call", params: { name: "elm_rename_function", arguments: rename } },
-    { id: 3, method: "tools/call", params: { name: "elm_symbols", arguments: { file_path: utils } } },
+    { id: 2, method: "tools/call", params: { name: "elm", arguments: { action: "rename_function", params: rename } } },
+    { id: 3, method: "tools/call", params: { name: "elm", arguments: { action: "symbols", params: { file: utils } } } },
   ];
   const input = messages.map((message) => JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n").join("");
   const { stdout } = await runNode(SERVER, [], { cwd: project, input });
@@ -184,8 +184,8 @@ test("calls that arrive in one HTTP batch take their turns in the order they wer
   const rename = { file_path: utils, line: 6, character: 0, old_name: "formatName", newName: "formatTheName" };
   const answers = await post(
     [
-      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "elm_rename_function", arguments: rename } },
-      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "elm_symbols", arguments: { file_path: utils } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "elm", arguments: { action: "rename_function", params: rename } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "elm", arguments: { action: "symbols", params: { file: utils } } } },
     ],
     session
   );
@@ -888,11 +888,15 @@ test("a position past the end of a line with non-ASCII text gets an answer", asy
   assert.deepEqual(pastTheEnd, { text: "No definition found", isError: false });
 });
 
-test("the server tells the client how to address files", async (t) => {
+test("the server omits startup instructions and documents addressing in the tool schema and help", async (t) => {
   const client = await connect(t, { cwd: tempDir(t) });
-  assert.match(client.getInstructions(), /absolute file paths/);
-  assert.match(client.getInstructions(), /0-indexed/);
-  assert.match(client.getInstructions(), /columns in results count UTF-8 bytes, and a column you count yourself has to count them too/);
+  assert.equal(client.getInstructions(), undefined);
+  const { tools } = await client.listTools();
+  assert.match(tools[0].description, /0-indexed/);
+  assert.match(tools[0].description, /UTF-8/);
+  const help = await callTool(client, "elm", { action: "help" });
+  assert.equal(help.isError, false);
+  assert.match(help.text, /0-indexed/);
 });
 
 test("an option the server does not know stops it with the usage text", async () => {
@@ -933,7 +937,7 @@ test("requests that arrived before the input closed are answered", async (t) => 
       params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "pipe", version: "1" } },
     },
     { method: "notifications/initialized" },
-    { id: 2, method: "tools/call", params: { name: "elm_rename_function", arguments: rename } },
+    { id: 2, method: "tools/call", params: { name: "elm", arguments: { action: "rename_function", params: rename } } },
   ];
 
   // As from "cat requests | node index.mjs": all three are in the pipe, and it is closed behind them
@@ -960,7 +964,7 @@ test("a call the client cancelled does not keep the server once its input has cl
       params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "pipe", version: "1" } },
     },
     { method: "notifications/initialized" },
-    { id: 2, method: "tools/call", params: { name: "elm_diagnostics", arguments: { file_path: join(project, "src/Main.elm") } } },
+    { id: 2, method: "tools/call", params: { name: "elm", arguments: { action: "diagnostics", params: { file: join(project, "src/Main.elm") } } } },
     { method: "notifications/cancelled", params: { requestId: 2, reason: "the user pressed escape" } },
   ];
   const input = messages.map((message) => JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n").join("");
@@ -1022,7 +1026,8 @@ test("the HTTP server offers the same tools and honours --read-only", async (t) 
   const { client, server } = await connectOverHttp(t, { args: ["--read-only"] });
 
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), READ_ONLY_TOOLS);
+  assert.deepEqual(tools.map((tool) => tool.name), ["elm"]);
+  assert.doesNotMatch(tools[0].description, /\bformat\b|\brename\b/);
   const symbols = await callTool(client, "elm_symbols", { file_path: join(project, "src/Types.elm") });
   assert.match(symbols.text, /Found 4 symbols/);
   assert.equal((await callTool(client, "elm_format", { file_path: join(project, "src/Types.elm") })).isError, true);
@@ -2715,25 +2720,13 @@ test("--elm-projects-only with --http says why no server started", async (t) => 
 test("--elm-projects-only serves a project and a monorepo that holds one", async (t) => {
   const project = copyFixture(t);
   const inProject = await connect(t, { args: ["--elm-projects-only"], cwd: project });
-  assert.equal((await inProject.listTools()).tools.length, 22);
+  assert.equal((await inProject.listTools()).tools.length, 1);
 
   // elm.json one level down, as in repo/client/elm.json
   const monorepo = dirname(copyFixture(t, "client"));
   const inMonorepo = await connect(t, { args: ["--elm-projects-only"], cwd: monorepo });
-  assert.equal((await inMonorepo.listTools()).tools.length, 22);
+  assert.equal((await inMonorepo.listTools()).tools.length, 1);
 });
-
-const READ_ONLY_TOOLS = [
-  "elm_code_actions",
-  "elm_definition",
-  "elm_diagnostics",
-  "elm_notify_file_changed",
-  "elm_prepare_add_variant",
-  "elm_prepare_remove_field",
-  "elm_prepare_remove_variant",
-  "elm_references",
-  "elm_symbols",
-];
 
 test("every tool names the file whose project its call belongs to", () => {
   // A call waits its turn among the calls for its project, which is found from one of these arguments
@@ -2742,42 +2735,71 @@ test("every tool names the file whose project its call belongs to", () => {
   }
 });
 
-test("every tool tells the harness whether it writes", async (t) => {
-  const client = await connect(t, { cwd: copyFixture(t) });
-  const { tools } = await client.listTools();
+test("exposes one minimal elm tool within context budget and supports help + canonical actions", async (t) => {
+  const project = copyFixture(t);
+  const client = await connect(t, { cwd: project });
+  const listed = await client.listTools();
+  const json = JSON.stringify(listed);
 
-  assert.equal(tools.length, 22);
-  for (const tool of tools) {
-    assert.ok(tool.title, `${tool.name} has a title`);
-    // Only the compiler reaches the network, to fetch packages it does not have yet
-    assert.equal(tool.annotations.openWorldHint, tool.name === "elm_diagnostics", `${tool.name} and the network`);
-    assert.equal(
-      tool.annotations.destructiveHint,
-      !tool.annotations.readOnlyHint,
-      `${tool.name} is either read-only or able to overwrite files`
-    );
-  }
-  const readOnly = tools.filter((tool) => tool.annotations.readOnlyHint).map((tool) => tool.name);
-  assert.deepEqual(readOnly.sort(), READ_ONLY_TOOLS);
+  assert.equal(listed.tools.length, 1);
+  assert.equal(listed.tools[0].name, "elm");
+  assert.equal(client.getInstructions(), undefined);
+  assert.ok(Buffer.byteLength(json, "utf-8") <= 900, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
+  assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
+  assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+
+  const helpAll = await callTool(client, "elm", { action: "help" });
+  assert.equal(helpAll.isError, false);
+  assert.match(helpAll.text, /AddCodeWithImports/);
+  const helpOne = await callTool(client, "elm", { action: "help", params: { action: "add_variant" } });
+  assert.equal(helpOne.isError, false);
+  assert.ok(helpOne.text.length < helpAll.text.length);
+
+  // Canonical short params and flat arguments both work
+  const types = join(project, "src/Types.elm");
+  const syms = await callTool(client, "elm", { action: "symbols", params: { file: types } });
+  assert.equal(syms.isError, false);
+  assert.match(syms.text, /Found 4 symbols/);
+  const flat = await callTool(client, "elm", { action: "symbols", file: types });
+  assert.deepEqual(flat, syms);
+
+  // Auto-detect rename without kind
+  const utils = join(project, "src/Utils.elm");
+  const renamed = await callTool(client, "elm", {
+    action: "rename",
+    params: { file: utils, line: 16, char: 0, old_name: "helper", new_name: "assist" },
+  });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.match(readFileSync(utils, "utf-8"), /^assist name =$/m);
 });
 
-test("--read-only leaves out every tool that writes", async (t) => {
+test("--read-only marks elm read-only and blocks write actions", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { args: ["--read-only"], cwd: project });
 
-  const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), READ_ONLY_TOOLS);
+  const { tools: listed } = await client.listTools();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].name, "elm");
+  assert.deepEqual(listed[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
 
-  const rename = await callTool(client, "elm_rename_function", {
-    file_path: join(project, "src/Utils.elm"),
-    line: 16,
-    character: 0,
-    old_name: "helper",
-    newName: "assist",
+  const rename = await callTool(client, "elm", {
+    action: "rename",
+    params: { file: join(project, "src/Utils.elm"), line: 16, char: 0, old_name: "helper", new_name: "assist", kind: "function" },
   });
-  assert.deepEqual(rename, { text: "MCP error -32602: Tool elm_rename_function not found", isError: true });
-  // A tool that is left out is not found before its arguments are looked at
-  assert.deepEqual(await callTool(client, "elm_rename_function", { file_path: join(project, "src/Utils.elm") }), rename);
+  assert.equal(rename.isError, true);
+  assert.match(rename.text, /disabled in --read-only mode/);
+
+  // A write action is refused before its arguments are checked
+  const shortRename = await callTool(client, "elm", { action: "rename_function", params: { file: join(project, "src/Utils.elm") } });
+  assert.equal(shortRename.isError, true);
+  assert.match(shortRename.text, /disabled in --read-only mode/);
+
+  // Read-only dry_run still works
+  const preview = await callTool(client, "elm", {
+    action: "add_variant",
+    params: { file: join(project, "src/TestRemoveVariant.elm"), type: "Status", variant: "Pending", dry_run: true },
+  });
+  assert.equal(preview.isError, false, preview.text);
 });
 
 test("a request that cannot be carried out is a tool error", async (t) => {
@@ -2818,37 +2840,34 @@ test("a request that cannot be carried out is a tool error", async (t) => {
   assert.match(nowhere.text, /^Error: No such file or directory/);
 });
 
-test("arguments that do not fit the schema and a tool that is not offered are answered as the SDK answers them", async (t) => {
+test("invalid arguments, unknown actions, and unknown tool names return tool errors", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { cwd: project });
   const types = join(project, "src/Types.elm");
-  const invalid = (tool, issues) => ({
-    text: `MCP error -32602: Input validation error: Invalid arguments for tool ${tool}: ${JSON.stringify(issues, null, 2)}`,
-    isError: true,
-  });
 
-  assert.deepEqual(
-    await callTool(client, "elm_rename_function", { file_path: types, line: 0, character: 0, old_name: "x" }),
-    invalid("elm_rename_function", [{ code: "invalid_type", expected: "string", received: "undefined", path: ["newName"], message: "Required" }])
-  );
-  assert.deepEqual(
-    await callTool(client, "elm_definition", { file_path: types, line: 1.5, character: 0 }),
-    invalid("elm_definition", [
-      { code: "invalid_type", expected: "integer", received: "float", message: "Expected integer, received float", path: ["line"] },
-    ])
-  );
-  // No arguments at all are no empty set of arguments
-  assert.deepEqual(
-    await callTool(client, "elm_symbols", undefined),
-    invalid("elm_symbols", [{ code: "invalid_type", expected: "object", received: "undefined", path: [], message: "Required" }])
-  );
-  assert.deepEqual(await callTool(client, "elm_nope", { file_path: types }), {
-    text: "MCP error -32602: Tool elm_nope not found",
-    isError: true,
-  });
-  // An argument the tool does not take is dropped
-  const symbols = await callTool(client, "elm_symbols", { file_path: types, extra: 1 });
-  assert.deepEqual(symbols, { text: (await callTool(client, "elm_symbols", { file_path: types })).text, isError: false });
+  const missingNew = await callTool(client, "elm", { action: "rename", params: { file: types, line: 0, char: 0, old_name: "x", kind: "function" } });
+  assert.equal(missingNew.isError, true);
+  assert.match(missingNew.text, /Invalid arguments for elm_rename_function/);
+
+  const badLine = await callTool(client, "elm", { action: "definition", params: { file: types, line: 1.5, char: 0 } });
+  assert.equal(badLine.isError, true);
+  assert.match(badLine.text, /Expected integer, received float/);
+
+  const noArgs = await callTool(client, "elm", undefined);
+  assert.equal(noArgs.isError, true);
+  assert.match(noArgs.text, /Arguments must be an object/);
+
+  const badAction = await callTool(client, "elm", { action: "nope", params: { file: types } });
+  assert.equal(badAction.isError, true);
+  assert.match(badAction.text, /Unknown action "nope"/);
+
+  const badTool = await client.callTool({ name: "elm_nope", arguments: {} });
+  assert.equal(badTool.isError, true);
+  assert.match(badTool.content[0].text, /Tool elm_nope not found/);
+
+  // Extra params are ignored cleanly
+  const symbols = await callTool(client, "elm", { action: "symbols", params: { file: types, extra: 1 } });
+  assert.deepEqual(symbols, await callTool(client, "elm", { action: "symbols", params: { file: types } }));
 });
 
 test("a module stays in the index while its file is there, whatever the server is told about a move", async (t) => {

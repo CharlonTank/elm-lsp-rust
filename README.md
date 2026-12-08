@@ -91,12 +91,12 @@ Append these to the arguments of `mcp-wrapper/index.mjs` in your harness's confi
 
 | Option | Effect |
 |--------|--------|
-| `--read-only` | Offers only the nine tools that never edit a source file |
+| `--read-only` | Offers only the read-only actions on the `elm` tool (sets `readOnlyHint: true`) |
 | `--project-tools` | Takes the compiler and `elm-format` from a project's `node_modules/.bin` when they are there. Only for projects you trust |
 | `--elm-projects-only` | Exits at once unless the working directory, or a direct child of it, holds an `elm.json`. The harness then lists the server as not connected |
 | `--http`, `--host`, `--port` | Serves over HTTP instead of stdio, see [Shared MCP server](#shared-mcp-server-manual-http). `--host` and `--port` need `--http` |
 
-Every tool carries MCP annotations. Nine are marked read-only: `elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_code_actions`, `elm_notify_file_changed` and the three `elm_prepare_*` previews. The rest are marked as writing to disk, so a harness that reads annotations asks before it runs them. Read-only means that a tool edits no source file. `elm_diagnostics` still runs the compiler, which writes its cache to `elm-stuff/` and downloads packages it does not have yet.
+The MCP server exposes one `elm` tool (`{ action, params }`) instead of 22 separate schemas, cutting upfront context from ~6,100 tokens to ~205 tokens. With `--read-only`, the tool sets `readOnlyHint: true` and refuses write actions; `diagnostics` still runs the compiler, which writes `elm-stuff/` and fetches missing packages. All 22 underlying tools remain available directly through `mcp-wrapper/cli.mjs`.
 
 Diagnostics build a Lamdera project with `lamdera` and any other project with `elm`. The compiler and `elm-format` are found on `PATH`. With `--project-tools`, a copy in the project's `node_modules/.bin` wins, so a project gets the versions it pins. That also lets a repository choose the program these tools run, and a harness may call `elm_diagnostics` without asking first. Turn it on only for code you trust.
 
@@ -158,32 +158,28 @@ When the harness closes the server's input, the server answers the requests it h
 
 **Remove field.** `elm_remove_field` uses whole-project type inference to remove the field from the type alias, record literals, record updates and record patterns, turning a single-field update into its base record and a single-field pattern into `_`. Reads, accessors and variables bound by record patterns become `Debug.todo`, and `elm_prepare_remove_field` counts those pattern variables on their own line. Both tools refuse, changing nothing and naming the place, where another alias or package record shares the field, where the alias is called as a constructor, where the field is the only one using a type variable of the alias, or where code using a field of that name cannot be typed.
 
-## MCP tools (22 total)
+## MCP tool (single unified `elm` tool)
 
-| Tool | Description |
-|------|-------------|
-| `elm_definition` | Go to definition |
-| `elm_references` | Find all references |
-| `elm_symbols` | List file symbols |
-| `elm_diagnostics` | Get compiler errors for a file and what it imports |
-| `elm_code_actions` | Get available actions |
-| `elm_apply_code_action` | Apply a code action |
-| `elm_format` | Format file |
-| `elm_rename_variant` | Rename a variant |
-| `elm_rename_type` | Rename a type |
-| `elm_rename_function` | Rename a function |
-| `elm_rename_field` | Rename a record field |
-| `elm_move_function` | Move function to module |
-| `elm_rename_file` | Rename an Elm file |
-| `elm_move_file` | Move an Elm file |
-| `elm_notify_file_changed` | Notify LSP of external file changes |
-| `elm_prepare_add_variant` | Check what adding a variant would affect |
-| `elm_add_variant` | Add variant with auto case branch updates |
-| `elm_prepare_remove_variant` | Check what removing a variant would affect |
-| `elm_remove_variant` | Remove variant with auto pattern removal |
-| `elm_prepare_remove_field` | Check what removing a field would affect |
-| `elm_remove_field` | Remove field from type alias |
-| `elm_generate_erd` | Generate Mermaid ERD from type |
+Call `elm` with `{ action, params }` (or call the underlying `elm_*` tool names directly via `mcp-wrapper/cli.mjs`):
+
+| Action | Description |
+|--------|-------------|
+| `definition` | Go to definition |
+| `references` | Find all references |
+| `symbols` | List file symbols (paginated) |
+| `diagnostics` | Get compiler errors for a file and what it imports |
+| `code_actions` | List available code actions, or apply one with `apply` |
+| `format` | Format file |
+| `rename` | Rename a variant, type, function, or record field (`kind?`) |
+| `move_function` | Move function to another module |
+| `rename_file` | Rename an Elm file |
+| `move_file` | Move an Elm file |
+| `notify_file_changed` | Notify LSP of external file changes |
+| `add_variant` | Preview (`dry_run: true`) or add variant with case branches |
+| `remove_variant` | Preview (`dry_run: true`) or remove variant with pattern removal |
+| `remove_field` | Preview (`dry_run: true`) or remove field from type alias |
+| `erd` | Generate Mermaid ERD from type |
+| `help` | Get detailed parameter help for any action |
 
 ## Building from source
 
