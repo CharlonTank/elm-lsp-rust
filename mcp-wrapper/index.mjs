@@ -39,20 +39,14 @@ const OPTIONS_WITH_VALUE = ["--host", "--port"];
 const ELM_TOOL = {
   name: "elm",
   description:
-    "Elm LSP (abs paths, 0-indexed line/UTF-8 byte char). Actions:\n" +
-    "definition|references(file,line,char)\n" +
-    "symbols(file,offset?,limit?)\n" +
-    "diagnostics|format(file)\n" +
-    "code_actions(file,line,char,end_line?,end_char?,apply?)\n" +
-    "rename(file,line,char,old_name,new_name,kind?:variant|type|function|field)\n" +
-    "move_function(file,line,char?,name,target)\n" +
-    "rename_file(file,new_name)\n" +
-    "move_file(file,target)\n" +
-    "notify_file_changed(old_path,new_path)\n" +
-    "add_variant(file,type,variant,args?,branches?,dry_run?)\n" +
-    "remove_variant|remove_field(file,line,char,name?,dry_run?)\n" +
-    "erd(file,type)\n" +
-    "help(action?)",
+    "Elm LSP (abs paths, 0-indexed line/UTF-8 byte char). Prefer over manual edits: one call updates all callers, imports, and case branches.\n" +
+    "rename(file,line,char,old_name,new_name,kind?:variant|type|function|field): type-aware project rename\n" +
+    "move_function(file,line,char?,name,target): move fn and update all imports/callers\n" +
+    "add_variant(file,type,variant,args?,branches?,dry_run?): add variant and Debug.todo case branches project-wide\n" +
+    "remove_variant|remove_field(file,line,char,name,dry_run?): remove branches/fields and replace uses with Debug.todo\n" +
+    "rename_file(file,new_name)|move_file(file,target): update module and imports\n" +
+    "definition|references(file,line,char)|symbols(file,offset?,limit?)|diagnostics|format(file)\n" +
+    "code_actions(file,line,char,end_line?,end_char?,apply?)|notify_file_changed(old_path,new_path)|erd(file,type)|help(action?)",
   inputSchema: {
     type: "object",
     properties: {
