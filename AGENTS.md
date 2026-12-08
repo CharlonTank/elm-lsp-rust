@@ -47,7 +47,7 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 
 ## MCP Tool
 
-Single unified tool `elm` accepting `{ action, params }` (~205 tokens vs ~6,100 for 22 tools).
+Single unified tool `elm` accepting `{ action, params }` (~270 tokens vs ~6,100 for 22 tools).
 Actions: `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions` (list + `apply`), `rename` (`variant|type|function|field`), `move_function`, `rename_file`, `move_file`, `notify_file_changed`, `add_variant` (`dry_run` + execute), `remove_variant` (`dry_run` + execute), `remove_field` (`dry_run` + execute), `erd`, `help`.
 All 22 underlying `elm_*` tools remain exposed through `mcp-wrapper/cli.mjs`.
 

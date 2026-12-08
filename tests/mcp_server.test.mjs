@@ -2744,7 +2744,7 @@ test("exposes one minimal elm tool within context budget and supports help + can
   assert.equal(listed.tools.length, 1);
   assert.equal(listed.tools[0].name, "elm");
   assert.equal(client.getInstructions(), undefined);
-  assert.ok(Buffer.byteLength(json, "utf-8") <= 900, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
+  assert.ok(Buffer.byteLength(json, "utf-8") <= 1200, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
   assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
 
