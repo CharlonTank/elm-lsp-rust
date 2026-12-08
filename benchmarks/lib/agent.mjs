@@ -6,16 +6,12 @@
 
 import { execFileSync } from "child_process";
 import { createHash } from "crypto";
-import { createWriteStream, lstatSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from "fs";
-import { tmpdir } from "os";
+import { createWriteStream, lstatSync, readFileSync, readlinkSync, statSync } from "fs";
 import { basename, join, relative, resolve } from "path";
 import { RUST_LSP_PATH } from "../../mcp-wrapper/lsp-client.mjs";
 import { ARMS, REPO_ROOT } from "./arms.mjs";
 import { OWN_SETTINGS, ownEnvironment } from "./git.mjs";
-import { claudeCode } from "./harnesses/claude-code.mjs";
 import { Interrupted, runGroup } from "./process.mjs";
-
-export { ARMS };
 
 // What the binary of the language server is built from, as git pathspecs. The programs under
 // src/bin are binaries of their own, and an edit to one of them leaves the server as it was.
@@ -156,7 +152,7 @@ export const benchmarkVersion = () => stateOfSources(REPO_ROOT, BENCHMARK_SOURCE
  * Start the lsp arm's MCP command, as a session does, before any session is paid for.
  * `env` is the environment that the harness of the run gives its sessions.
  */
-export async function assertMcpServer({ cwd = REPO_ROOT, timeoutMs = 10000, mcpServers = ARMS.lsp.mcpServers, env = claudeCode.environment() } = {}) {
+export async function assertMcpServer({ cwd = REPO_ROOT, timeoutMs = 10000, mcpServers = ARMS.lsp.mcpServers, env }) {
   for (const [name, { command, args }] of Object.entries(mcpServers)) {
     let send;
     // The id of the request whose answer is awaited: 1 for initialize, 2 for tools/list, null once a tool is listed
@@ -191,11 +187,8 @@ export async function assertMcpServer({ cwd = REPO_ROOT, timeoutMs = 10000, mcpS
             send({ jsonrpc: "2.0", method: "notifications/initialized" });
             request(2, "tools/list");
             return;
-          } else {
-            const offered = Array.isArray(message.result?.tools) ? message.result.tools : [];
-            if (offered.some((tool) => typeof tool?.name === "string" && tool.name.length > 0)) awaited = null;
-            else problem = "listed no tools";
-          }
+          } else if (message.result?.tools?.length > 0) awaited = null;
+          else problem = "listed no tools";
           end();
         },
       });
@@ -238,24 +231,22 @@ export function execOf(command, { cwd, env, deadline }) {
  * started. Rejects when the session cannot be started or was interrupted, and
  * when what the harness made for it could not be removed as it should.
  * @param {object} options
- * @param {import("./harness.mjs").Harness} [options.harness]  Claude Code unless named
+ * @param {import("./harness.mjs").Harness} options.harness
  * @param {string[]} options.command  The harness's executable, as argv. Tests pass a stand-in.
  * @param {string} [options.effort]  One of the harness's efforts, or none for its default for the model
  * @param {string[]} [options.tools]  Built-in tools of the session. Both arms get the same ones.
  * @param {number | null} [options.maxTokens]  Ends a session that has spent more, where the harness counts them as it goes
  * @param {number} options.timeoutMs  Holds what the harness does before the session, and the session itself
  * @param {string} options.transcriptPath  Every event is appended here as it arrives
- * @param {string} [options.home]  An empty directory for what the harness makes for the session, which the caller
- *   removes. Without it, one is made among the system's temporary files and removed here.
+ * @param {string} options.home  An empty directory for what the harness makes for the session, which the caller removes
  * @param {number} [options.graceMs]  How long a session over its time limit has to end by itself
  * @param {(session: import("./harness.mjs").Summary) => boolean} [options.stopIf]  Asked once an event that
  *   describes the session's setup is there. True ends the session at that point.
  * @returns {Promise<import("./harness.mjs").Summary & { wallMs: number, timedOut: boolean }>}  `wallMs` from the
  *   start of the session itself, after what the harness did before it
  */
-export async function runAgent({ harness = claudeCode, command, cwd, prompt, model, effort, arm, tools = harness.tools, maxBudgetUsd, maxTokens, timeoutMs, transcriptPath, home, graceMs, stopIf }) {
+export async function runAgent({ harness, command, cwd, prompt, model, effort, arm, tools = harness.tools, maxBudgetUsd, maxTokens, timeoutMs, transcriptPath, home, graceMs, stopIf }) {
   const deadline = Date.now() + timeoutMs;
-  const own = home ?? realpathSync(mkdtempSync(join(tmpdir(), "elm-benchmark-home-")));
   const exec = execOf(command, { cwd, env: harness.environment(effort), deadline });
   const events = [];
   let session = null;
@@ -273,7 +264,7 @@ export async function runAgent({ harness = claudeCode, command, cwd, prompt, mod
         throw new Error(`${harness.name} did not say which version it is, so its session cannot be held to the run's. ${error.message}`);
       }
     }
-    session = await harness.start({ command, cwd, prompt, model, effort, arm, tools, maxBudgetUsd, home: own, exec });
+    session = await harness.start({ prompt, model, effort, arm, tools, maxBudgetUsd, home, exec });
     transcript = createWriteStream(transcriptPath);
     // A transcript that cannot be written fails the session below, where it can be caught
     let unwritten = null;
@@ -320,7 +311,6 @@ export async function runAgent({ harness = claudeCode, command, cwd, prompt, mod
     // What the harness made for the session goes, whatever became of the session. Where that went wrong, a
     // session that ended is no result, and one that failed already says why it failed.
     const left = session?.finish?.() ?? null;
-    if (home === undefined) rmSync(own, { recursive: true, force: true });
     if (transcript) await new Promise((resolve) => (transcript.destroyed ? resolve() : transcript.end(resolve)));
     if (left && ended) throw new Error(left);
     if (left) console.error(left);

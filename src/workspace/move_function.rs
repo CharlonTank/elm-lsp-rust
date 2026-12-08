@@ -6,8 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tower_lsp::lsp_types::*;
 
-use super::resolve::{text, walk, Declared, ModuleView, Occurrence, Site};
+use super::resolve::{
+    declarations, holder_of, local_binding, walk, Declared, ModuleView, Occurrence, Site,
+    CORE_VARIANTS,
+};
 use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
+use crate::field_inference::text;
+use crate::parser::range_of;
 
 /// The modules every Elm module imports without a line for it, each with the
 /// qualifier it goes by.
@@ -69,9 +74,6 @@ const DEFAULT_TYPES: &[&str] = &[
     "Int", "Float", "Bool", "Order", "Never", "List", "Maybe", "Result", "String", "Char",
     "Program", "Cmd", "Sub",
 ];
-const DEFAULT_CONSTRUCTORS: &[&str] = &[
-    "True", "False", "LT", "EQ", "GT", "Just", "Nothing", "Ok", "Err",
-];
 const DEFAULT_OPERATORS: &[&str] = &[
     "+", "-", "*", "/", "//", "^", "==", "/=", "<", ">", "<=", ">=", "&&", "||", "++", "<|", "|>",
     "<<", ">>", "::",
@@ -82,7 +84,9 @@ fn is_default_name(namespace: Namespace, name: &str) -> bool {
     match namespace {
         Namespace::Value => DEFAULT_VALUES.contains(&name),
         Namespace::Type => DEFAULT_TYPES.contains(&name),
-        Namespace::Constructor => DEFAULT_CONSTRUCTORS.contains(&name),
+        Namespace::Constructor => CORE_VARIANTS
+            .iter()
+            .any(|(_, variants)| variants.contains(&name)),
     }
 }
 
@@ -128,17 +132,9 @@ struct Uses {
     namesake: Option<Range>,
 }
 
-/// How a module can name another one with a qualifier.
-enum Qualified {
-    /// Through an import, under this qualifier
-    As(String),
-    /// Through an import that it gets, or through the default imports
-    Anew(String),
-}
-
 impl Workspace {
     /// Where a name of the project stands, for a reason given to the agent
-    fn place(&self, path: &Path, range: &Range) -> String {
+    pub(super) fn place(&self, path: &Path, range: &Range) -> String {
         let shown = path.strip_prefix(&self.root_path).unwrap_or(path);
         format!("{}:{}", shown.display(), range.start.line + 1)
     }
@@ -155,15 +151,7 @@ impl Workspace {
         target_path: &Path,
     ) -> anyhow::Result<Result<MovePlan, String>> {
         let views = self.module_views()?;
-        let declared: BTreeMap<String, Declared> = views
-            .iter()
-            .map(|view| {
-                (
-                    view.module.module_name.clone(),
-                    Declared::of(view.tree.root_node(), &view.source),
-                )
-            })
-            .collect();
+        let declared = declarations(&views);
         let find = |path: &Path| views.iter().position(|view| view.module.path == path);
         let source_at = find(source_path).ok_or_else(|| {
             anyhow::anyhow!("{} is no module of the project", source_path.display())
@@ -202,9 +190,10 @@ impl Workspace {
             )));
         }
         let within = |range: &Range| {
-            parts
-                .iter()
-                .any(|part| contains(&range_of_node(*part), range))
+            parts.iter().any(|part| {
+                let part = range_of(*part);
+                part.start <= range.start && range.end <= part.end
+            })
         };
 
         let mut plan = MovePlan::default();
@@ -269,29 +258,23 @@ impl Workspace {
 
         // Elm lets no local name hide a top-level one of its module
         for part in &parts {
-            let mut binders = Vec::new();
-            local_binders(*part, &source.source, &mut binders);
-            if let Some((name, range)) = binders
-                .iter()
-                .find(|(name, _)| target_declared.has(Namespace::Value, name))
-            {
+            if let Some(name) = local_binding(*part, &source.source, &|name| {
+                target_declared.has(Namespace::Value, name)
+            }) {
                 return Ok(Err(format!(
                     "at {} the function binds {}, which {} declares, and the compiler does not let one hide the other",
-                    self.place(&source.module.path, range),
-                    name,
+                    self.place(&source.module.path, &range_of(name)),
+                    text(name, &source.source),
                     target_name
                 )));
             }
         }
-        let mut target_binders = Vec::new();
-        local_binders(target.tree.root_node(), &target.source, &mut target_binders);
-        if let Some((_, range)) = target_binders
-            .iter()
-            .find(|(name, _)| name == function_name)
-        {
+        if let Some(name) = local_binding(target.tree.root_node(), &target.source, &|name| {
+            name == function_name
+        }) {
             return Ok(Err(format!(
                 "at {} {} binds a local {}, which the moved function would be hidden by",
-                self.place(&target.module.path, range),
+                self.place(&target.module.path, &range_of(name)),
                 target_name,
                 function_name
             )));
@@ -300,7 +283,8 @@ impl Workspace {
         // The old module calls the function elsewhere. It cannot name itself with a qualifier.
         let home = self.uses_of_moved(&declared, source, source_name, function_name, &within);
         plan.called_at_home = home.bare;
-        if home.bare && !imports(source, target_name) {
+        let imports = &source.module.imports;
+        if home.bare && !imports.iter().any(|i| i.module_name == target_name) {
             new_edges.push((source_name.to_string(), target_name.to_string()));
         }
 
@@ -337,18 +321,12 @@ impl Workspace {
             if !uses.bare && uses.qualified.is_empty() {
                 continue;
             }
-            let qualifier = match qualifier_in(&view.module.imports, target_name) {
-                Some(qualifier) => qualifier,
-                None => {
-                    return Ok(Err(format!(
-                        "{} names other modules by {} as well, so a call of {} through it could mean either",
-                        view.module.module_name, target_name, function_name
-                    )))
-                }
-            };
-            let lacks_import = matches!(qualifier, Qualified::Anew(_));
-            let qualifier = match qualifier {
-                Qualified::As(qualifier) | Qualified::Anew(qualifier) => qualifier,
+            let Some((qualifier, lacks_import)) = qualifier_in(&view.module.imports, target_name)
+            else {
+                return Ok(Err(format!(
+                    "{} names other modules by {} as well, so a call of {} through it could mean either",
+                    view.module.module_name, target_name, function_name
+                )));
             };
             if !uses.qualified.is_empty() {
                 plan.edits.insert(
@@ -499,19 +477,14 @@ impl Workspace {
         {
             return Ok((None, None));
         }
-        let (qualifier, import) = match qualifier_in(&target.module.imports, module) {
-            Some(Qualified::As(qualifier)) => (qualifier, None),
-            Some(Qualified::Anew(qualifier)) => {
-                let default = DEFAULT_IMPORTS.iter().any(|(each, _)| *each == module);
-                (qualifier, (!default).then(|| module.to_string()))
-            }
-            None => {
-                return Err(format!(
-                    "{} names other modules by {} as well, so {} would be ambiguous there",
-                    target_name, module, name
-                ))
-            }
+        let Some((qualifier, lacks_import)) = qualifier_in(&target.module.imports, module) else {
+            return Err(format!(
+                "{} names other modules by {} as well, so {} would be ambiguous there",
+                target_name, module, name
+            ));
         };
+        let default = DEFAULT_IMPORTS.iter().any(|(each, _)| *each == module);
+        let import = (lacks_import && !default).then(|| module.to_string());
         let written = format!("{}.{}", qualifier, name);
         let as_written = match occurrence.qualifier {
             Some(own) => format!("{}.{}", own, name),
@@ -569,7 +542,7 @@ impl Workspace {
             if !reachable {
                 return Some(format!(
                     "at {} the function uses the operator {}, which no import of {} exposes",
-                    self.place(&source.module.path, &range_of_node(operator)),
+                    self.place(&source.module.path, &range_of(operator)),
                     operator_text,
                     target.module.module_name
                 ));
@@ -637,30 +610,10 @@ fn declared_name<'s>(node: tree_sitter::Node, source: &'s str) -> Option<&'s str
     }
 }
 
-fn range_of_node(node: tree_sitter::Node) -> Range {
-    let (start, end) = (node.start_position(), node.end_position());
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
-}
-
-fn contains(outer: &Range, inner: &Range) -> bool {
-    let at = |position: &Position| (position.line, position.character);
-    at(&outer.start) <= at(&inner.start) && at(&inner.end) <= at(&outer.end)
-}
-
 /// Whether the name at `range` is the record of a record update, as in
 /// `{ record | field = 1 }`
 fn is_record_base(view: &ModuleView, range: &Range) -> bool {
-    let point = |position: &Position| {
-        tree_sitter::Point::new(position.line as usize, position.character as usize)
-    };
-    view.tree
-        .root_node()
-        .descendant_for_point_range(point(&range.start), point(&range.end))
-        .and_then(|node| node.parent())
-        .is_some_and(|parent| parent.kind() == "record_base_identifier")
+    holder_of(&view.tree, range).is_some_and(|parent| parent.kind() == "record_base_identifier")
 }
 
 /// The place of a name with its qualifier, which a qualified name has right
@@ -674,7 +627,11 @@ fn whole_name(occurrence: &Occurrence) -> Range {
 }
 
 /// Every node of `kind` below `node`
-fn collect_kind<'t>(node: tree_sitter::Node<'t>, kind: &str, out: &mut Vec<tree_sitter::Node<'t>>) {
+pub(super) fn collect_kind<'t>(
+    node: tree_sitter::Node<'t>,
+    kind: &str,
+    out: &mut Vec<tree_sitter::Node<'t>>,
+) {
     if node.kind() == kind {
         out.push(node);
     }
@@ -684,33 +641,12 @@ fn collect_kind<'t>(node: tree_sitter::Node<'t>, kind: &str, out: &mut Vec<tree_
     }
 }
 
-/// The names that patterns and the declarations of a `let` bind below
-/// `node`, which no top-level name of the module may share.
-fn local_binders(node: tree_sitter::Node, source: &str, out: &mut Vec<(String, Range)>) {
-    let top_level = node.parent().is_some_and(|parent| parent.kind() == "file");
-    match node.kind() {
-        "lower_pattern" => out.push((text(node, source).to_string(), range_of_node(node))),
-        "value_declaration" if !top_level => {
-            if let Some(name) = node
-                .child_by_field_name("functionDeclarationLeft")
-                .and_then(|left| left.child(0))
-            {
-                out.push((text(name, source).to_string(), range_of_node(name)));
-            }
-        }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        local_binders(child, source, out);
-    }
-}
-
 /// The qualifier under which a module with these imports names `module`: the
 /// first import of it whose qualifier no import of another module shares, or
-/// the whole name, or the default qualifier, for one it would import anew.
+/// the whole name, or the default qualifier, for one it would import anew,
+/// which the second part of the answer tells.
 /// `None` where another module goes by every such qualifier.
-fn qualifier_in(imports: &[ImportInfo], module: &str) -> Option<Qualified> {
+fn qualifier_in(imports: &[ImportInfo], module: &str) -> Option<(String, bool)> {
     let qualifier_of = |import: &ImportInfo| {
         import
             .alias
@@ -731,21 +667,13 @@ fn qualifier_in(imports: &[ImportInfo], module: &str) -> Option<Qualified> {
         return own
             .into_iter()
             .find(|qualifier| !shared(qualifier))
-            .map(Qualified::As);
+            .map(|qualifier| (qualifier, false));
     }
     let anew = DEFAULT_IMPORTS
         .iter()
         .find(|(each, _)| *each == module)
         .map_or(module, |(_, qualifier)| qualifier);
-    (!shared(anew)).then(|| Qualified::Anew(anew.to_string()))
-}
-
-/// Whether a module imports `module`
-fn imports(view: &ModuleView, module: &str) -> bool {
-    view.module
-        .imports
-        .iter()
-        .any(|import| import.module_name == module)
+    (!shared(anew)).then(|| (anew.to_string(), true))
 }
 
 #[cfg(test)]

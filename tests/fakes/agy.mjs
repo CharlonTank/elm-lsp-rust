@@ -11,7 +11,6 @@
  *
  *   FAKE_AGENT=solve        carry out a "Rename the function" prompt, with a shell command or the language server's tool
  *   FAKE_AGENT=idle         change nothing
- *   FAKE_AGENT=break        leave a file the stand-in compiler rejects
  *   FAKE_AGENT=unreachable  end on an exhausted quota before the model answered once
  *   FAKE_AGENT=limited      start to work, and end on the quota of the subscription
  *   FAKE_AGENT=quota        start to work, and end on the quota with an error that names no reason
@@ -141,9 +140,9 @@ if (mode === "busy" || mode === "greedy") {
 }
 if (mode === "solve" && definition.includes("elm-lsp")) {
   tool("call_mcp_tool", { ServerName: "elm-lsp", ToolName: "elm_rename_function", Arguments: {} });
-} else if (["solve", "break", "serverless"].includes(mode)) {
+} else if (["solve", "serverless"].includes(mode)) {
   tool("edit_file", { TargetFile: "src/Main.elm" });
 }
-work(prompt, mode === "break" ? "break" : mode === "idle" || mode === "hooked" ? "idle" : "solve");
+if (mode !== "idle" && mode !== "hooked") work(prompt);
 answer(3000, 60);
 result({ response: "Done." });

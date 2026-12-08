@@ -3,30 +3,17 @@
 //! Contains functions for renaming and moving Elm files, updating module
 //! declarations and imports across the workspace.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use tower_lsp::lsp_types::*;
 
+use super::resolve::{split_qid, Declared, Namespace};
 use super::{
     composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
     LAMDERA_PROTECTED_FILES,
 };
-use crate::parser::ElmParser;
-
-/// Check if a file is a protected Lamdera file (must be at root of src/)
-fn is_lamdera_protected_file(path: &Path) -> bool {
-    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-        if LAMDERA_PROTECTED_FILES.contains(&file_name) {
-            // Check if parent directory is "src" (the file is at root of src/)
-            if let Some(parent) = path.parent() {
-                if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) {
-                    return parent_name == "src";
-                }
-            }
-        }
-    }
-    false
-}
+use crate::field_inference::text;
+use crate::parser::{range_of, ElmParser};
 
 /// `path` with each part that the disk does not hold yet in the form a
 /// module's name has, every accent written as one letter. A file system that
@@ -49,29 +36,12 @@ fn with_new_names_composed(path: &Path) -> PathBuf {
 impl Workspace {
     /// Rename a file and update its module declaration + all imports
     pub fn rename_file(&self, uri: &Url, new_name: &str) -> anyhow::Result<FileOperationResult> {
-        let old_path = uri
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
-
-        // Block renaming protected Lamdera files (only at root of src/)
-        if self.is_lamdera_project && is_lamdera_protected_file(&old_path) {
-            if let Some(file_name) = old_path.file_name().and_then(|n| n.to_str()) {
-                return Err(anyhow::anyhow!(
-                    "Cannot rename {} in a Lamdera project - this file is required by Lamdera",
-                    file_name
-                ));
-            }
-        }
+        let (old_path, content, old_module_name) = self.file_to_change(uri, "rename")?;
 
         // Validate new name
         if !new_name.ends_with(".elm") {
             return Err(anyhow::anyhow!("New name must end with .elm"));
         }
-
-        // Get old module name from file content
-        let content = std::fs::read_to_string(&old_path)?;
-        let old_module_name = extract_module_name_from_content(&content)
-            .ok_or_else(|| anyhow::anyhow!("Could not extract module name from file"))?;
 
         // Compute new module name (just the filename without .elm)
         // Only the one ending: "Text.elm.elm" is no name of a module
@@ -110,62 +80,24 @@ impl Workspace {
             self.module_name_at(&new_path)?
         };
 
-        // Collect all edits
-        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
-
-        // 1. Update module declaration in the file itself
-        if let Some(name_range) = find_module_name_range(&content) {
-            changes.entry(uri.clone()).or_default().push(TextEdit {
-                range: name_range,
-                new_text: new_module_name.clone(),
-            });
-        }
-
-        // 2. Update all imports across the workspace
-        let files_updated = self.update_imports_of_file(
-            &old_path,
-            &old_module_name,
-            &new_module_name,
+        self.relocated(
             uri,
-            &mut changes,
-        )?;
-        self.update_exposed_modules(&old_module_name, &new_module_name, &mut changes)?;
-
-        Ok(FileOperationResult {
+            &old_path,
+            &content,
             old_module_name,
+            new_path,
             new_module_name,
-            old_path: old_path.to_string_lossy().to_string(),
-            new_path: new_path.to_string_lossy().to_string(),
-            files_updated,
-            changes,
-        })
+        )
     }
 
     /// Move a file to a new location and update its module declaration + all imports
     pub fn move_file(&self, uri: &Url, target_path: &str) -> anyhow::Result<FileOperationResult> {
-        let old_path = uri
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
-
-        // Block moving protected Lamdera files (only at root of src/)
-        if self.is_lamdera_project && is_lamdera_protected_file(&old_path) {
-            if let Some(file_name) = old_path.file_name().and_then(|n| n.to_str()) {
-                return Err(anyhow::anyhow!(
-                    "Cannot move {} in a Lamdera project - this file is required by Lamdera",
-                    file_name
-                ));
-            }
-        }
+        let (old_path, content, old_module_name) = self.file_to_change(uri, "move")?;
 
         // Validate target path
         if !target_path.ends_with(".elm") {
             return Err(anyhow::anyhow!("Target path must end with .elm"));
         }
-
-        // Get old module name from file content
-        let content = std::fs::read_to_string(&old_path)?;
-        let old_module_name = extract_module_name_from_content(&content)
-            .ok_or_else(|| anyhow::anyhow!("Could not extract module name from file"))?;
 
         // The full new path. A relative target starts at the workspace root.
         let new_path =
@@ -179,25 +111,75 @@ impl Workspace {
         // so that path is the module's name
         let new_module_name = self.module_name_at(&new_path)?;
 
-        // Collect all edits
-        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        self.relocated(
+            uri,
+            &old_path,
+            &content,
+            old_module_name,
+            new_path,
+            new_module_name,
+        )
+    }
 
-        // 1. Update module declaration in the file itself
-        if let Some(name_range) = find_module_name_range(&content) {
+    /// The path, the text and the module name of a file to rename or move,
+    /// which no file that Lamdera needs at the root of src may be
+    fn file_to_change(&self, uri: &Url, verb: &str) -> anyhow::Result<(PathBuf, String, String)> {
+        let path = uri
+            .to_file_path()
+            .map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
+        let file_name = path.file_name().and_then(|name| name.to_str());
+        let is_in_src = path.parent().is_some_and(|parent| parent.ends_with("src"));
+        if let Some(name) = file_name.filter(|name| LAMDERA_PROTECTED_FILES.contains(name)) {
+            if self.is_lamdera_project && is_in_src {
+                anyhow::bail!(
+                    "Cannot {} {} in a Lamdera project - this file is required by Lamdera",
+                    verb,
+                    name
+                );
+            }
+        }
+        let content = std::fs::read_to_string(&path)?;
+        let module_name = extract_module_name_from_content(&content)
+            .ok_or_else(|| anyhow::anyhow!("Could not extract module name from file"))?;
+        Ok((path, content, module_name))
+    }
+
+    /// The edits that give a module the name of its new place: in its
+    /// declaration, in its importers and in the elm.json of a package
+    fn relocated(
+        &self,
+        uri: &Url,
+        old_path: &Path,
+        content: &str,
+        old_module_name: String,
+        new_path: PathBuf,
+        new_module_name: String,
+    ) -> anyhow::Result<FileOperationResult> {
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        if let Some(name_range) = find_module_name_range(content) {
             changes.entry(uri.clone()).or_default().push(TextEdit {
                 range: name_range,
                 new_text: new_module_name.clone(),
             });
         }
-
-        // 2. Update all imports across the workspace
-        let files_updated = self.update_imports_of_file(
-            &old_path,
-            &old_module_name,
-            &new_module_name,
-            uri,
-            &mut changes,
-        )?;
+        // A copy that still declares the module of the file it was made from
+        // waits for that name, and nothing imports it: the importers of the
+        // name are the other file's.
+        let holds_the_name = self
+            .modules
+            .get(&old_module_name)
+            .is_some_and(|module| is_same_file(&module.path, old_path));
+        let files_updated = if holds_the_name {
+            self.update_importers(
+                &old_module_name,
+                &new_module_name,
+                uri,
+                content,
+                &mut changes,
+            )?
+        } else {
+            0
+        };
         self.update_exposed_modules(&old_module_name, &new_module_name, &mut changes)?;
 
         Ok(FileOperationResult {
@@ -210,54 +192,30 @@ impl Workspace {
         })
     }
 
-    /// Update the imports of the module in the file at `path`, when that file
-    /// is the one the module's importers mean. A copy that still declares the
-    /// module of the file it was made from waits for that name, and nothing
-    /// imports it: the importers of the name are the other file's.
-    fn update_imports_of_file(
-        &self,
-        path: &Path,
-        old_module: &str,
-        new_module: &str,
-        skip_uri: &Url,
-        changes: &mut HashMap<Url, Vec<TextEdit>>,
-    ) -> anyhow::Result<usize> {
-        let holds_the_name = self
-            .modules
-            .get(old_module)
-            .is_some_and(|module| is_same_file(&module.path, path));
-        if !holds_the_name {
-            return Ok(0);
-        }
-        self.update_imports_for_rename(old_module, new_module, skip_uri, changes)
-    }
-
-    /// Update all imports of old_module to new_module across the workspace
-    fn update_imports_for_rename(
+    /// Update all imports of old_module to new_module across the workspace,
+    /// and the names that are qualified with it. `home` is the module's file.
+    fn update_importers(
         &self,
         old_module: &str,
         new_module: &str,
-        skip_uri: &Url,
+        home: &Url,
+        home_content: &str,
         changes: &mut HashMap<Url, Vec<TextEdit>>,
     ) -> anyhow::Result<usize> {
         let mut files_updated = 0;
-        // What the renamed module exposes, read where a file needs it
-        let mut exposed: Option<HashSet<String>> = None;
+        // What the renamed module declares
+        let declared: BTreeMap<String, Declared> = self
+            .parser
+            .parse(home_content)
+            .map(|tree| Declared::of(tree.root_node(), home_content))
+            .map(|own| (old_module.to_string(), own))
+            .into_iter()
+            .collect();
 
-        for module in self.modules.values() {
-            let file_uri =
-                Url::from_file_path(&module.path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-
-            // Skip Evergreen files
-            if module.path.to_string_lossy().contains("/Evergreen/") {
+        for (module, file_uri) in self.iter_non_evergreen_modules() {
+            if &file_uri == home {
                 continue;
             }
-
-            // Skip the file being renamed/moved (already handled)
-            if &file_uri == skip_uri {
-                continue;
-            }
-
             let content = std::fs::read_to_string(&module.path)?;
             // A file that never writes the name neither imports the module nor uses it
             if !content.contains(old_module) {
@@ -278,7 +236,7 @@ impl Workspace {
                 .collect();
             for (_, name) in &imports {
                 changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: self.parser.node_to_range(*name),
+                    range: range_of(*name),
                     new_text: new_module.to_string(),
                 });
                 files_updated += 1;
@@ -302,33 +260,38 @@ impl Workspace {
                     && import_alias(*clause, &content) == Some(old_module)
                     && !name.is_some_and(|name| &content[name.byte_range()] == old_module)
             });
-            if shares_its_qualifier && exposed.is_none() {
-                exposed = Some(self.names_exposed_by(old_module)?);
-            }
 
             // The uses come from the parse tree, so a string or a comment that
             // spells the name is left as it is
-            for (qid, qualifier, member) in qualified_names(&tree, &content) {
-                if qualifier != old_module {
+            let mut pending = vec![tree.root_node()];
+            while let Some(node) = pending.pop() {
+                let namespace = match node.kind() {
+                    "module_declaration" | "import_clause" => continue,
+                    "value_qid" => Namespace::Value,
+                    "upper_case_qid" if node.parent().is_some_and(|p| p.kind() == "type_ref") => {
+                        Namespace::Type
+                    }
+                    "upper_case_qid" => Namespace::Constructor,
+                    _ => {
+                        let mut cursor = node.walk();
+                        pending.extend(node.children(&mut cursor));
+                        continue;
+                    }
+                };
+                let Some((Some(qualifier), name)) = split_qid(node, &content) else {
                     continue;
-                }
-                if shares_its_qualifier
-                    && !exposed.as_ref().is_some_and(|names| names.contains(member))
+                };
+                let name = text(name, &content);
+                if qualifier != old_module
+                    || shares_its_qualifier
+                        && !self.module_exposes(&declared, old_module, namespace, name)
                 {
                     continue;
                 }
-                let start = qid.start_position();
+                let start = range_of(node).start;
+                let end = Position::new(start.line, start.character + old_module.len() as u32);
                 changes.entry(file_uri.clone()).or_default().push(TextEdit {
-                    range: Range {
-                        start: Position {
-                            line: start.row as u32,
-                            character: start.column as u32,
-                        },
-                        end: Position {
-                            line: start.row as u32,
-                            character: (start.column + old_module.len()) as u32,
-                        },
-                    },
+                    range: Range::new(start, end),
                     new_text: new_module.to_string(),
                 });
             }
@@ -364,19 +327,6 @@ impl Workspace {
                 new_text: new_text.clone(),
             }));
         Ok(())
-    }
-
-    /// The names that the module of this name lets its importers qualify
-    fn names_exposed_by(&self, module_name: &str) -> anyhow::Result<HashSet<String>> {
-        let Some(module) = self.modules.get(module_name) else {
-            return Ok(HashSet::new());
-        };
-        let content = std::fs::read_to_string(&module.path)?;
-        Ok(self
-            .parser
-            .parse(&content)
-            .map(|tree| exposed_names(&tree, &content))
-            .unwrap_or_default())
     }
 }
 
@@ -489,10 +439,7 @@ fn declared_name(content: &str) -> Option<(String, Range)> {
     let name = header_clauses(&tree)
         .into_iter()
         .find_map(|(clause, name)| name.filter(|_| clause.kind() == "module_declaration"))?;
-    Some((
-        content[name.byte_range()].to_string(),
-        parser.node_to_range(name),
-    ))
+    Some((content[name.byte_range()].to_string(), range_of(name)))
 }
 
 /// The name of the module that a file declares, read from its text
@@ -511,127 +458,6 @@ fn import_alias<'a>(clause: tree_sitter::Node, content: &'a str) -> Option<&'a s
         .child_by_field_name("asClause")?
         .child_by_field_name("name")?;
     Some(&content[name.byte_range()])
-}
-
-/// Every qualified name in the code below the header, with its qualifier and
-/// the name behind it: "Utils.Extra.pad" gives "Utils.Extra" and "pad", and
-/// "Utils.Color" gives "Utils" and "Color". A value names its qualifier with
-/// all its upper-case parts, a type or a variant with all but the last.
-fn qualified_names<'t, 's>(
-    tree: &'t tree_sitter::Tree,
-    content: &'s str,
-) -> Vec<(tree_sitter::Node<'t>, &'s str, &'s str)> {
-    let mut found = Vec::new();
-    let mut pending = vec![tree.root_node()];
-    while let Some(node) = pending.pop() {
-        match node.kind() {
-            "module_declaration" | "import_clause" => continue,
-            "value_qid" | "upper_case_qid" => {
-                let mut cursor = node.walk();
-                let parts: Vec<_> = node
-                    .children(&mut cursor)
-                    .filter(|part| part.kind() != "dot")
-                    .collect();
-                if let [first, .., qualifier_end, member] = parts.as_slice() {
-                    found.push((
-                        node,
-                        &content[first.start_byte()..qualifier_end.end_byte()],
-                        &content[member.byte_range()],
-                    ));
-                } else if let [first, member] = parts.as_slice() {
-                    found.push((
-                        node,
-                        &content[first.byte_range()],
-                        &content[member.byte_range()],
-                    ));
-                }
-                continue;
-            }
-            _ => {}
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.children(&mut cursor));
-    }
-    found
-}
-
-/// The first child of a node that is of the kind
-pub(super) fn child_of_kind<'t>(
-    node: tree_sitter::Node<'t>,
-    kind: &str,
-) -> Option<tree_sitter::Node<'t>> {
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == kind);
-    found
-}
-
-/// The values, types and variants that a module exposes. A record alias is
-/// a constructor too, and the name of the alias covers both.
-fn exposed_names(tree: &tree_sitter::Tree, content: &str) -> HashSet<String> {
-    let root = tree.root_node();
-    let text = |node: tree_sitter::Node| content[node.byte_range()].to_string();
-    // Each declaration with the names it brings, the first of them its own
-    let mut declared: Vec<Vec<String>> = Vec::new();
-    let mut cursor = root.walk();
-    for declaration in root.children(&mut cursor) {
-        let names = match declaration.kind() {
-            "value_declaration" => child_of_kind(declaration, "function_declaration_left")
-                .and_then(|left| left.child(0))
-                .map(|name| vec![text(name)]),
-            "port_annotation" => {
-                child_of_kind(declaration, "lower_case_identifier").map(|name| vec![text(name)])
-            }
-            "type_alias_declaration" => {
-                child_of_kind(declaration, "upper_case_identifier").map(|name| vec![text(name)])
-            }
-            "type_declaration" => child_of_kind(declaration, "upper_case_identifier").map(|name| {
-                let mut variants = declaration.walk();
-                std::iter::once(text(name))
-                    .chain(
-                        declaration
-                            .children(&mut variants)
-                            .filter(|child| child.kind() == "union_variant")
-                            .filter_map(|variant| variant.child(0))
-                            .map(text),
-                    )
-                    .collect()
-            }),
-            _ => None,
-        };
-        declared.extend(names);
-    }
-
-    let exposing = child_of_kind(root, "module_declaration")
-        .and_then(|declaration| child_of_kind(declaration, "exposing_list"));
-    let Some(exposing) = exposing else {
-        return HashSet::new();
-    };
-    if child_of_kind(exposing, "double_dot").is_some() {
-        return declared.into_iter().flatten().collect();
-    }
-    let mut names = HashSet::new();
-    let mut items = exposing.walk();
-    for item in exposing.children(&mut items) {
-        match item.kind() {
-            "exposed_value" => names.extend(child_of_kind(item, "lower_case_identifier").map(text)),
-            "exposed_type" => {
-                let Some(name) = child_of_kind(item, "upper_case_identifier").map(text) else {
-                    continue;
-                };
-                // "Color(..)" exposes the variants along with the type
-                if child_of_kind(item, "exposed_union_constructors").is_some() {
-                    if let Some(type_names) = declared.iter().find(|names| names[0] == name) {
-                        names.extend(type_names.iter().cloned());
-                    }
-                }
-                names.insert(name);
-            }
-            _ => {}
-        }
-    }
-    names
 }
 
 #[cfg(test)]
@@ -812,10 +638,13 @@ main : String
 main =
     Colors.accent ++ Paint.primary
 "#;
+        // And here it is not imported at all, though it has a name that is used
+        let card = "module Card exposing (ink)\n\nimport Theme.Tints as Colors\n\n\nink : String\nink =\n    Colors.primary\n";
         let (dir, workspace) = project(&[
             ("Colors.elm", COLORS),
             ("Theme/Palette.elm", PALETTE),
             ("Main.elm", main),
+            ("Card.elm", card),
         ]);
         let renamed = workspace
             .rename_file(&uri_of(&dir, "Colors.elm"), "Shades.elm")
@@ -824,5 +653,6 @@ main =
             edited(&dir, &renamed.changes, "Main.elm"),
             main.replace("import Colors as Paint", "import Shades as Paint")
         );
+        assert_eq!(edited(&dir, &renamed.changes, "Card.elm"), card);
     }
 }

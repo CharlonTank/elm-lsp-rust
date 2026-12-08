@@ -26,23 +26,10 @@ import { heldBack, listed, plural, suitableTargets, TASK_TYPES, triedTargets, us
 // How many targets each level tries in vain for a task type that must break the build first
 const MAX_ATTEMPTS = 5;
 
-// The modules that the project's elm.json lists as exposed, in one list or in groups with a title
-// each. A package has them, and an application none.
-function exposedModules(elmRoot) {
-  const { "exposed-modules": exposed = [] } = JSON.parse(readFileSync(join(elmRoot, "elm.json"), "utf-8"));
-  return Object.values(exposed).flat();
-}
-
 // The modules Lamdera looks for by name, and the types it looks for in the module Types. A project
 // that uses it cannot rename them.
 const NAMED_BY_LAMDERA = ["Env", "Types", "Frontend", "Backend"];
 const TYPES_NAMED_BY_LAMDERA = ["FrontendModel", "BackendModel", "FrontendMsg", "BackendMsg", "ToBackend", "ToFrontend"];
-
-// True when the project's elm.json depends on a Lamdera package.
-function usesLamdera(elmRoot) {
-  const { dependencies = {} } = JSON.parse(readFileSync(join(elmRoot, "elm.json"), "utf-8"));
-  return Object.keys({ ...dependencies.direct, ...dependencies.indirect }).some((name) => name.startsWith("lamdera/"));
-}
 
 // What the disk says of when each file was last written, by path. A build that writes a file
 // the bytes it had has still written it.
@@ -126,28 +113,28 @@ export async function surveyCheckout(worktree, codebase) {
   const after = writtenAt(worktree, committed);
   const changed = new Set(await changedFiles(worktree, codebase, fresh));
   const rewritten = [...committed].filter((path) => changed.has(path) || after.get(path) !== before.get(path)).sort();
-  if (rewritten.length > 0) {
+  const refuse = (files, kind, which, advice) => {
+    if (files.length === 0) return;
     throw new Error(
-      `${codebase.label}: "${shell(...codebase.check)}" writes ${plural(rewritten.length, "file", "files")} that the commit holds, ` +
-        `${rewritten[0]}${rewritten.length > 1 ? " for one" : ""}. A session that ran it would be judged by what it wrote there, and one that did not would not. ` +
-        // The compiler's cache has no other place, so a commit that holds it cannot be built without a change
-        (rewritten.every((path) => path.split("/").includes("elm-stuff"))
-          ? `The commit holds the compiler's cache. Benchmark a commit without elm-stuff.`
-          : `Have it write where the repository holds nothing, as with --output=/dev/null.`)
+      `${codebase.label}: "${shell(...codebase.check)}" writes ${plural(files.length, kind, `${kind}s`)} ${which}, ${files[0]}${files.length > 1 ? " for one" : ""}. ` +
+        `A session that ran it would be judged by what it wrote there, and one that did not would not. ${advice}`
     );
-  }
+  };
+  refuse(
+    rewritten,
+    "file",
+    "that the commit holds",
+    // The compiler's cache has no other place, so a commit that holds it cannot be built without a change
+    rewritten.every((path) => path.split("/").includes("elm-stuff"))
+      ? "The commit holds the compiler's cache. Benchmark a commit without elm-stuff."
+      : "Have it write where the repository holds nothing, as with --output=/dev/null."
+  );
   // An Elm source that the commit does not hold counts against a session as well, whatever it holds.
   // A generated module can hold a digest of another module, or what "git describe --dirty" prints,
   // and then a session's edits change it and nothing else does. A fresh checkout has no such file, so
   // the first build shows that it writes one. The changed files that the commit holds stopped the plan above.
   const generated = [...changed].filter((path) => path.endsWith(".elm"));
-  if (generated.length > 0) {
-    throw new Error(
-      `${codebase.label}: "${shell(...codebase.check)}" writes ${plural(generated.length, "Elm file", "Elm files")} that the commit does not hold, ` +
-        `${generated[0]}${generated.length > 1 ? " for one" : ""}. A session that ran it would be judged by what it wrote there, and one that did not would not. ` +
-        `Commit what it generates, and leave the generator out of the check command.`
-    );
-  }
+  refuse(generated, "Elm file", "that the commit does not hold", "Commit what it generates, and leave the generator out of the check command.");
   // A session's builds come after the one that its checkout has before the session. A build can write
   // an Elm file on its second run alone, where the first one left something behind for it. Built a
   // second time, the unchanged project shows that, and quickly.
@@ -157,13 +144,7 @@ export async function surveyCheckout(worktree, codebase) {
     throw new Error(`${codebase.label}: on ${codebase.ref}, built a second time without a change, ${again.problem}`);
   }
   const regenerated = (await changedFiles(worktree, codebase, builtOnce)).filter((path) => path.endsWith(".elm"));
-  if (regenerated.length > 0) {
-    throw new Error(
-      `${codebase.label}: "${shell(...codebase.check)}" writes ${plural(regenerated.length, "Elm file", "Elm files")} when it runs a second time without a change, ` +
-        `${regenerated[0]}${regenerated.length > 1 ? " for one" : ""}. A session that ran it would be judged by what it wrote there, and one that did not would not. ` +
-        `Have it write the same files each time.`
-    );
-  }
+  refuse(regenerated, "Elm file", "when it runs a second time without a change", "Have it write the same files each time.");
 
   const project = scanProject(worktree.elmRoot);
   const outside = filesOutside(worktree, project.map((source) => source.file));
@@ -189,11 +170,12 @@ export async function surveyCheckout(worktree, codebase) {
   // that place, where the verdict does not expect it.
   const behindLinks = new Set(filesThroughLinks(worktree, project.map((source) => source.file)));
   const isPlain = (target) => [target.file, ...target.affected].every((file) => !behindLinks.has(file));
-  const keepsItsName = usesLamdera(worktree.elmRoot)
-    ? (taskType, target) =>
-        (taskType.id === "rename-module" && NAMED_BY_LAMDERA.includes(target.module)) ||
-        (taskType.id === "rename-type" && target.module === "Types" && TYPES_NAMED_BY_LAMDERA.includes(target.name))
-    : () => false;
+  const { dependencies = {}, "exposed-modules": exposed = [] } = JSON.parse(readFileSync(join(worktree.elmRoot, "elm.json"), "utf-8"));
+  const usesLamdera = Object.keys({ ...dependencies.direct, ...dependencies.indirect }).some((name) => name.startsWith("lamdera/"));
+  const keepsItsName = (taskType, target) =>
+    usesLamdera &&
+    ((taskType.id === "rename-module" && NAMED_BY_LAMDERA.includes(target.module)) ||
+      (taskType.id === "rename-type" && target.module === "Types" && TYPES_NAMED_BY_LAMDERA.includes(target.name)));
   // A module that moves onto a file of the checkout writes over it. The scan passes over a file without
   // a module line, so the disk is asked. lstat finds a link whose end is gone as well, and where the
   // disk ignores letter case, a name that differs in case alone.
@@ -205,8 +187,8 @@ export async function surveyCheckout(worktree, codebase) {
     isPlain,
     keepsItsName,
     isFree,
-    // The modules that elm.json exposes, which a request to rename one of them names
-    exposed: exposedModules(worktree.elmRoot),
+    // The modules that a package's elm.json exposes, in one list or in groups with a title each. A request to rename one names the list.
+    exposed: Object.values(exposed).flat(),
   };
 }
 

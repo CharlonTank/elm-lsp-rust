@@ -1,28 +1,22 @@
+use std::collections::HashMap;
 use tower_lsp::lsp_types::*;
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::document::{ElmSymbol, VariantInfo};
 
-fn elm_language() -> Language {
-    tree_sitter_elm::LANGUAGE.into()
-}
-
-pub struct ElmParser {
-    _parser: Parser,
-}
+#[derive(Default)]
+pub struct ElmParser;
 
 impl ElmParser {
     pub fn new() -> Self {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&elm_language())
-            .expect("Failed to load Elm grammar");
-        Self { _parser: parser }
+        Self
     }
 
     pub fn parse(&self, source: &str) -> Option<Tree> {
         let mut parser = Parser::new();
-        parser.set_language(&elm_language()).ok()?;
+        parser
+            .set_language(&tree_sitter_elm::LANGUAGE.into())
+            .ok()?;
         parser.parse(source, None)
     }
 
@@ -30,20 +24,17 @@ impl ElmParser {
         let mut symbols = Vec::new();
         let root = tree.root_node();
 
-        // First pass: collect type annotations (they're siblings to value_declaration)
-        // Store (signature_text, name_range) where name_range is the range of the function name in the annotation
-        let mut type_annotations: std::collections::HashMap<String, (String, Range)> =
-            std::collections::HashMap::new();
+        // Type annotations are siblings of the declarations they belong to
+        let mut type_annotations: HashMap<&str, Range> = HashMap::new();
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
             if child.kind() == "type_annotation" {
-                if let Some((name, sig, name_range)) = self.parse_type_annotation(child, source) {
-                    type_annotations.insert(name, (sig, name_range));
+                if let Some(name) = child_of_kind(child, "lower_case_identifier") {
+                    type_annotations.insert(&source[name.byte_range()], range_of(name));
                 }
             }
         }
 
-        // Second pass: extract all symbols
         self.walk_node(root, source, &mut symbols, &type_annotations);
 
         symbols
@@ -59,205 +50,81 @@ impl ElmParser {
         let mut cursor = root.walk();
         root.children(&mut cursor)
             .filter(|child| child.has_error())
-            .map(|child| self.node_to_range(child))
+            .map(|child| range_of(child))
             .collect()
-    }
-
-    fn parse_type_annotation(
-        &self,
-        node: tree_sitter::Node,
-        source: &str,
-    ) -> Option<(String, String, Range)> {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "lower_case_identifier" {
-                let name = self.node_text(child, source).to_string();
-                let sig = self.node_text(node, source).to_string();
-                let name_range = self.node_to_range(child);
-                return Some((name, sig, name_range));
-            }
-        }
-        None
     }
 
     fn walk_node(
         &self,
-        node: tree_sitter::Node,
+        node: Node,
         source: &str,
         symbols: &mut Vec<ElmSymbol>,
-        type_annotations: &std::collections::HashMap<String, (String, Range)>,
+        type_annotations: &HashMap<&str, Range>,
     ) {
-        match node.kind() {
-            "value_declaration" => {
-                if let Some(symbol) = self.parse_value_declaration(node, source, type_annotations) {
-                    symbols.push(symbol);
-                }
+        let declared =
+            match node.kind() {
+                "value_declaration" => child_of_kind(node, "function_declaration_left")
+                    .and_then(|left| left.child(0))
+                    .map(|name| (name, SymbolKind::FUNCTION)),
+                "type_declaration" => child_of_kind(node, "upper_case_identifier")
+                    .map(|name| (name, SymbolKind::ENUM)),
+                "type_alias_declaration" => child_of_kind(node, "upper_case_identifier")
+                    .map(|name| (name, SymbolKind::STRUCT)),
+                "port_annotation" => child_of_kind(node, "lower_case_identifier")
+                    .map(|name| (name, SymbolKind::INTERFACE)),
+                _ => None,
+            };
+        let mut cursor = node.walk();
+        if let Some((name_node, kind)) = declared {
+            let name = &source[name_node.byte_range()];
+            let mut range = range_of(node);
+            let type_annotation_range = type_annotations
+                .get(name)
+                .copied()
+                .filter(|_| kind == SymbolKind::FUNCTION);
+            // A function begins at its type annotation
+            if let Some(annotation) = type_annotation_range {
+                range.start = annotation.start;
             }
-            "type_declaration" => {
-                if let Some(symbol) = self.parse_type_declaration(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            "type_alias_declaration" => {
-                if let Some(symbol) = self.parse_type_alias_declaration(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            "port_annotation" => {
-                if let Some(symbol) = self.parse_port_annotation(node, source) {
-                    symbols.push(symbol);
-                }
-            }
-            _ => {}
+            let variants = node
+                .children(&mut cursor)
+                .filter(|child| child.kind() == "union_variant")
+                .filter_map(|variant| variant.child(0))
+                .map(|name| VariantInfo {
+                    name: source[name.byte_range()].to_string(),
+                    range: range_of(name),
+                })
+                .collect();
+            symbols.push(ElmSymbol {
+                name: name.to_string(),
+                kind,
+                range,
+                definition_range: range_of(name_node),
+                type_annotation_range,
+                variants,
+            });
         }
 
-        let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.walk_node(child, source, symbols, type_annotations);
         }
     }
+}
 
-    fn parse_value_declaration(
-        &self,
-        node: tree_sitter::Node,
-        source: &str,
-        type_annotations: &std::collections::HashMap<String, (String, Range)>,
-    ) -> Option<ElmSymbol> {
-        let mut name = None;
-        let mut name_range = None;
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "function_declaration_left" {
-                if let Some(name_node) = child.child(0) {
-                    name = Some(self.node_text(name_node, source).to_string());
-                    name_range = Some(self.node_to_range(name_node));
-                }
-            }
-        }
-
-        let name = name?;
-        // Use the full node range so contains_position works for finding enclosing functions
-        let mut full_range = self.node_to_range(node);
-
-        // Look up the type annotation from the pre-collected map
-        let (signature, type_annotation_range) = match type_annotations.get(&name) {
-            Some((sig, range)) => (Some(sig.clone()), Some(*range)),
-            None => (None, None),
-        };
-
-        // Extend range to include type annotation if present (for CodeLens positioning)
-        if let Some(ta_range) = type_annotation_range {
-            full_range.start = ta_range.start;
-        }
-
-        let mut symbol = ElmSymbol::new(name, SymbolKind::FUNCTION, full_range);
-        symbol.signature = signature;
-        symbol.definition_range = name_range;
-        symbol.type_annotation_range = type_annotation_range;
-
-        Some(symbol)
-    }
-
-    fn parse_type_declaration(&self, node: tree_sitter::Node, source: &str) -> Option<ElmSymbol> {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "upper_case_identifier" {
-                let name = self.node_text(child, source).to_string();
-                let name_range = self.node_to_range(child);
-                let full_range = self.node_to_range(node);
-                let mut symbol = ElmSymbol::new(name, SymbolKind::ENUM, full_range);
-                // definition_range is just the identifier name (for renaming)
-                symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
-
-                self.extract_type_constructors(node, source, &mut symbol);
-
-                return Some(symbol);
-            }
-        }
-        None
-    }
-
-    fn extract_type_constructors(
-        &self,
-        node: tree_sitter::Node,
-        source: &str,
-        parent_symbol: &mut ElmSymbol,
-    ) {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "union_variant" {
-                if let Some(name_node) = child.child(0) {
-                    let name = self.node_text(name_node, source).to_string();
-                    let range = self.node_to_range(name_node);
-                    let full_range = self.node_to_range(child);
-                    parent_symbol.variants.push(VariantInfo {
-                        name,
-                        range,
-                        full_range,
-                    });
-                }
-            }
-        }
-    }
-
-    fn parse_type_alias_declaration(
-        &self,
-        node: tree_sitter::Node,
-        source: &str,
-    ) -> Option<ElmSymbol> {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "upper_case_identifier" {
-                let name = self.node_text(child, source).to_string();
-                let name_range = self.node_to_range(child);
-                let full_range = self.node_to_range(node);
-                let mut symbol = ElmSymbol::new(name, SymbolKind::STRUCT, full_range);
-                // definition_range is just the identifier name (for renaming)
-                symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
-                return Some(symbol);
-            }
-        }
-        None
-    }
-
-    fn parse_port_annotation(&self, node: tree_sitter::Node, source: &str) -> Option<ElmSymbol> {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == "lower_case_identifier" {
-                let name = self.node_text(child, source).to_string();
-                let name_range = self.node_to_range(child);
-                let full_range = self.node_to_range(node);
-                let mut symbol = ElmSymbol::new(name, SymbolKind::INTERFACE, full_range);
-                // definition_range is just the identifier name (for renaming)
-                symbol.definition_range = Some(name_range);
-                symbol.signature = Some(self.node_text(node, source).to_string());
-                return Some(symbol);
-            }
-        }
-        None
-    }
-
-    fn node_text<'a>(&self, node: tree_sitter::Node, source: &'a str) -> &'a str {
-        &source[node.byte_range()]
-    }
-
-    pub(crate) fn node_to_range(&self, node: tree_sitter::Node) -> Range {
-        let start = node.start_position();
-        let end = node.end_position();
-        Range {
-            start: Position::new(start.row as u32, start.column as u32),
-            end: Position::new(end.row as u32, end.column as u32),
-        }
+pub(crate) fn range_of(node: Node) -> Range {
+    let (start, end) = (node.start_position(), node.end_position());
+    Range {
+        start: Position::new(start.row as u32, start.column as u32),
+        end: Position::new(end.row as u32, end.column as u32),
     }
 }
 
-impl Default for ElmParser {
-    fn default() -> Self {
-        Self::new()
-    }
+pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == kind);
+    found
 }
 
 #[cfg(test)]

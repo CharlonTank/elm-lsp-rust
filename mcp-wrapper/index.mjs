@@ -174,17 +174,7 @@ function isElmProject() {
   return false;
 }
 
-function normalizeHeaderValue(value) {
-  if (Array.isArray(value)) {
-    return value[0];
-  }
-  return value;
-}
-
 function isInitializePayload(payload) {
-  if (!payload) {
-    return false;
-  }
   if (Array.isArray(payload)) {
     return payload.some(isInitializePayload);
   }
@@ -196,20 +186,10 @@ async function readJsonBody(req) {
   for await (const chunk of req) {
     chunks.push(chunk);
   }
-  if (chunks.length === 0) {
-    return undefined;
-  }
-  const raw = Buffer.concat(chunks).toString("utf-8").trim();
-  if (!raw) {
-    return undefined;
-  }
-  return JSON.parse(raw);
+  return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
 }
 
 function sendJsonError(res, status, code, message) {
-  if (res.headersSent) {
-    return;
-  }
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
@@ -231,41 +211,27 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
       return;
     }
 
-    if (parsedBody === undefined) {
-      sendJsonError(res, 400, -32700, "Parse error: Empty request body");
-      return;
-    }
-
-    const isInit = isInitializePayload(parsedBody);
     let transport;
 
-    if (isInit) {
+    if (isInitializePayload(parsedBody)) {
       transport = new StreamableHTTPServerTransport({
         ...transportOptions,
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (sessionId) => {
           transports.set(sessionId, transport);
         },
-        onsessionclosed: (sessionId) => {
-          transports.delete(sessionId);
-        },
       });
 
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          transports.delete(transport.sessionId);
-        }
-      };
+      transport.onclose = () => transports.delete(transport.sessionId);
 
       const server = createMcpServer(serverOptions);
       await server.connect(transport);
     } else {
-      const sessionHeader = normalizeHeaderValue(req.headers["mcp-session-id"]);
-      if (!sessionHeader || !transports.has(sessionHeader)) {
+      transport = transports.get(req.headers["mcp-session-id"]);
+      if (!transport) {
         sendJsonError(res, 400, -32000, "Bad Request: No valid session ID provided");
         return;
       }
-      transport = transports.get(sessionHeader);
     }
 
     await transport.handleRequest(req, res, parsedBody);
@@ -273,13 +239,12 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
   }
 
   if (req.method === "GET" || req.method === "DELETE") {
-    const sessionHeader = normalizeHeaderValue(req.headers["mcp-session-id"]);
-    if (!sessionHeader || !transports.has(sessionHeader)) {
+    const transport = transports.get(req.headers["mcp-session-id"]);
+    if (!transport) {
       res.statusCode = 400;
       res.end("Invalid or missing session ID");
       return;
     }
-    const transport = transports.get(sessionHeader);
     await transport.handleRequest(req, res);
     return;
   }

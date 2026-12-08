@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import { homedir } from "os";
 import { delimiter, join, resolve } from "path";
 import { SERVER_NAME } from "../../../mcp-wrapper/harnesses.mjs";
-import { agentNamer, EFFORTS, figuresOf, FORBIDDEN_GIT, LSP_PREFIX, lostTheApi, mcpTool, namesOfPlaces, serversOf, sessionEnvironment, statusIn, tokens, versionOf } from "../harness.mjs";
+import { EFFORTS, figuresOf, FORBIDDEN_GIT, LSP_PREFIX, lostTheApi, mcpTool, namesOfPlaces, serversOf, sessionEnvironment, statusIn, tokens, versionOf } from "../harness.mjs";
 
 // The operator's own home of the Codex CLI, as it reads the variable. Only the login is taken from it.
 const operatorHome = () => resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
@@ -91,7 +91,7 @@ const environment = (home) => sessionEnvironment({ set: home ? { CODEX_HOME: hom
  * -c and a command inside a shell's string match no rule, and Codex 0.171.0 matches no rule against
  * a command with a redirection, a substitution, a variable or a wildcard in it.
  */
-export const GIT_RULES = () => {
+const GIT_RULES = () => {
   const gits = ["git", ...new Set((process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, "git")).filter((path) => existsSync(path)))];
   return [[gits], [["env", "command"], gits], [gits, ["--no-pager", "-P", "--no-optional-locks", "--no-replace-objects"]], [gits, "-C", "."]].map(
     (prefix) => `prefix_rule(pattern = ${JSON.stringify([...prefix, FORBIDDEN_GIT])}, decision = "forbidden")\n`
@@ -314,7 +314,7 @@ const PLANTED = [
  * no model: its whole prompt as text, and the tools that it must not have. A deferred tool namespace
  * or a namespace at the top of an MCP server, as an app of the operator's account, counts as one.
  */
-async function inspect({ command, cwd, model, effort, home, exec }) {
+async function inspect({ cwd, model, effort, home, exec }) {
   await fillHome(home, exec, { model, effort });
   const items = JSON.parse(await exec(["debug", "prompt-input", ...switches(home, { model, effort, arm: "baseline", tools: [] }), "Hello."], { cwd, env: environment(home) }));
   const offered = offeredIn(items);
@@ -327,7 +327,6 @@ export const codex = {
   name: "Codex CLI",
   executable: "codex",
   defaultModel: null,
-  efforts: EFFORTS,
   tools: TOOLS,
   reportsCost: false,
   countsTokens: false,
@@ -365,7 +364,6 @@ export const codex = {
       .map((event) => event.item.text ?? "")
       .at(-1) ?? "",
   version: versionOf,
-  agentName: agentNamer("Codex CLI"),
   isolation: {
     planted: PLANTED,
     project: "nested/project",
@@ -379,4 +377,4 @@ export const codex = {
 };
 
 // The server's tools, as the prompt of a session of the lsp arm names them
-export const LSP_NAMESPACE = namespaceOf(SERVER_NAME);
+const LSP_NAMESPACE = namespaceOf(SERVER_NAME);

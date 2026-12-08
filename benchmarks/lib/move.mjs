@@ -58,23 +58,13 @@ const qualifierOf = (qualifiers, module) => [...qualifiers].find(([, modules]) =
 // The one module that a qualifier stands for, or undefined
 const moduleOf = (qualifiers, qualifier) => (qualifiers.get(qualifier)?.length === 1 ? qualifiers.get(qualifier)[0] : undefined);
 
-/**
- * The lines of a function's annotation and definition, and of the comment
- * right above them, which documents it: the first line and the line below
- * the last one. Null where the text does not declare the function.
- */
-function linesOf(text, name) {
-  const ranges = declarationLines(text, name);
-  if (ranges.length === 0) return null;
-  return { from: commentsAbove(text, ranges[0].from), to: ranges.at(-1).to };
-}
-
-// The text of the function, with the comment above it, and the text without them
+// The text of the function, its annotation, its definition and the comment right above them, which documents it, and the text without them
 function cut(text, name) {
-  const place = linesOf(text, name);
-  if (place === null) return { moved: "", rest: text };
+  const ranges = declarationLines(text, name);
+  if (ranges.length === 0) return { moved: "", rest: text };
+  const [from, to] = [commentsAbove(text, ranges[0].from), ranges.at(-1).to];
   const lines = text.split("\n");
-  return { moved: lines.slice(place.from, place.to).join("\n"), rest: [...lines.slice(0, place.from), ...lines.slice(place.to)].join("\n") };
+  return { moved: lines.slice(from, to).join("\n"), rest: [...lines.slice(0, from), ...lines.slice(to)].join("\n") };
 }
 
 // Where a file's imports take a bare name from: the modules that expose it for certain, and the

@@ -24,12 +24,12 @@ export function tempDir(t) {
   return dir;
 }
 
-// A private copy of tests/fixture, so a test can edit files freely.
-export function copyFixture(t, name = "fixture") {
+// A private copy of tests/fixture, or of another project of tests/, so a test can edit files freely.
+export function copyFixture(t, name = "fixture", source = "fixture") {
   const dir = join(tempDir(t), name);
-  cpSync(join(REPO, "tests/fixture"), dir, {
+  cpSync(join(REPO, "tests", source), dir, {
     recursive: true,
-    filter: (source) => !source.endsWith("elm-stuff"),
+    filter: (path) => !path.endsWith("elm-stuff"),
     // The language server reads a file again while it is only moments old. A
     // project's files rarely are, and neither are these with their old dates.
     preserveTimestamps: true,

@@ -3,16 +3,13 @@
  * each of them fills in. A harness is the program that runs a session: Claude
  * Code, the Codex CLI or the Antigravity CLI. What is particular to one lives
  * in its own module under harnesses/. The code that runs and judges a session
- * asks the harness it is handed, and never which one it is. Where a caller
- * hands none, as the tests of Claude Code's path do, agent.mjs and
- * isolation.mjs take Claude Code.
+ * asks the harness it is handed, and never which one it is.
  *
  * @typedef {object} Harness
  * @property {string} id  What `run --harness` takes and a record holds
  * @property {string} name  How a report and a message name it, as in "Claude Code"
  * @property {string} executable  What `--agent` defaults to, looked up on PATH
  * @property {string | null} defaultModel  The model of a run that names none, null where a run has to name one
- * @property {string[]} efforts  The levels its effort setting takes. Empty where it has no such setting.
  * @property {string[]} tools  Its built-in tools that both arms are given, by the names its events give them
  * @property {boolean} reportsCost  Whether a session says what it cost, so that --max-budget-usd can hold it
  * @property {boolean} countsTokens  Whether its events count the tokens while a session goes, so that --max-tokens can hold it
@@ -29,7 +26,6 @@
  * @property {(events: object[]) => string} answer  The text of a session's final answer
  * @property {(exec: Exec) => Promise<string | null>} [version]  For a harness whose events name no version: the
  *   version that the executable says it has
- * @property {(version: string | null) => string} agentName  What a run calls the agent of its sessions
  * @property {(effort: string | null) => object} environment  The environment of its sessions, before what start adds for
  *   one of them. The lsp arm's pre-flight starts the server with it.
  * @property {Isolation} isolation  What the isolation check plants and asks
@@ -45,14 +41,12 @@
  *   command fails.
  *
  * @typedef {object} StartOptions
- * @property {string} cwd
  * @property {string} prompt
  * @property {string} model
  * @property {string | null} [effort]
  * @property {string} arm
  * @property {string[]} tools  The built-in tools of the session. The isolation check gives none.
  * @property {number | null} [maxBudgetUsd]
- * @property {string[]} command  The executable, as argv
  * @property {string} home  An empty directory for what the harness makes for the session. It goes with the session.
  * @property {Exec} exec
  *
@@ -73,7 +67,7 @@
  *   instruction files only from the project's directory up to the root of its repository
  * @property {() => string[]} personalNames  How a session can name a file of the user's own settings
  * @property {string} settings  How a message names the user's settings, as in "your Claude Code setup"
- * @property {(check: { command: string[], cwd: string, model: string, effort?: string | null, home: string, exec: Exec }) =>
+ * @property {(check: { cwd: string, model: string, effort?: string | null, home: string, exec: Exec }) =>
  *   Promise<{ text: string, strayTools: string[] }>} [inspect]  A look at what a session would be given that asks no
  *   model, for a harness that can show it: its whole prompt as text, and the tools that its arm must not have
  * @property {(home: string) => string[]} [loaded]  What the harness noted in the home of the check's session that it
@@ -228,7 +222,7 @@ export function resumesAt(text) {
 }
 
 // What a run calls the agent of its sessions: the harness with its version. A stand-in may name none.
-export const agentNamer = (name) => (version) => (version ? `${name} ${version}` : "an agent that names no version");
+export const agentName = (harness, version) => (version ? `${harness.name} ${version}` : "an agent that names no version");
 
 /**
  * The version that an executable says it has with `--version`: the first word of its answer that

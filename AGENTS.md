@@ -32,9 +32,8 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 ## Key Files
 
 - `src/workspace/` - Core logic: indexing, name resolution in `resolve.rs`, references, rename, move function, add/remove variant, remove field
-- `src/field_inference.rs` - Whole-project type inference for field rename, field references and field removal
+- `src/field_inference.rs` - Whole-project type inference for field definition, references, rename and removal
 - `src/server.rs` - LSP protocol handlers
-- `src/type_checker.rs` - Tree storage and field definition lookup
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
 - `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
 - `mcp-wrapper/index.mjs` - MCP server (stdio and HTTP)

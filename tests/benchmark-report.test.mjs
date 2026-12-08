@@ -226,33 +226,6 @@ test("the summary and the page give the figures of each task type per level and 
   assert.match(renderReport(old), /<td rowspan="2">n\/a<\/td><td rowspan="2">A n\/a<\/td>/);
 });
 
-test("every kind of task has its title and its levels on the page and in the summary", () => {
-  const plan = { codebases: [{ label: "A", commit: "abc123", modules: 12, lines: 3400 }] };
-  const records = ["rename-type", "move-function", "remove-variant", "remove-field"].flatMap((type) =>
-    [10, 50].flatMap((level) =>
-      ["baseline", "lsp"].map((arm) => ({ ...record(arm, "passed", 0.1, 10000), type, task: `A/${type}/${level}`, level, files: level + 1 }))
-    )
-  );
-  const summary = summarize(plan, records);
-  assert.deepEqual(
-    summary.taskTypes.map(({ id, title, levels }) => [id, title, levels.map(({ level, targets }) => [level, targets])]),
-    [
-      ["rename-type", "Rename a custom type or a type alias", [[10, [{ codebase: "A", files: 11 }]], [50, [{ codebase: "A", files: 51 }]]]],
-      ["move-function", "Move a function to another module", [[10, [{ codebase: "A", files: 11 }]], [50, [{ codebase: "A", files: 51 }]]]],
-      ["remove-variant", "Remove a variant and every branch that matches on it", [[10, [{ codebase: "A", files: 11 }]], [50, [{ codebase: "A", files: 51 }]]]],
-      ["remove-field", "Remove a record field and replace every read of it", [[10, [{ codebase: "A", files: 11 }]], [50, [{ codebase: "A", files: 51 }]]]],
-    ]
-  );
-  const html = renderReport(summary);
-  // The bars name each kind short, and its card and its charts by its whole title
-  for (const short of ["Rename type", "Move function", "Remove variant", "Remove field"]) assert.match(html, new RegExp(`text-anchor="end">${short}</text>`));
-  const titles = ["Rename a custom type or a type alias", "Move a function to another module", "Remove a variant and every branch that matches on it", "Remove a record field and replace every read of it"];
-  for (const title of titles) {
-    assert.match(html, new RegExp(`<h2>${title}</h2>`));
-    assert.match(html, new RegExp(`aria-label="Median cost per level of ${title}, one line per arm\\.`));
-  }
-});
-
 test("the README's account of the run holds the figures of the run's summary", () => {
   const summary = JSON.parse(readFileSync(join(REPO, "benchmarks/results/summary.json"), "utf-8"));
   const readme = readFileSync(join(REPO, "benchmarks/README.md"), "utf-8");

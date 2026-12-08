@@ -16,6 +16,7 @@ import { runInTurn, tools } from "../../mcp-wrapper/tools.mjs";
 import { allowProjectTools } from "../../mcp-wrapper/workspace.mjs";
 import { benchmarkVersion, languageServerVersion } from "./agent.mjs";
 import { declaredAt } from "./elm-source.mjs";
+import { byKey } from "./levels.mjs";
 import { surveyCheckout, targetsOf, trialHolds } from "./plan.mjs";
 import { Interrupted, isStopped } from "./process.mjs";
 import { judge } from "./run.mjs";
@@ -30,13 +31,13 @@ import { plural, TASK_TYPES } from "./tasks.mjs";
  *   tool-error        a tool call failed
  *   tool-refused      a tool said that it will not make this change, and changed nothing
  */
-export const OUTCOMES = ["solved", "wrong-result", "does-not-compile", "tool-error", "tool-refused"];
+const OUTCOMES = ["solved", "wrong-result", "does-not-compile", "tool-error", "tool-refused"];
 
 // What the language server says when it will not make a change, as opposed to a call that went wrong
 const REFUSALS = /required by Lamdera|already exists|import cycle|not possible|No file was changed/;
 
 // The sizes that the counts are given for, by the fewest and the most files of each band
-export const SIZE_BANDS = [
+const SIZE_BANDS = [
   [1, 4],
   [5, 9],
   [10, 19],
@@ -45,12 +46,6 @@ export const SIZE_BANDS = [
   [100, 199],
   [200, Infinity],
 ];
-
-const bandOf = (size) => SIZE_BANDS.find(([fewest, most]) => fewest <= size && size <= most) ?? [0, 0];
-const bandName = ([fewest, most]) => (most === Infinity ? `${fewest}+` : `${fewest}-${most}`);
-
-// Compared by code unit, so the choice does not depend on the machine's locale
-const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 
 /**
  * `count` of the targets, spread evenly over the sizes from `smallest` to the
@@ -81,11 +76,8 @@ export function spreadBySize(targets, count, smallest) {
   return sorted.filter((_, at) => taken.has(at));
 }
 
-// The tool that a session calls, by its name
-const toolNamed = (name) => tools.find((tool) => tool.name === name);
-
 /** Call a tool as the MCP server of the lsp arm does, and resolve with its text. */
-const callTool = (name, args) => runInTurn(toolNamed(name), args);
+const callTool = (name, args) => runInTurn(tools.find((tool) => tool.name === name), args);
 
 /**
  * Where a tool is pointed at what the target declares, as its arguments
@@ -109,28 +101,26 @@ function pointAt(path, named) {
 export function callsFor(type, target, task, elmRoot) {
   const file_path = join(elmRoot, target.file);
   const expected = (kind) => task.expect.find((expectation) => expectation.kind === kind);
+  const rename = (tool, named, old_name, newName) => [[tool, { file_path, ...pointAt(file_path, named), old_name, newName }]];
+  const prepared = (tool, args) => [
+    [`elm_prepare_${tool}`, args],
+    [`elm_${tool}`, args],
+  ];
   switch (type) {
     case "rename-function":
     case "rename-shared-function":
-      return [["elm_rename_function", { file_path, ...pointAt(file_path, { function: target.name }), old_name: target.name, newName: expected("declares-function").name }]];
+      return rename("elm_rename_function", { function: target.name }, target.name, expected("declares-function").name);
     case "rename-variant":
-      return [
-        [
-          "elm_rename_variant",
-          { file_path, ...pointAt(file_path, { type: target.type, variant: target.variant }), old_name: target.variant, newName: expected("type-has-variant").variant },
-        ],
-      ];
+      return rename("elm_rename_variant", { type: target.type, variant: target.variant }, target.variant, expected("type-has-variant").variant);
     case "rename-field":
-      return [
-        ["elm_rename_field", { file_path, ...pointAt(file_path, { alias: target.alias, field: target.field }), old_name: target.field, newName: expected("alias-has-field").field }],
-      ];
+      return rename("elm_rename_field", { alias: target.alias, field: target.field }, target.field, expected("alias-has-field").field);
     case "rename-module": {
       const newFile = expected("declares-module").file;
       if (dirname(newFile) !== dirname(target.file)) throw new Error(`The probe renames a module in its own directory, and ${newFile} lies elsewhere.`);
       return [["elm_rename_file", { file_path, new_name: basename(newFile) }]];
     }
     case "rename-type":
-      return [["elm_rename_type", { file_path, ...pointAt(file_path, { typeName: target.name }), old_name: target.name, newName: expected("declares-type").name }]];
+      return rename("elm_rename_type", { typeName: target.name }, target.name, expected("declares-type").name);
     case "move-function":
       return [
         [
@@ -138,27 +128,12 @@ export function callsFor(type, target, task, elmRoot) {
           { file_path, line: pointAt(file_path, { function: target.name }).line, function_name: target.name, target_module: join(elmRoot, target.destinationFile) },
         ],
       ];
-    case "remove-variant": {
-      const variant = { file_path, ...pointAt(file_path, { type: target.type, variant: target.variant }), variant_name: target.variant };
-      return [
-        ["elm_prepare_remove_variant", variant],
-        ["elm_remove_variant", variant],
-      ];
-    }
-    case "remove-field": {
-      const field = { file_path, ...pointAt(file_path, { alias: target.alias, field: target.field }), field_name: target.field };
-      return [
-        ["elm_prepare_remove_field", field],
-        ["elm_remove_field", field],
-      ];
-    }
-    case "add-variant": {
-      const variant = { file_path, type_name: target.type, new_variant_name: expected("type-has-variant").variant };
-      return [
-        ["elm_prepare_add_variant", variant],
-        ["elm_add_variant", variant],
-      ];
-    }
+    case "remove-variant":
+      return prepared("remove_variant", { file_path, ...pointAt(file_path, { type: target.type, variant: target.variant }), variant_name: target.variant });
+    case "remove-field":
+      return prepared("remove_field", { file_path, ...pointAt(file_path, { alias: target.alias, field: target.field }), field_name: target.field });
+    case "add-variant":
+      return prepared("add_variant", { file_path, type_name: target.type, new_variant_name: expected("type-has-variant").variant });
   }
   throw new Error(`The probe knows no tool for the task type ${type}.`);
 }
@@ -206,11 +181,10 @@ function holdTo(path, earlier, settings) {
  * already are kept, and their targets are not probed again.
  * @param {object} settings
  * @param {() => void} settings.assertServer  Throws when the server is no longer the one the probe began with
- * @param {boolean} [settings.restartServer]  Start the language server afresh for each target
  * @param {(name: string, args: object) => Promise<string>} [settings.call]  Calls a tool, as a session does
  * @returns {Promise<object[]>} the records of the codebase
  */
-export async function probeCodebase(codebase, { out, minFiles, perType, only, languageServer, assertServer, readJson, writeJson, restartServer = false, call = callTool }) {
+export async function probeCodebase(codebase, { out, minFiles, perType, only, languageServer, assertServer, readJson, writeJson, call = callTool }) {
   const { label } = codebase;
   const path = join(out, "probe", `${label}.json`);
   const patches = join(out, "probe", label);
@@ -220,7 +194,7 @@ export async function probeCodebase(codebase, { out, minFiles, perType, only, la
   // The records were made on this commit, and the ref may have moved since
   const atCommit = { ...codebase, ref: earlier?.commit ?? codebase.ref };
   const records = earlier?.records ?? [];
-  const recorded = new Set(records.map((record) => recordKey(record.type, record.key)));
+  const recorded = new Map(records.map((record) => [recordKey(record.type, record.key), record]));
   mkdirSync(patches, { recursive: true });
 
   // Written whole each time, and not after every target, since a codebase can have thousands
@@ -270,7 +244,6 @@ export async function probeCodebase(codebase, { out, minFiles, perType, only, la
     const { worktree, survey } = checkout;
     const task = { type: taskType.id, ...taskType.build(target, shell(...codebase.check), { exposed: survey.exposed }) };
     const calls = callsFor(taskType.id, target, task, worktree.elmRoot);
-    if (restartServer) stopClients();
     const before = await stateOf(worktree, codebase);
     const texts = [];
     let failure = null;
@@ -355,7 +328,6 @@ export async function probeCodebase(codebase, { out, minFiles, perType, only, la
       const typeBegan = Date.now();
       const { targets } = targetsOf(checkout.survey, taskType, minFiles);
       const chosen = await choose(taskType, targets);
-      const counts = Object.fromEntries(OUTCOMES.map((outcome) => [outcome, 0]));
       for (const target of chosen) {
         if (isStopped()) throw new Interrupted();
         const key = recordKey(taskType.id, target.key);
@@ -364,11 +336,11 @@ export async function probeCodebase(codebase, { out, minFiles, perType, only, la
           let record = await probeTarget(taskType, target);
           if (record.outcome === "does-not-compile" && !(await compilesAgain())) record = await probeTarget(taskType, target);
           records.push(record);
-          recorded.add(key);
+          recorded.set(key, record);
           save();
         }
-        counts[records.find((record) => recordKey(record.type, record.key) === key).outcome]++;
       }
+      const counts = countOutcomes(chosen.map((target) => recorded.get(recordKey(taskType.id, target.key))));
       const tally = OUTCOMES.filter((outcome) => counts[outcome] > 0).map((outcome) => `${counts[outcome]} ${outcome}`);
       console.error(
         `${label}: ${taskType.id}, ${chosen.length} of ${plural(targets.length, "target", "targets")}${tally.length > 0 ? `: ${tally.join(", ")}` : ""}, in ${duration(Date.now() - typeBegan)}`
@@ -415,9 +387,10 @@ export function summarizeProbe(codebases, settings) {
           unmet: Object.fromEntries(
             [...new Set(typed.flatMap((record) => record.unmet))].sort().map((kind) => [kind, typed.filter((record) => record.unmet.includes(kind)).length])
           ),
-          bands: SIZE_BANDS.map((band) => typed.filter((record) => bandOf(record.size) === band))
-            .filter((banded) => banded.length > 0)
-            .map((banded) => ({ sizes: bandName(bandOf(banded[0].size)), tried: banded.length, outcomes: countOutcomes(banded) })),
+          bands: SIZE_BANDS.map(([fewest, most]) => {
+            const banded = typed.filter(({ size }) => fewest <= size && size <= most);
+            return { sizes: most === Infinity ? `${fewest}+` : `${fewest}-${most}`, tried: banded.length, outcomes: countOutcomes(banded) };
+          }).filter(({ tried }) => tried > 0),
         })),
     })),
   };
@@ -448,7 +421,7 @@ export function renderProbeTable(summary) {
  * @param {object} options
  * @param {() => string | null} options.unfitServer  Why the server cannot be probed as it is, or null
  */
-export async function runProbe({ codebases, out, minFiles, perType, only, readJson, writeJson, unfitServer, restartServer, call }) {
+export async function runProbe({ codebases, out, minFiles, perType, only, readJson, writeJson, unfitServer }) {
   const chosen = codebases.filter(({ label }) => TASK_TYPES.some((type) => `${label}/${type.id}`.includes(only)));
   if (chosen.length === 0) {
     throw new Error(`No task type of the config's codebases has "${only}" in its id. Their ids are ${codebases[0].label}/${TASK_TYPES[0].id} and the like.`);
@@ -470,7 +443,7 @@ export async function runProbe({ codebases, out, minFiles, perType, only, readJs
     if (unfitNow !== null) throw new Error(unfitNow);
   };
   for (const codebase of chosen) {
-    await probeCodebase(codebase, { out, minFiles, perType, only, languageServer, assertServer, readJson, writeJson, restartServer, call });
+    await probeCodebase(codebase, { out, minFiles, perType, only, languageServer, assertServer, readJson, writeJson });
   }
   // Every codebase with records in the directory, also one that this probe passed over
   const probed = codebases
