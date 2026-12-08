@@ -1,9 +1,9 @@
 /**
- * The two removal tasks of the benchmark: which variants and fields they
- * take, the removal as the plan makes it, and the verdict on what a session
- * leaves. Nothing here runs a compiler. The plan builds the removal and a
- * rename of the target before it takes one, and the compiler's part in that
- * is in benchmark.test.mjs.
+ * The variant removal task of the benchmark: which variants it takes, the
+ * removal as the plan makes it, and the verdict on what a session leaves.
+ * Nothing here runs a compiler. The plan builds the removal and a rename of
+ * the target before it takes one, and the compiler's part in that is in
+ * benchmark.test.mjs.
  */
 
 import assert from "node:assert/strict";
@@ -203,146 +203,6 @@ test("a variant's removal is judged by the plan's own, with any message and the 
     "src/Signal.elm is not what the removal makes of it: Wait became Walk",
   ]);
   assert.deepEqual(judge({ ...removed, "src/Words.elm": LIGHTS["src/Words.elm"].replace("shout =", "-- Walk is gone\nshout =") }), []);
-});
-
-const PEOPLE = {
-  "src/Person.elm": lines(
-    "module Person exposing (Person, Team, first, score)",
-    "",
-    "",
-    "type alias Person =",
-    "    { name : String",
-    "    , email : String",
-    "    , rank : Int",
-    "    }",
-    "",
-    "",
-    "type alias Team =",
-    "    { title : String",
-    "    , people : List Person",
-    "    }",
-    "",
-    "",
-    "first : Person",
-    "first =",
-    '    { name = "a", email = "b", rank = 3 }',
-    "",
-    "",
-    "score : Person -> Int",
-    "score person =",
-    "    person.rank + String.length person.email"
-  ),
-  "src/Page.elm": lines(
-    "module Page exposing (view)",
-    "",
-    "import Person exposing (Person, Team)",
-    "",
-    "",
-    "view : Team -> List String",
-    "view team =",
-    "    let",
-    "        bumped =",
-    "            { first | rank = 1 }",
-    "",
-    "        first : Person",
-    "        first =",
-    "            Person.first",
-    "",
-    "        email =",
-    "            Person.email",
-    "    in",
-    "    List.map .email team.people",
-    "        ++ [ { first | rank = 2, email = \"c\" }.email, (List.head team.people |> Maybe.map .email |> Maybe.withDefault \"\") ]",
-    "        ++ [ (Person.score bumped |> String.fromInt), team.title, email ]"
-  ),
-  // A function of a module with the field's name, which a read of the field is not
-  "src/Person/Email.elm": lines("module Person.Email exposing (email)", "", "", "email : String", "email =", '    "x"'),
-};
-
-test("a field is removed where it is on one record type alone, no pattern binds it and no code builds its alias as a function", () => {
-  const candidates = (sources) => taskType("remove-field").candidates(project({ ...PEOPLE, ...sources })).map(({ key, size }) => [key, size]);
-  assert.deepEqual(candidates({}), [
-    ["src/Person.elm:Person.name", 1],
-    ["src/Person.elm:Person.email", 2],
-    ["src/Person.elm:Person.rank", 2],
-    ["src/Person.elm:Team.title", 2],
-    ["src/Person.elm:Team.people", 2],
-  ]);
-  // A field of the same name on another record type, in an alias or in an annotation
-  assert.deepEqual(
-    candidates({ "src/Other.elm": lines("module Other exposing (other)", "", "", "other : { rank : Int } -> Int", "other =", "    .rank") }).map(([key]) => key),
-    ["src/Person.elm:Person.name", "src/Person.elm:Person.email", "src/Person.elm:Team.title", "src/Person.elm:Team.people"]
-  );
-  // A record pattern that names it, and the alias called as a function
-  assert.deepEqual(
-    candidates({ "src/Other.elm": lines("module Other exposing (other)", "", "import Person exposing (Person)", "", "", "other : Person -> Int", "other { rank } =", "    rank") }).map(([key]) => key),
-    ["src/Person.elm:Person.name", "src/Person.elm:Person.email", "src/Person.elm:Team.title", "src/Person.elm:Team.people"]
-  );
-  assert.deepEqual(
-    candidates({ "src/Other.elm": lines("module Other exposing (other)", "", "import Person exposing (Team)", "", "", "other : Team", "other =", '    Person.Team "t" []') }).map(([key]) => key),
-    ["src/Person.elm:Person.name", "src/Person.elm:Person.email", "src/Person.elm:Person.rank"]
-  );
-
-  const email = taskType("remove-field").candidates(project(PEOPLE)).find((candidate) => candidate.field === "email");
-  const { prompt } = taskType("remove-field").build(email, "elm make src/Main.elm");
-  assert.equal(
-    prompt.split("\n\n")[0],
-    "Remove the field `email` from the record type alias `Person` in `src/Person.elm`. " +
-      "Take it out of every record that is built with it, as in `{ email = ..., ... }`, together with its value, and out of every record update that sets it, as in `{ r | email = ... }`. " +
-      "An update that sets no other field becomes the record alone, `r`. " +
-      "Replace every read of the field with `Debug.todo` and a string literal of your choice for its message. " +
-      "A read with a dot, as in `user.email` or `(get id).email`, is replaced together with the record in front of the dot, and a field read behind it stays, as in `(Debug.todo \"...\").next` for `user.email.next`. " +
-      "An accessor function, `.email`, also in a pipeline as in `user |> .email`, becomes a function that ignores its argument, `\\_ -> Debug.todo \"...\"`. " +
-      "No other record type of the project has a field `email`, no record pattern names it, and no code calls `Person` as a function. " +
-      "Leave every other function, variable and import as it is, also one that the removal leaves unused."
-  );
-});
-
-test("the plan takes the field out of records and replaces each read of it", () => {
-  const removal = { of: "field", file: "src/Person.elm", module: "Person", alias: "Person", field: "email", fields: ["name", "email", "rank"], users: ["src/Person.elm", "src/Page.elm"] };
-  const person = removedFrom(removal, "src/Person.elm", PEOPLE["src/Person.elm"]);
-  assert.match(person, /^type alias Person =\n    \{ name : String\n    , rank : Int\n    \}$/m);
-  assert.match(person, /^    \{ name = "a", rank = 3 \}$/m);
-  assert.match(person, /^    person\.rank \+ String\.length \(Debug\.todo "email was removed"\)$/m);
-  const page = removedFrom(removal, "src/Page.elm", PEOPLE["src/Page.elm"]);
-  // The function of the same name and the variable stay, an accessor becomes a function, and an update loses the field
-  assert.match(page, /^            Person\.email$/m);
-  assert.match(page, /team\.title, email \]$/m);
-  assert.match(page, /^    List\.map \(\\_ -> Debug\.todo "email was removed"\) team\.people$/m);
-  assert.match(page, /\[ \(Debug\.todo "email was removed"\), \(List\.head team\.people \|> Maybe\.map \(\\_ -> Debug\.todo "email was removed"\) \|>/);
-
-  // An update that sets the field alone becomes the record, and the first field goes with the comma behind it
-  const name = removedFrom({ ...removal, field: "rank" }, "src/Page.elm", PEOPLE["src/Page.elm"]);
-  assert.match(name, /^        bumped =\n            first\n/m);
-  assert.match(name, /\[ \{ first \| email = "c" \}\.email,/);
-  assert.match(removedFrom({ ...removal, field: "name" }, "src/Person.elm", PEOPLE["src/Person.elm"]), /^    \{ email : String\n    , rank : Int\n    \}$/m);
-
-  // A record with other fields than the alias's, and a record pattern, are no records of the alias that the plan can tell
-  assert.equal(removedFrom(removal, "src/Page.elm", PEOPLE["src/Page.elm"].replace("team.title, email ]", 'team.title, { email = "x" }.email ]')), null);
-  assert.equal(removedFrom(removal, "src/Page.elm", PEOPLE["src/Page.elm"].replace("bumped =", "bumped { email } =")), null);
-});
-
-test("a field's removal is judged by the plan's own, with the accessor's function written as the session likes", (t) => {
-  const email = taskType("remove-field").candidates(project(PEOPLE)).find((candidate) => candidate.field === "email");
-  const { expect } = taskType("remove-field").build(email, "elm make src/Main.elm");
-  const [renamed, removed] = taskType("remove-field").trial.edits(email, (file) => PEOPLE[file]);
-  assert.equal(renamed["src/Page.elm"], PEOPLE["src/Page.elm"].replace(".email team", ".emailRenamed team").replace("}.email,", "}.emailRenamed,").replace("Maybe.map .email", "Maybe.map .emailRenamed").replace('email = "c"', 'emailRenamed = "c"'));
-  const judge = judging(t, PEOPLE, expect);
-  assert.deepEqual(judge(removed), []);
-  const page = removed["src/Page.elm"];
-  assert.deepEqual(judge({ ...removed, "src/Page.elm": page.replace('(\\_ -> Debug.todo "email was removed") team', '(\\person -> Debug.todo "none") team') }), []);
-  // A plain Debug.todo where a function was asked for, and the read left in place
-  assert.deepEqual(judge({ ...removed, "src/Page.elm": page.replace('(\\_ -> Debug.todo "email was removed") team', 'Debug.todo "none" team') }), [
-    "src/Page.elm is not what the removal makes of it: \\ -> Debug.todo became Debug.todo",
-  ]);
-  assert.deepEqual(judge({ ...removed, "src/Person.elm": removed["src/Person.elm"].replace('(Debug.todo "email was removed")', "person.email") }), [
-    "src/Person.elm is not what the removal makes of it: Debug.todo became person",
-  ]);
-  // The field left on the alias
-  assert.deepEqual(judge({ "src/Page.elm": page }), [
-    "Person in src/Person.elm still has the field email",
-    "src/Person.elm is not what the removal makes of it: rank became email",
-  ]);
 });
 
 test("Debug.todo with a message is one token, in brackets or not, and so is a function that returns one", () => {

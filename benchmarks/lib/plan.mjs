@@ -26,9 +26,7 @@ import { heldBack, listed, plural, suitableTargets, TASK_TYPES, triedTargets, us
 // How many targets each level tries in vain for a task type that must break the build first
 const MAX_ATTEMPTS = 5;
 
-// The modules Lamdera looks for by name, and the types it looks for in the module Types. A project
-// that uses it cannot rename them.
-const NAMED_BY_LAMDERA = ["Env", "Types", "Frontend", "Backend"];
+// The types Lamdera looks for in module Types. A Lamdera project cannot rename them.
 const TYPES_NAMED_BY_LAMDERA = ["FrontendModel", "BackendModel", "FrontendMsg", "BackendMsg", "ToBackend", "ToFrontend"];
 
 // What the disk says of when each file was last written, by path. A build that writes a file
@@ -95,7 +93,7 @@ export function entryFiles(worktree, codebase, project) {
  * Check that a fresh checkout of a codebase can be judged, and read what its
  * targets are taken from: the project, what the check command compiles, the
  * Elm files beside the project and which files are reached through a link.
- * The plan and the probe take their targets from what this returns.
+ * The plan takes its targets from what this returns.
  */
 export async function surveyCheckout(worktree, codebase) {
   // A file that git ignores, generated code for one, can be changed by a build as well as by a session
@@ -174,8 +172,9 @@ export async function surveyCheckout(worktree, codebase) {
   const usesLamdera = Object.keys({ ...dependencies.direct, ...dependencies.indirect }).some((name) => name.startsWith("lamdera/"));
   const keepsItsName = (taskType, target) =>
     usesLamdera &&
-    ((taskType.id === "rename-module" && NAMED_BY_LAMDERA.includes(target.module)) ||
-      (taskType.id === "rename-type" && target.module === "Types" && TYPES_NAMED_BY_LAMDERA.includes(target.name)));
+    taskType.id === "rename-type" &&
+    target.module === "Types" &&
+    TYPES_NAMED_BY_LAMDERA.includes(target.name);
   // A module that moves onto a file of the checkout writes over it. The scan passes over a file without
   // a module line, so the disk is asked. lstat finds a link whose end is gone as well, and where the
   // disk ignores letter case, a name that differs in case alone.

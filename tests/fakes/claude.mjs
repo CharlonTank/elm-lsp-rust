@@ -83,8 +83,8 @@ emit({
     ...valueOf("--tools").split(",").filter(Boolean),
     ...(mode === "equipped-busy" && !onlyAnswers ? ["WebSearch"] : []),
     // A server that is connected hands the session its tools
-    ...(mode === "served" ? ["mcp__elm-lsp__elm_symbols"] : []),
-    ...(["served", "serverless", "starting", "toolless"].includes(mode) ? [] : Object.keys(mcpServers).map((name) => `mcp__${name}__elm_symbols`)),
+    ...(mode === "served" ? ["mcp__elm-lsp__elm"] : []),
+    ...(["served", "serverless", "starting", "toolless"].includes(mode) ? [] : Object.keys(mcpServers).map((name) => `mcp__${name}__elm`)),
   ],
   mcp_servers: [
     ...(mode === "served"
@@ -186,7 +186,7 @@ if (["linger", "busy", "equipped-busy", "hang"].includes(work)) {
 }
 
 if (work === "solve" || work === "break") {
-  toolUse(work === "break" ? "Edit" : mcpServers["elm-lsp"] ? "mcp__elm-lsp__elm_rename_function" : "Bash");
+  toolUse(work === "break" ? "Edit" : mcpServers["elm-lsp"] ? "mcp__elm-lsp__elm" : "Bash");
   workOn(prompt, work);
 } else if (work === "wreck") {
   toolUse("Bash");

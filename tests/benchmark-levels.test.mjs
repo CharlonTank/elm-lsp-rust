@@ -18,8 +18,13 @@ const targets = (sizes) => sizes.map((size, index) => ({ key: `t${String(index).
 const down = (from, to) => Array.from({ length: from - to + 1 }, (_, index) => from - index);
 
 // The level and the size of each pick
-const picks = async (sizes, levels = DEFAULT_LEVELS, options) =>
+const THREE = [10, 50, 100];
+const picks = async (sizes, levels = THREE, options) =>
   (await pickLevels(targets(sizes), levels, options)).picked.map(({ level, target }) => [level, target.size]);
+
+test("DEFAULT_LEVELS picks two levels: 10 and 50", () => {
+  assert.deepEqual(DEFAULT_LEVELS, [10, 50]);
+});
 
 test("each level gets a target, smaller than the one above it", async () => {
   // A few large targets far above the rest: the top level takes the smallest that reaches it
@@ -54,7 +59,7 @@ test("each level gets a target, smaller than the one above it", async () => {
 
 test("a level that would tell nothing beside its neighbour is left without a target", async () => {
   // 12 files lie much nearer to the bottom's 10 than to 50
-  const near = await pickLevels(targets([10, 11, 12, 300]), DEFAULT_LEVELS);
+  const near = await pickLevels(targets([10, 11, 12, 300]), THREE);
   assert.deepEqual(near.picked.map(({ level, target }) => [level, target.size]), [
     [10, 10],
     [100, 300],
@@ -79,13 +84,13 @@ test("targets of the same size are taken in the order of their keys", async () =
     { key: "src/F.elm", size: 55 },
     { key: "src/E.elm", size: 45 },
   ];
-  const { picked } = await pickLevels(tied, DEFAULT_LEVELS);
+  const { picked } = await pickLevels(tied, THREE);
   assert.deepEqual(
     picked.map(({ target }) => target.key),
     ["src/A.elm", "src/E.elm", "src/C.elm"]
   );
   // However the targets came in
-  const again = await pickLevels([...tied].reverse(), DEFAULT_LEVELS);
+  const again = await pickLevels([...tied].reverse(), THREE);
   assert.deepEqual(again.picked, picked);
 });
 
@@ -103,7 +108,7 @@ test("a target that has to prove itself is tried once, and each level goes on to
     tried.push(target.size);
     return target.size === 209 || target.size === 45 ? false : target.size === 12 ? null : true;
   };
-  const result = await pickLevels(targets([220, 209, 57, 45, 12, 10]), DEFAULT_LEVELS, { attempt, maxAttempts: 5 });
+  const result = await pickLevels(targets([220, 209, 57, 45, 12, 10]), THREE, { attempt, maxAttempts: 5 });
   assert.deepEqual(
     result.picked.map(({ level, target }) => [level, target.size]),
     [
@@ -116,7 +121,7 @@ test("a target that has to prove itself is tried once, and each level goes on to
   assert.deepEqual([result.unbroken, result.untried], [2, 0]);
 
   // A level gives up after so many targets that break nothing. The top one here tries 209 and 220 in vain.
-  const stubborn = await pickLevels(targets([220, 209, 57, 12, 10]), DEFAULT_LEVELS, {
+  const stubborn = await pickLevels(targets([220, 209, 57, 12, 10]), THREE, {
     attempt: async (target) => (target.size > 100 ? false : target.size === 12 ? null : true),
     maxAttempts: 2,
   });
