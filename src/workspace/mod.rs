@@ -2003,12 +2003,15 @@ impl Workspace {
     }
 
     /// Find module-aware references to a symbol
-    /// Only returns references from files that actually import the symbol from the defining module
+    /// Only returns references from files that actually import the symbol from the defining module.
+    /// `owner_type` names the custom type of a variant: an import that exposes
+    /// `Type(..)` exposes its variants as well.
     pub fn find_module_aware_references(
         &self,
         symbol_name: &str,
         defining_module: &str,
         defining_uri: &Url,
+        owner_type: Option<&str>,
     ) -> Vec<SymbolReference> {
         let mut results = Vec::new();
 
@@ -2037,6 +2040,9 @@ impl Workspace {
 
         // 2. Get refs stored under the unqualified key "symbol"
         //    Filter: only include if from defining file OR file imports symbol from defining module
+        let owner_exposed = owner_type.map(|t| format!("{}(..)", t));
+        // The module of each file, looked up once per file rather than once per reference
+        let mut modules_by_uri: HashMap<&str, Option<&ElmModule>> = HashMap::new();
         if let Some(refs) = self.references.get(base_name) {
             for r in refs {
                 // Always include refs from the defining file
@@ -2050,7 +2056,9 @@ impl Workspace {
                 }
 
                 // For other files, check if they expose the symbol from the defining module
-                let file_module = self.get_module_at_uri(&r.uri);
+                let file_module = *modules_by_uri
+                    .entry(r.uri.as_str())
+                    .or_insert_with(|| self.get_module_at_uri(&r.uri));
                 if let Some(module) = file_module {
                     // Skip if this file defines the same-named symbol (different module)
                     if module.module_name != defining_module {
@@ -2067,7 +2075,7 @@ impl Workspace {
                                 ExposingInfo::Explicit(names) => names.iter().any(|n| {
                                     n == base_name
                                         || n.starts_with(&format!("{}(", base_name))
-                                        || n == &format!("{}(..)", base_name)
+                                        || owner_exposed.as_ref() == Some(n)
                                 }),
                             }
                         });
@@ -2094,6 +2102,11 @@ impl Workspace {
 
         Self::deduplicate_references(&mut results);
         results
+    }
+
+    /// The name of the module that the indexed file at `uri` declares
+    pub fn declared_module_name(&self, uri: &Url) -> Option<&str> {
+        self.get_module_at_uri(uri).map(|m| m.module_name.as_str())
     }
 
     /// Get module info for a URI
