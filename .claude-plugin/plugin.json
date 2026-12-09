@@ -1,7 +1,7 @@
 {
   "name": "elm-lsp-rust",
   "description": "Fast Elm Language Server (Rust) for coding agents - go-to-definition, find references, symbols, diagnostics, rename, code actions, move function, file rename/move, variant add/removal, and field removal",
-  "version": "0.3.48",
+  "version": "0.3.49",
   "author": {
     "name": "Charles-Andre Assus",
     "email": "charlonpub@gmail.com"
