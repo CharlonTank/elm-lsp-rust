@@ -165,6 +165,35 @@ impl ElmLanguageServer {
     }
 
     /// Extract just the immediate word (no dots) from a line
+    /// The qualifier of the name at `position` in the file at `uri`, read
+    /// from the tree and the text that the index holds, which go together
+    fn qualifier_in(workspace: &Workspace, uri: &Url, position: Position) -> Option<String> {
+        let checker = &workspace.type_checker;
+        let tree = checker.get_tree(uri.as_str())?;
+        let source = checker.get_source(uri.as_str())?;
+        Self::qualifier_at(tree, position, source)
+    }
+
+    /// The module or alias written before the name at `position`, as `Other`
+    /// in `Other.helper` or `Page.Home` in `Page.Home.Model`. None for a bare
+    /// name, and for a position on the qualifier itself.
+    fn qualifier_at(tree: &tree_sitter::Tree, position: Position, source: &str) -> Option<String> {
+        let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
+        // At the first character of the name, the dot before it ends there too
+        let mut qid = Self::find_node_at_point(tree.root_node(), point)?;
+        while !matches!(qid.kind(), "value_qid" | "upper_case_qid") {
+            qid = qid.parent()?;
+        }
+        // Only the last part is the name; the parts before it name the module
+        let name = qid.named_child(qid.named_child_count().checked_sub(1)?)?;
+        if point < name.start_position() || point > name.end_position() {
+            return None;
+        }
+        let written = source.get(qid.start_byte()..name.start_byte())?;
+        let qualifier = written.trim_end_matches('.');
+        (!qualifier.is_empty()).then(|| qualifier.to_string())
+    }
+
     fn extract_simple_word_from_line(&self, line: &str, col: usize) -> Option<String> {
         self.extract_word_from_line_impl(line, col, false)
     }
@@ -996,7 +1025,10 @@ impl LanguageServer for ElmLanguageServer {
                     tracing::info!("Looking up definition for: {}", word);
                     if let Ok(ws) = self.workspace.read() {
                         if let Some(workspace) = ws.as_ref() {
-                            if let Some(symbol) = workspace.find_definition(&word) {
+                            let qualifier = Self::qualifier_in(workspace, uri, position);
+                            if let Some(symbol) =
+                                workspace.find_definition_from(uri, qualifier.as_deref(), &word)
+                            {
                                 tracing::info!("Found definition in {}", symbol.module_name);
                                 return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                                     uri: symbol.definition_uri.clone(),
@@ -1101,7 +1133,19 @@ impl LanguageServer for ElmLanguageServer {
             // Get cross-file references from workspace
             if let Ok(ws) = self.workspace.read() {
                 if let Some(workspace) = ws.as_ref() {
-                    let refs = workspace.find_references(&name, None);
+                    // The uses of the definition that the name means here, where the file tells
+                    // it. The word may hold its qualifier, which the tree gives apart.
+                    let qualifier = Self::qualifier_in(workspace, uri, position);
+                    let bare = name.rsplit('.').next().unwrap_or(&name);
+                    let refs = match workspace.resolve_definition(uri, qualifier.as_deref(), bare) {
+                        Some(definition) => workspace.find_module_aware_references(
+                            &name,
+                            &definition.module_name,
+                            &definition.definition_uri,
+                            None,
+                        ),
+                        None => workspace.find_references(&name, None),
+                    };
                     if !refs.is_empty() {
                         let locations: Vec<Location> = refs
                             .into_iter()

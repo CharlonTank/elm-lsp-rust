@@ -1253,9 +1253,7 @@ test("a module is renamed and moved however its module line and its imports are 
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
-// A definition is looked up by the bare name, and so are references. Until both go by the
-// module a name belongs to, this fails.
-test.todo("a definition is found in the module that a name is qualified with", async (t) => {
+test("a definition is found in the module that a name is qualified with", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
   // Three modules with a function called helper, and Main.elm calls the one of Other
@@ -1270,6 +1268,56 @@ test.todo("a definition is found in the module that a name is qualified with", a
 
   const found = await callTool(client, "elm_definition", { file_path: at("Main.elm"), line, character: lines[line].indexOf("Other.helper") + "Other.".length });
   assert.match(found.text, new RegExp(`${at("Other.elm")}:5:0`));
+});
+
+test("the references of a function are those of its own module's function", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  // Utils, Aaa and Other each have a helper. Main and Exposed use the one of Other, Bare uses the one of Aaa.
+  const helper = ["", "", "helper : String -> String", "helper text =", "    text", ""];
+  const files = {
+    "Aaa.elm": ["module Aaa exposing (helper)", ...helper],
+    "Other.elm": ["module Other exposing (helper)", ...helper],
+    "Exposed.elm": ["module Exposed exposing (y)", "", "import Other exposing (helper)", "", "", "y : String", "y =", '    helper "y"', ""],
+    "Bare.elm": ["module Bare exposing (z)", "", "import Aaa exposing (..)", "", "", "z : String", "z =", '    helper "z"', ""],
+  };
+  for (const [name, lines] of Object.entries(files)) writeFileSync(at(name), lines.join("\n"));
+  const main = readFileSync(at("Main.elm"), "utf-8").replace("import Browser\n", "import Browser\nimport Other\n").replace("text (greet model.user)", "text (Other.helper (greet model.user))");
+  writeFileSync(at("Main.elm"), main);
+  const client = await connect(t, { cwd: project });
+
+  const files_of = (text) => [...new Set([...text.matchAll(/src\/(\w+)\.elm/g)].map((m) => m[1]))].sort();
+  const atDefinition = await callTool(client, "elm_references", { file_path: at("Other.elm"), line: 4, character: 0 });
+  assert.deepEqual(files_of(atDefinition.text), ["Exposed", "Main", "Other"], atDefinition.text);
+  const lines = main.split("\n");
+  const line = lines.findIndex((text) => text.includes("Other.helper"));
+  const atUse = await callTool(client, "elm_references", { file_path: at("Main.elm"), line, character: lines[line].indexOf("Other.helper") + "Other.".length });
+  assert.deepEqual(files_of(atUse.text), ["Exposed", "Main", "Other"], atUse.text);
+});
+
+test("a definition is found through an alias, an exposing list and the file's own module", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  // Utils has a helper too, and comes first or last among them by chance
+  const helper = ["", "", "helper : String -> String", "helper text =", "    text", ""];
+  const files = {
+    "Aaa.elm": ["module Aaa exposing (helper)", ...helper],
+    "Other.elm": ["module Other exposing (helper)", ...helper],
+    "Aliased.elm": ["module Aliased exposing (x)", "", "import Aaa as A", "", "", "x : String", "x =", '    A.helper "x"', ""],
+    "Exposed.elm": ["module Exposed exposing (y)", "", "import Aaa", "import Other exposing (helper)", "", "", "y : String", "y =", '    helper "y"', ""],
+    "Own.elm": ["module Own exposing (z)", "", "import Aaa", "", "", "z : String", "z =", '    helper "z"', ...helper],
+  };
+  for (const [name, lines] of Object.entries(files)) writeFileSync(at(name), lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const definitionOf = async (name, written) => {
+    const line = files[name].findIndex((text) => text.includes(written));
+    const character = files[name][line].indexOf(written) + written.length - "helper".length;
+    return (await callTool(client, "elm_definition", { file_path: at(name), line, character })).text;
+  };
+  assert.match(await definitionOf("Aliased.elm", "A.helper"), new RegExp(`${at("Aaa.elm")}:5:0`));
+  assert.match(await definitionOf("Exposed.elm", "helper"), new RegExp(`${at("Other.elm")}:5:0`));
+  assert.match(await definitionOf("Own.elm", "helper \""), new RegExp(`${at("Own.elm")}:12:0`));
 });
 
 // Three refactorings write by the bare name as well. An application has a module for each page,

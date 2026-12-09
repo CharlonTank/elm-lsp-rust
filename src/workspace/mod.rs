@@ -1347,7 +1347,9 @@ impl Workspace {
         text: &str,
         ancestors: &[tree_sitter::Node],
     ) -> Option<BoundSymbolKind> {
-        let is_uppercase = text.chars().next().is_some_and(|c| c.is_uppercase());
+        // The name's own case: `Other.helper` is a function, though its module is capitalized
+        let name = text.rsplit('.').next().unwrap_or(text);
+        let is_uppercase = name.chars().next().is_some_and(|c| c.is_uppercase());
 
         let mut current = node;
         for &parent in ancestors.iter().rev() {
@@ -1540,13 +1542,29 @@ impl Workspace {
         results
     }
 
+    /// The uses of a name that a module declares at the top level: in that
+    /// module, and where another one names it or imports it by name or with
+    /// everything. Not the uses of a name that another module declares too.
+    fn references_of_declared(&self, symbol: &DefinitionSymbol) -> Vec<SymbolReference> {
+        match symbol.module_name.as_deref() {
+            Some(module) => {
+                let owner_type = match symbol.kind {
+                    BoundSymbolKind::UnionConstructor => symbol.type_context.as_deref(),
+                    _ => None,
+                };
+                self.find_module_aware_references(&symbol.name, module, &symbol.uri, owner_type)
+            }
+            None => self.find_references(&symbol.name, None),
+        }
+    }
+
     /// Find references to a function using the DefinitionSymbol
     /// Filters references by Function kind to avoid matching types/constructors
     pub fn find_function_references_typed(
         &self,
         symbol: &DefinitionSymbol,
     ) -> Vec<SymbolReference> {
-        let all_refs = self.find_references(&symbol.name, symbol.module_name.as_deref());
+        let all_refs = self.references_of_declared(symbol);
         all_refs
             .into_iter()
             .filter(|r| {
@@ -1574,7 +1592,7 @@ impl Workspace {
     /// Find references to a type (custom type or type alias) using the DefinitionSymbol
     /// Filters references by Type/TypeAlias kind to avoid matching constructors/functions
     pub fn find_type_references_typed(&self, symbol: &DefinitionSymbol) -> Vec<SymbolReference> {
-        let all_refs = self.find_references(&symbol.name, symbol.module_name.as_deref());
+        let all_refs = self.references_of_declared(symbol);
         all_refs
             .into_iter()
             .filter(|r| {
@@ -1603,7 +1621,7 @@ impl Workspace {
         &self,
         symbol: &DefinitionSymbol,
     ) -> Vec<SymbolReference> {
-        let all_refs = self.find_references(&symbol.name, symbol.module_name.as_deref());
+        let all_refs = self.references_of_declared(symbol);
         all_refs
             .into_iter()
             .filter(|r| matches!(r.kind, Some(BoundSymbolKind::UnionConstructor) | None))
@@ -1656,7 +1674,7 @@ impl Workspace {
 
     /// Find references to a port using the DefinitionSymbol
     pub fn find_port_references_typed(&self, symbol: &DefinitionSymbol) -> Vec<SymbolReference> {
-        let all_refs = self.find_references(&symbol.name, symbol.module_name.as_deref());
+        let all_refs = self.references_of_declared(symbol);
         all_refs
             .into_iter()
             .filter(|r| matches!(r.kind, Some(BoundSymbolKind::Port) | None))
@@ -1969,6 +1987,75 @@ impl Workspace {
         self.modules
             .values()
             .find(|m| Url::from_file_path(&m.path).ok().as_ref() == Some(uri))
+    }
+
+    /// The definition that `name` means in the file at `uri`, where it is
+    /// written after `qualifier`, a module or an alias of one, when there is
+    /// one. A bare name that no module the file names declares is looked up
+    /// as before, as one of the modules that every file imports may declare
+    /// it.
+    pub fn find_definition_from(
+        &self,
+        uri: &Url,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<&GlobalSymbol> {
+        self.resolve_definition(uri, qualifier, name).or_else(|| {
+            qualifier
+                .is_none()
+                .then(|| self.find_definition(name))
+                .flatten()
+        })
+    }
+
+    /// The definition that `name` means in the file at `uri`, as the file
+    /// tells it. Of the modules that declare the name, a qualified name means
+    /// the module that the qualifier names. A bare one means the file's own
+    /// module, or else a module whose import exposes it by name, or else one
+    /// whose import exposes everything. None where none of them declares it.
+    pub fn resolve_definition(
+        &self,
+        uri: &Url,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<&GlobalSymbol> {
+        let declared: Vec<&GlobalSymbol> = [&self.symbols, &self.external_symbols]
+            .into_iter()
+            .filter_map(|index| index.get(name))
+            .flatten()
+            .collect();
+        let declared_in = |module: &str| declared.iter().copied().find(|s| s.module_name == module);
+        let file = self.get_module_at_uri(uri);
+        let imports = file.map_or(&[][..], |file| file.imports.as_slice());
+
+        if let Some(qualifier) = qualifier {
+            let aliased: Vec<&str> = imports
+                .iter()
+                .filter(|import| import.alias.as_deref() == Some(qualifier))
+                .map(|import| import.module_name.as_str())
+                .collect();
+            if aliased.is_empty() {
+                return declared_in(qualifier);
+            }
+            return aliased.into_iter().find_map(declared_in);
+        }
+
+        let own = file.and_then(|file| declared_in(&file.module_name));
+        let exposing = |by_name: bool| {
+            imports
+                .iter()
+                .filter(|import| match &import.exposing {
+                    ExposingInfo::All => !by_name,
+                    ExposingInfo::Explicit(names) => {
+                        by_name
+                            && names
+                                .iter()
+                                .any(|n| n == name || n.strip_suffix("(..)") == Some(name))
+                    }
+                })
+                .find_map(|import| declared_in(&import.module_name))
+        };
+        own.or_else(|| exposing(true)).or_else(|| exposing(false))
     }
 
     /// Find definition of a symbol
