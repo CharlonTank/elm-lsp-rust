@@ -104,8 +104,8 @@ impl Workspace {
             match n.kind() {
                 "field_type" => {
                     // Field in type definition: { name : String }
-                    let (range, replacement) = self.get_field_definition_range(&n, content);
-                    return (FieldUsageType::Definition, Some(range), replacement);
+                    let range = self.get_field_definition_range(&n, content);
+                    return (FieldUsageType::Definition, Some(range), None);
                 }
                 "field" => {
                     // Could be record literal or record update
@@ -113,13 +113,11 @@ impl Workspace {
                         if parent.kind() == "record_expr" {
                             // Check if it's a record update
                             if self.is_record_update(&parent, content) {
-                                let (range, replacement) = self.get_record_update_field_range(
-                                    &parent, &n, content, field_name,
-                                );
+                                let (range, replacement) =
+                                    self.get_record_update_field_range(&parent, &n, content);
                                 return (FieldUsageType::RecordUpdate, Some(range), replacement);
                             } else {
-                                let range =
-                                    self.get_field_assignment_range(&n, content, field_name);
+                                let range = self.get_field_assignment_range(&n, content);
                                 return (FieldUsageType::RecordLiteral, Some(range), None);
                             }
                         }
@@ -127,8 +125,9 @@ impl Workspace {
                 }
                 "record_pattern" => {
                     // Field in record pattern: { name }
-                    let range = self.get_pattern_field_range(&n, content, field_name);
-                    return (FieldUsageType::RecordPattern, Some(range), None);
+                    let (range, replacement) =
+                        self.get_pattern_field_range(&n, content, field_name);
+                    return (FieldUsageType::RecordPattern, Some(range), replacement);
                 }
                 "field_access_expr" => {
                     // Field access: user.name
@@ -173,300 +172,51 @@ impl Workspace {
         text.contains('|')
     }
 
-    /// Get the range for a field in a type definition, including comma if necessary
-    /// Returns (range, optional_replacement_text) - replacement_text is used when removing first field
-    fn get_field_definition_range(
-        &self,
-        field_node: &tree_sitter::Node,
-        content: &str,
-    ) -> (Range, Option<String>) {
-        let lines: Vec<&str> = content.lines().collect();
-        let start_line = field_node.start_position().row;
-        let end_line = field_node.end_position().row;
-
-        // Check if there's a comma after this field on the same line
-        if let Some(line) = lines.get(end_line) {
-            let after_field = &line[field_node.end_position().column..];
-            if let Some(comma_pos) = after_field.find(',') {
-                // Include the comma
-                return (
-                    Range {
-                        start: Position::new(start_line as u32, 0),
-                        end: Position::new(
-                            end_line as u32,
-                            (field_node.end_position().column + comma_pos + 1) as u32,
-                        ),
-                    },
-                    None,
-                );
-            }
-        }
-
-        // Check if there's a comma before this field (previous line ends with comma)
-        if start_line > 0 {
-            if let Some(prev_line) = lines.get(start_line - 1) {
-                if prev_line.trim().ends_with(',') {
-                    // Remove the entire line including the previous comma
-                    let prev_comma_col = prev_line.rfind(',').unwrap();
-                    return (
-                        Range {
-                            start: Position::new((start_line - 1) as u32, prev_comma_col as u32),
-                            end: Position::new((end_line + 1) as u32, 0),
-                        },
-                        None,
-                    );
-                }
-            }
-        }
-
-        // Check if this is the first field (line trimmed starts with '{')
-        // and the next line starts with ', ' - this is the first field case
-        if let Some(line) = lines.get(start_line) {
-            let line_trimmed = line.trim_start();
-            if line_trimmed.starts_with('{') {
-                // This is the first field, check if next line starts with ', '
-                if let Some(next_line) = lines.get(end_line + 1) {
-                    let next_trimmed = next_line.trim_start();
-                    if let Some(after_comma) = next_trimmed.strip_prefix(',') {
-                        // Find the indentation of the next line
-                        let indent = next_line.len() - next_trimmed.len();
-                        // Skip any whitespace after the comma
-                        let space_after = after_comma.len() - after_comma.trim_start().len();
-                        let field_start_col = indent + 1 + space_after;
-
-                        // Return a range that removes the first field line and the ", " on next line
-                        // Replace with "{ " (preserving indentation)
-                        let replacement = format!("{}{{ ", &next_line[..indent]);
-                        return (
-                            Range {
-                                start: Position::new(start_line as u32, 0),
-                                end: Position::new((end_line + 1) as u32, field_start_col as u32),
-                            },
-                            Some(replacement),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Just remove the line
-        (
-            Range {
-                start: Position::new(start_line as u32, 0),
-                end: Position::new((end_line + 1) as u32, 0),
-            },
-            None,
-        )
+    /// The stretch to remove for a field of a record type, with a comma
+    fn get_field_definition_range(&self, field_node: &tree_sitter::Node, content: &str) -> Range {
+        separated_item_range(*field_node, content).unwrap_or_else(|| node_range(*field_node))
     }
 
-    /// Get the range for a field assignment (in record literal or update)
-    fn get_field_assignment_range(
-        &self,
-        field_node: &tree_sitter::Node,
-        content: &str,
-        _field_name: &str,
-    ) -> Range {
-        let lines: Vec<&str> = content.lines().collect();
-        let start_line = field_node.start_position().row;
-        let start_col = field_node.start_position().column;
-        let end_line = field_node.end_position().row;
-        let end_col = field_node.end_position().column;
-
-        // Check if there's a comma after
-        if let Some(line) = lines.get(end_line) {
-            let after_field = &line[end_col..];
-            if let Some(comma_pos) = after_field.find(',') {
-                // Include comma and any whitespace after
-                let end_pos = end_col + comma_pos + 1;
-                let remaining = &line[end_pos..];
-                let extra_space = remaining.len() - remaining.trim_start().len();
-                return Range {
-                    start: Position::new(start_line as u32, start_col as u32),
-                    end: Position::new(end_line as u32, (end_pos + extra_space) as u32),
-                };
-            }
-        }
-
-        // Check if there's a comma before
-        if let Some(line) = lines.get(start_line) {
-            let before_field = &line[..start_col];
-            if let Some(comma_pos) = before_field.rfind(',') {
-                // Remove from comma to end of field
-                return Range {
-                    start: Position::new(start_line as u32, comma_pos as u32),
-                    end: Position::new(end_line as u32, end_col as u32),
-                };
-            }
-        }
-
-        Range {
-            start: Position::new(start_line as u32, start_col as u32),
-            end: Position::new(end_line as u32, end_col as u32),
-        }
+    /// The stretch to remove for a field of a record or of an update, with a comma
+    fn get_field_assignment_range(&self, field_node: &tree_sitter::Node, content: &str) -> Range {
+        separated_item_range(*field_node, content).unwrap_or_else(|| node_range(*field_node))
     }
 
-    /// Get the range for a field in a record update, handling the case where it's the only field
-    /// Returns (range, optional_replacement_text)
+    /// The stretch to remove for a field of an update, with the text that
+    /// replaces it: a field with a comma, or the whole update where the field
+    /// is its only one, which leaves the record that it updates
     fn get_record_update_field_range(
         &self,
         record_node: &tree_sitter::Node,
         field_node: &tree_sitter::Node,
         content: &str,
-        field_name: &str,
     ) -> (Range, Option<String>) {
-        // Count fields in this record update
-        let mut field_count = 0;
+        if let Some(range) = separated_item_range(*field_node, content) {
+            return (range, None);
+        }
         let mut cursor = record_node.walk();
-        if cursor.goto_first_child() {
-            loop {
-                let node = cursor.node();
-                if node.kind() == "field" {
-                    field_count += 1;
-                }
-                if !cursor.goto_next_sibling() {
-                    break;
-                }
-            }
-        }
-
-        // If this is the only field, we need to replace the entire record update with just the base expression
-        if field_count == 1 {
-            // Find the base expression (the identifier before the |)
-            let record_text = &content[record_node.byte_range()];
-            // Record update format: { base | field = value }
-            // We need to extract "base" and replace the whole thing with it
-            if let Some(pipe_pos) = record_text.find('|') {
-                let before_pipe = &record_text[1..pipe_pos]; // Skip the '{'
-                let base_expr = before_pipe.trim();
-
-                // Return the range of the entire record update and the replacement (just the base)
-                return (
-                    Range {
-                        start: Position::new(
-                            record_node.start_position().row as u32,
-                            record_node.start_position().column as u32,
-                        ),
-                        end: Position::new(
-                            record_node.end_position().row as u32,
-                            record_node.end_position().column as u32,
-                        ),
-                    },
-                    Some(base_expr.to_string()),
-                );
-            }
-        }
-
-        // Multiple fields - use regular field removal logic
-        (
-            self.get_field_assignment_range(field_node, content, field_name),
-            None,
-        )
+        let base = record_node
+            .children(&mut cursor)
+            .find(|child| child.kind() == "record_base_identifier")
+            .map(|base| content[base.byte_range()].to_string());
+        (node_range(*record_node), base)
     }
 
-    /// Get the range for a field in a record pattern
+    /// The stretch to remove for a name of a record pattern, with a comma, or
+    /// the whole pattern with `_` to replace it where the name is its only one
     fn get_pattern_field_range(
         &self,
         record_pattern_node: &tree_sitter::Node,
         content: &str,
         field_name: &str,
-    ) -> Range {
-        // Find the field within the record pattern
-        let pattern_text = &content[record_pattern_node.byte_range()];
-
-        // Parse the fields in the pattern
-        let inner = pattern_text
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .trim();
-        let fields: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-
-        // Count how many fields
-        let field_count = fields.len();
-
-        // Find our field's position in the list
-        let field_index = fields.iter().position(|f| {
-            let name = f.split_whitespace().next().unwrap_or("");
-            name == field_name
+    ) -> (Range, Option<String>) {
+        let mut cursor = record_pattern_node.walk();
+        let name = record_pattern_node.children(&mut cursor).find(|child| {
+            child.kind() == "lower_pattern" && &content[child.byte_range()] == field_name
         });
-
-        let base_start = record_pattern_node.start_position();
-        let base_end = record_pattern_node.end_position();
-
-        if field_count == 1 {
-            // Only field - return the whole pattern range (it will be replaced with _)
-            return Range {
-                start: Position::new(base_start.row as u32, base_start.column as u32),
-                end: Position::new(base_end.row as u32, base_end.column as u32),
-            };
-        }
-
-        // Multiple fields - need to find exact position of this field in the source
-        // and remove it along with appropriate comma
-        if let Some(_idx) = field_index {
-            let mut cursor = record_pattern_node.walk();
-            let mut field_nodes: Vec<tree_sitter::Node> = Vec::new();
-
-            // Collect all lower_pattern children
-            if cursor.goto_first_child() {
-                loop {
-                    let node = cursor.node();
-                    if node.kind() == "lower_pattern" || node.kind() == "record_base_identifier" {
-                        field_nodes.push(node);
-                    }
-                    if !cursor.goto_next_sibling() {
-                        break;
-                    }
-                }
-            }
-
-            // Find the node for our field
-            for (i, node) in field_nodes.iter().enumerate() {
-                let node_text = &content[node.byte_range()];
-                if node_text.trim() == field_name {
-                    let start = node.start_position();
-                    let end = node.end_position();
-
-                    // Determine comma handling
-                    if i < field_nodes.len() - 1 {
-                        // Not last - remove field and trailing comma
-                        // Find the comma after this field
-                        let line = content.lines().nth(end.row).unwrap_or("");
-                        let after = &line[end.column..];
-                        if let Some(comma_pos) = after.find(',') {
-                            let extra = after[comma_pos + 1..].len()
-                                - after[comma_pos + 1..].trim_start().len();
-                            return Range {
-                                start: Position::new(start.row as u32, start.column as u32),
-                                end: Position::new(
-                                    end.row as u32,
-                                    (end.column + comma_pos + 1 + extra) as u32,
-                                ),
-                            };
-                        }
-                    } else {
-                        // Last field - remove leading comma
-                        let line = content.lines().nth(start.row).unwrap_or("");
-                        let before = &line[..start.column];
-                        if let Some(comma_pos) = before.rfind(',') {
-                            return Range {
-                                start: Position::new(start.row as u32, comma_pos as u32),
-                                end: Position::new(end.row as u32, end.column as u32),
-                            };
-                        }
-                    }
-
-                    return Range {
-                        start: Position::new(start.row as u32, start.column as u32),
-                        end: Position::new(end.row as u32, end.column as u32),
-                    };
-                }
-            }
-        }
-
-        // Fallback
-        Range {
-            start: Position::new(base_start.row as u32, base_start.column as u32),
-            end: Position::new(base_end.row as u32, base_end.column as u32),
+        match name.and_then(|name| separated_item_range(name, content)) {
+            Some(range) => (range, None),
+            None => (node_range(*record_pattern_node), Some("_".to_string())),
         }
     }
 
@@ -573,10 +323,10 @@ impl Workspace {
     /// Remove a field from a type alias and update all usages
     pub fn remove_field(
         &self,
-        uri: &Url,
         type_name: &str,
         field_name: &str,
         total_fields: usize,
+        usages: &[FieldUsage],
     ) -> anyhow::Result<RemoveFieldResult> {
         // 1. Validate: can't remove if only 1 field
         if total_fields <= 1 {
@@ -584,31 +334,6 @@ impl Workspace {
                 "Cannot remove the only field from a type alias",
             ));
         }
-
-        // 2. Get field definition - use type_checker for proper module/uri info
-        let path = uri
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid URI"))?;
-        let content = std::fs::read_to_string(&path)?;
-
-        let tree = self
-            .parser
-            .parse(&content)
-            .ok_or_else(|| anyhow::anyhow!("Failed to parse file"))?;
-
-        // Find the field node in the type definition
-        let field_node = self
-            .find_field_node_in_type(&tree, &content, type_name, field_name)
-            .ok_or_else(|| anyhow::anyhow!("Field not found in type definition"))?;
-
-        // Use type_checker to get proper definition with module/uri info
-        let definition = self
-            .type_checker
-            .find_field_definition(uri.as_str(), field_node, &content)
-            .ok_or_else(|| anyhow::anyhow!("Could not resolve field definition"))?;
-
-        // 3. Get all usages
-        let usages = self.get_field_usages(field_name, &definition);
 
         // 4. Create text edits
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
@@ -620,7 +345,7 @@ impl Workspace {
         let mut removed_literals = 0;
         let mut removed_updates = 0;
 
-        for usage in &usages {
+        for usage in usages {
             let usage_uri =
                 Url::parse(&usage.uri).map_err(|_| anyhow::anyhow!("Invalid usage URI"))?;
 
@@ -657,36 +382,10 @@ impl Workspace {
                     }
                     FieldUsageType::RecordPattern => {
                         removed_patterns += 1;
-                        // Check if this is the only field (range covers entire pattern)
-                        let usage_path = Url::parse(&usage.uri)
-                            .ok()
-                            .and_then(|u| u.to_file_path().ok());
-                        let usage_content = usage_path
-                            .as_ref()
-                            .and_then(|p| std::fs::read_to_string(p).ok());
-
-                        if let Some(ref c) = usage_content {
-                            let line = c.lines().nth(range.start.line as usize).unwrap_or("");
-                            let pattern_text =
-                                &line[range.start.character as usize..range.end.character as usize];
-                            if pattern_text.starts_with('{') && pattern_text.ends_with('}') {
-                                // Single field pattern - replace with _
-                                TextEdit {
-                                    range,
-                                    new_text: "_".to_string(),
-                                }
-                            } else {
-                                // Multi-field pattern - just remove this field
-                                TextEdit {
-                                    range,
-                                    new_text: String::new(),
-                                }
-                            }
-                        } else {
-                            TextEdit {
-                                range,
-                                new_text: String::new(),
-                            }
+                        // A pattern of that name alone becomes `_`
+                        TextEdit {
+                            range,
+                            new_text: usage.replacement_text.clone().unwrap_or_default(),
                         }
                     }
                     FieldUsageType::RecordLiteral => {
@@ -756,73 +455,6 @@ impl Workspace {
         };
 
         Ok(RemoveFieldResult::success(&message, changes))
-    }
-
-    /// Find a field node in a type alias by type name and field name
-    fn find_field_node_in_type<'a>(
-        &self,
-        tree: &'a tree_sitter::Tree,
-        content: &str,
-        type_name: &str,
-        field_name: &str,
-    ) -> Option<tree_sitter::Node<'a>> {
-        self.find_field_node_recursive(tree.root_node(), content, type_name, field_name)
-    }
-
-    fn find_field_node_recursive<'a>(
-        &self,
-        node: tree_sitter::Node<'a>,
-        content: &str,
-        type_name: &str,
-        field_name: &str,
-    ) -> Option<tree_sitter::Node<'a>> {
-        if node.kind() == "type_alias_declaration" {
-            if let Some(name_node) = node.child_by_field_name("name") {
-                let name = &content[name_node.byte_range()];
-                if name == type_name {
-                    // Found the type, now find the field
-                    return self.find_field_node_in_children(node, content, field_name);
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if let Some(found) =
-                self.find_field_node_recursive(child, content, type_name, field_name)
-            {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    fn find_field_node_in_children<'a>(
-        &self,
-        node: tree_sitter::Node<'a>,
-        content: &str,
-        field_name: &str,
-    ) -> Option<tree_sitter::Node<'a>> {
-        if node.kind() == "field_type" {
-            for i in 0..node.child_count() {
-                if let Some(child) = node.child(i) {
-                    if child.kind() == "lower_case_identifier" {
-                        let name = &content[child.byte_range()];
-                        if name == field_name {
-                            return Some(child);
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if let Some(found) = self.find_field_node_in_children(child, content, field_name) {
-                return Some(found);
-            }
-        }
-        None
     }
 
     /// Get field info at a given position in a file
@@ -1104,4 +736,76 @@ impl Workspace {
             self.walk_for_field_usages(child, source, field_name, usages);
         }
     }
+}
+
+/// The range of a node, its columns counted in bytes
+fn node_range(node: tree_sitter::Node) -> Range {
+    Range {
+        start: Position::new(
+            node.start_position().row as u32,
+            node.start_position().column as u32,
+        ),
+        end: Position::new(
+            node.end_position().row as u32,
+            node.end_position().column as u32,
+        ),
+    }
+}
+
+/// The stretch to remove for one item of a record whose items commas part:
+/// a field of a record type, of a record or of an update, or a name of a
+/// record pattern. The first item goes up to the next one, with the comma in
+/// between, so that the next one takes its place behind the brace. Another
+/// one goes with the comma in front of it: with its whole line, where the
+/// comma begins the line and the item ends it, as `elm-format` lays out a
+/// long record, and from the end of the item in front elsewhere. A comment
+/// that stands behind the item on its line goes with that line. None for the
+/// only item.
+fn separated_item_range(item: tree_sitter::Node, content: &str) -> Option<Range> {
+    let parent = item.parent()?;
+    let mut cursor = parent.walk();
+    let items: Vec<tree_sitter::Node> = parent
+        .children(&mut cursor)
+        .filter(|child| child.kind() == item.kind())
+        .collect();
+    let at = items.iter().position(|other| *other == item)?;
+    let point = |p: tree_sitter::Point| Position::new(p.row as u32, p.column as u32);
+
+    if at == 0 {
+        let next = items.get(1)?;
+        return Some(Range {
+            start: point(item.start_position()),
+            end: point(next.start_position()),
+        });
+    }
+    let before = items[at - 1];
+    let mut cursor = parent.walk();
+    let comma = parent.children(&mut cursor).find(|child| {
+        child.kind() == ","
+            && child.start_byte() >= before.end_byte()
+            && child.end_byte() <= item.start_byte()
+    });
+    let line_start = |byte: usize| content[..byte].rfind('\n').map_or(0, |at| at + 1);
+    let begins_line = comma.is_some_and(|comma| {
+        content[line_start(comma.start_byte())..comma.start_byte()]
+            .trim()
+            .is_empty()
+    });
+    let line_end = content[item.end_byte()..]
+        .find('\n')
+        .map(|at| item.end_byte() + at);
+    let ends_line = line_end.is_some_and(|end| {
+        let behind = content[item.end_byte()..end].trim();
+        behind.is_empty() || behind.starts_with("--")
+    });
+    if let (true, true, Some(comma)) = (begins_line, ends_line, comma) {
+        return Some(Range {
+            start: Position::new(comma.start_position().row as u32, 0),
+            end: Position::new(item.end_position().row as u32 + 1, 0),
+        });
+    }
+    Some(Range {
+        start: point(before.end_position()),
+        end: point(item.end_position()),
+    })
 }

@@ -324,12 +324,8 @@ impl TypeChecker {
                             if all_fields.len() >= 2 {
                                 // For structural matching, find the ACTUAL type first (without target filter)
                                 // then verify it matches the target
-                                let result = self.find_type_alias_by_fields(
-                                    &all_fields,
-                                    field_name,
-                                    uri,
-                                    None,
-                                );
+                                let result =
+                                    self.find_type_alias_by_fields(&all_fields, field_name, false);
                                 if let Some(def) =
                                     Self::filter_by_target_alias(result, target_alias)
                                 {
@@ -482,14 +478,10 @@ impl TypeChecker {
                                     // Only accept if target is a candidate AND there are few alternatives
                                     let (target_matches, other_count) = self
                                         .count_field_candidates(field_name, target_alias.unwrap());
-                                    let base_is_lambda_param =
-                                        Self::is_lambda_parameter(record_expr, base_text, source);
 
-                                    // For single-field matches:
-                                    // - If base is a lambda parameter: accept if target matches (trust mapping context)
-                                    // - Otherwise: only accept if there are 3 or fewer alternatives (conservative)
-                                    let should_accept = target_matches
-                                        && (base_is_lambda_param || other_count <= 3);
+                                    // A single field tells the record only where no other
+                                    // alias has a field of that name
+                                    let should_accept = target_matches && other_count == 0;
 
                                     if should_accept {
                                         // Return definition for the target type
@@ -506,8 +498,7 @@ impl TypeChecker {
                                     let result = self.find_type_alias_by_fields(
                                         &combined_fields,
                                         field_name,
-                                        uri,
-                                        None,
+                                        false,
                                     );
                                     if let Some(def) =
                                         Self::filter_by_target_alias(result, target_alias)
@@ -548,7 +539,7 @@ impl TypeChecker {
                         // For structural matching, find the ACTUAL type first (without target filter)
                         // then verify it matches the target
                         let result =
-                            self.find_type_alias_by_fields(&record_fields, field_name, uri, None);
+                            self.find_type_alias_by_fields(&record_fields, field_name, true);
                         tracing::debug!(
                             "find_field_definition(field): structural match result = {:?}",
                             result.as_ref().map(|d| &d.type_alias_name)
@@ -580,8 +571,7 @@ impl TypeChecker {
                 // Require at least 2 fields to avoid false positives
                 if record_fields.len() >= 2 {
                     // For structural matching, find the ACTUAL type first (without target filter)
-                    let result =
-                        self.find_type_alias_by_fields(&record_fields, field_name, uri, None);
+                    let result = self.find_type_alias_by_fields(&record_fields, field_name, false);
                     if let Some(def) = Self::filter_by_target_alias(result, target_alias) {
                         return Some(def);
                     }
@@ -1109,24 +1099,6 @@ impl TypeChecker {
         None
     }
 
-    /// Check if a variable name is a lambda parameter.
-    /// Returns true if the node is inside a lambda and var_name matches one of its parameters.
-    fn is_lambda_parameter(node: Node, var_name: &str, source: &str) -> bool {
-        if let Some(lambda) = Self::find_containing_node_of_kind(node, "anonymous_function_expr") {
-            let mut cursor = lambda.walk();
-            for child in lambda.children(&mut cursor) {
-                if child.kind() == "pattern" {
-                    if let Ok(param_text) = child.utf8_text(source.as_bytes()) {
-                        if param_text == var_name {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
     /// Find a field definition in a type alias by the type alias name.
     /// This searches all indexed files for a type alias with the given name
     /// and returns the field definition if found.
@@ -1547,8 +1519,7 @@ impl TypeChecker {
                         let fields: Vec<String> = mr.fields.keys().cloned().collect();
                         // For structural matching, find the ACTUAL type first (without target filter)
                         // then verify it matches the target
-                        let result =
-                            self.find_type_alias_by_fields(&fields, field_name, _current_uri, None);
+                        let result = self.find_type_alias_by_fields(&fields, field_name, false);
                         if let Some(ref def) = result {
                             // If we have a target, only return if the found type matches
                             if let Some(t) = target {
@@ -2105,81 +2076,62 @@ impl TypeChecker {
         (target_matches, other_count)
     }
 
-    /// Find a type alias that contains all the given fields
-    /// Returns the field definition if found
-    /// Prefers type aliases with fewer extra fields (closer match)
-    /// If target is provided, only returns a match if it's the target type alias
+    /// The type alias, or the custom type around a record, that holds all the
+    /// given fields, `target_field` among them, where only one does. Where
+    /// `complete`, the fields are all of the record's, as a record literal
+    /// writes them, and the alias has no other. Several that hold them tell
+    /// nothing about which one the record is, and give none.
     fn find_type_alias_by_fields(
         &self,
         record_fields: &[String],
         target_field: &str,
-        _current_uri: &str,
-        target: Option<&TargetTypeAlias>,
+        complete: bool,
     ) -> Option<FieldDefinition> {
-        tracing::debug!(
-            "find_type_alias_by_fields: looking for {:?} with target field {}, target={:?}",
-            record_fields,
-            target_field,
-            target.map(|t| &t.name)
-        );
+        let wanted: std::collections::HashSet<&String> = record_fields.iter().collect();
+        let mut candidates: Vec<FieldDefinition> = Vec::new();
 
-        // Collect all matching candidates with their field counts
-        let mut candidates: Vec<(FieldDefinition, usize)> = Vec::new();
-
-        // Search all indexed files for type aliases
+        // Search all indexed files for type aliases and custom types that wrap records
         for (uri, file) in &self.files {
             let Some(tree) = file.tree() else { continue };
             let source = file.source.as_str();
             let root = tree.root_node();
-
-            // Find all type alias declarations and custom types
             let mut cursor = root.walk();
             for child in root.children(&mut cursor) {
-                if child.kind() == "type_alias_declaration" {
-                    if let Some((def, field_count)) = self.check_type_alias_matches_with_count(
+                let matched = match child.kind() {
+                    "type_alias_declaration" => self.check_type_alias_matches_with_count(
                         child,
                         record_fields,
                         target_field,
                         uri,
                         source,
-                    ) {
-                        // If target is specified, filter to only matching type aliases
-                        if let Some(target) = target {
-                            if !Self::matches_target_alias(&def, target) {
-                                continue;
-                            }
-                        }
-                        candidates.push((def, field_count));
-                    }
-                } else if child.kind() == "type_declaration" {
-                    // Also search custom types that wrap records
-                    if let Some((def, field_count)) = self.check_custom_type_matches_with_count(
+                    ),
+                    "type_declaration" => self.check_custom_type_matches_with_count(
                         child,
                         record_fields,
                         target_field,
                         uri,
                         source,
-                    ) {
-                        // If target is specified, filter to only matching types
-                        if let Some(target) = target {
-                            if !Self::matches_target_alias(&def, target) {
-                                continue;
-                            }
-                        }
-                        candidates.push((def, field_count));
+                    ),
+                    _ => None,
+                };
+                if let Some((def, field_count)) = matched {
+                    if !complete || field_count == wanted.len() {
+                        candidates.push(def);
                     }
                 }
             }
         }
 
-        if candidates.is_empty() {
-            return None;
+        tracing::debug!(
+            "find_type_alias_by_fields: {:?} with {} gives {} candidates",
+            record_fields,
+            target_field,
+            candidates.len()
+        );
+        match candidates.len() {
+            1 => candidates.pop(),
+            _ => None,
         }
-
-        // Sort by field count (prefer type aliases with fewer fields - closer match)
-        candidates.sort_by_key(|(_, count)| *count);
-
-        candidates.into_iter().next().map(|(def, _)| def)
     }
 
     /// Check if a type alias contains all the given fields, return field count
