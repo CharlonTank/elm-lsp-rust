@@ -570,83 +570,56 @@ impl Workspace {
             };
 
             // Find all field usages in this file
-            let usages = self.find_field_usages_in_tree(tree, content, field_name);
+            let usages = Self::find_field_usages_in_tree(tree, content, field_name);
 
-            for (node_id, range) in usages {
+            for node in usages {
                 // Skip the definition itself (already added)
-                if file_uri.as_str() == definition.uri && node_id == definition.node_id {
+                if file_uri.as_str() == definition.uri && node.id() == definition.node_id {
                     continue;
                 }
-
-                // Find the node to check if it resolves to the same definition
-                if let Some(node) = Self::find_node_by_id(tree.root_node(), node_id) {
-                    // Use type checker to resolve this field reference
-                    // Pass target to filter structural matches to only the type alias we're renaming
-                    let ref_def = if let Some(ref target) = target {
-                        self.type_checker.find_field_definition_with_target(
-                            file_uri.as_str(),
-                            node,
-                            content,
-                            target,
-                        )
-                    } else {
+                // With a target, a match on the fields alone counts only for
+                // the alias whose field this is
+                let found = match &target {
+                    Some(target) => self.type_checker.find_field_definition_with_target(
+                        file_uri.as_str(),
+                        node,
+                        content,
+                        target,
+                    ),
+                    None => {
                         self.type_checker
                             .find_field_definition(file_uri.as_str(), node, content)
-                    };
-
-                    tracing::info!(
-                        "find_field_references: checking {} in {}, ref_def={:?}",
-                        field_name,
-                        file_uri.path(),
-                        ref_def
-                            .as_ref()
-                            .map(|d| (&d.type_alias_name, &d.module_name))
-                    );
-
-                    if let Some(ref_def) = ref_def {
-                        // Check if it resolves to the same type alias
-                        if ref_def.type_alias_name == definition.type_alias_name
-                            && ref_def.module_name == definition.module_name
-                        {
-                            tracing::info!("find_field_references: MATCH - adding reference");
-                            // Determine the kind based on parent node
-                            let is_record_pattern =
-                                node.parent().map(|p| p.kind()) == Some("record_pattern");
-                            let kind = if is_record_pattern {
-                                BoundSymbolKind::RecordPatternField
-                            } else {
-                                BoundSymbolKind::FieldType
-                            };
-                            references.push(SymbolReference {
-                                uri: file_uri.clone(),
-                                range,
-                                is_definition: false,
-                                kind: Some(kind),
-                                type_context: definition.type_alias_name.clone(),
-                            });
-
-                            // A record pattern binds a variable of the field's name: its uses
-                            // go with the field
-                            if let Some(scope) =
-                                is_record_pattern.then(|| pattern_scope(node)).flatten()
-                            {
-                                for variable in variable_uses(scope, field_name, content) {
-                                    references.push(SymbolReference {
-                                        uri: file_uri.clone(),
-                                        range: node_range(variable),
-                                        is_definition: false,
-                                        kind: Some(BoundSymbolKind::FunctionParameter),
-                                        type_context: definition.type_alias_name.clone(),
-                                    });
-                                }
-                            }
-                        } else {
-                            tracing::info!(
-                                "find_field_references: NO MATCH - expected {:?}/{:?}, got {:?}/{:?}",
-                                definition.type_alias_name, definition.module_name,
-                                ref_def.type_alias_name, ref_def.module_name
-                            );
-                        }
+                    }
+                };
+                let Some(found) = found else { continue };
+                if found.type_alias_name != definition.type_alias_name
+                    || found.module_name != definition.module_name
+                {
+                    continue;
+                }
+                let is_record_pattern = node.parent().map(|p| p.kind()) == Some("record_pattern");
+                references.push(SymbolReference {
+                    uri: file_uri.clone(),
+                    range: node_range(node),
+                    is_definition: false,
+                    kind: Some(if is_record_pattern {
+                        BoundSymbolKind::RecordPatternField
+                    } else {
+                        BoundSymbolKind::FieldType
+                    }),
+                    type_context: definition.type_alias_name.clone(),
+                });
+                // A record pattern binds a variable of the field's name: its
+                // uses go with the field
+                if let Some(scope) = is_record_pattern.then(|| pattern_scope(node)).flatten() {
+                    for variable in variable_uses(scope, field_name, content) {
+                        references.push(SymbolReference {
+                            uri: file_uri.clone(),
+                            range: node_range(variable),
+                            is_definition: false,
+                            kind: Some(BoundSymbolKind::FunctionParameter),
+                            type_context: definition.type_alias_name.clone(),
+                        });
                     }
                 }
             }
@@ -697,76 +670,54 @@ impl Workspace {
             .collect()
     }
 
-    /// Find all field usages in a tree that match the given field name
-    fn find_field_usages_in_tree(
-        &self,
-        tree: &tree_sitter::Tree,
+    /// The names in `tree` that may be the field `field_name`: of a record
+    /// type, an access, an accessor, a record or an update, and a record
+    /// pattern
+    fn find_field_usages_in_tree<'t>(
+        tree: &'t tree_sitter::Tree,
         source: &str,
         field_name: &str,
-    ) -> Vec<(usize, Range)> {
-        let mut usages = Vec::new();
-        self.walk_for_field_usages(tree.root_node(), source, field_name, &mut usages);
-        usages
+    ) -> Vec<tree_sitter::Node<'t>> {
+        let mut found = Vec::new();
+        if !source.contains(field_name) {
+            return found;
+        }
+        let mut cursor = tree.walk();
+        loop {
+            let node = cursor.node();
+            if matches!(node.kind(), "lower_case_identifier" | "lower_pattern")
+                && &source[node.byte_range()] == field_name
+                && names_a_field(node)
+            {
+                found.push(node);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return found;
+                }
+            }
+        }
     }
+}
 
-    fn walk_for_field_usages(
-        &self,
-        node: tree_sitter::Node,
-        source: &str,
-        field_name: &str,
-        usages: &mut Vec<(usize, Range)>,
-    ) {
-        let node_kind = node.kind();
-        let parent_kind = node.parent().map(|p| p.kind());
-
-        // Check if this is a field reference matching our name
-        let is_field = match (node_kind, parent_kind) {
-            // Field in type definition: { name : String }
-            ("lower_case_identifier", Some("field_type")) => true,
-            // Field access: user.name
-            ("lower_case_identifier", Some("field_access_expr")) => true,
-            // Field accessor: .name
-            ("lower_case_identifier", Some("field_accessor_function_expr")) => true,
-            // Field in record expression: { name = value }
-            ("lower_case_identifier", Some("field")) => {
-                // Check if this is the field name (first child, not the value)
-                if let Some(parent) = node.parent() {
-                    // The field name is the first lower_case_identifier child
-                    parent
-                        .child(0)
-                        .is_some_and(|n| n.id() == node.id() && n.kind() == "lower_case_identifier")
-                } else {
-                    false
-                }
-            }
-            // Field in record pattern: { name }
-            ("lower_pattern", Some("record_pattern")) => true,
-            _ => false,
-        };
-
-        if is_field {
-            if let Ok(text) = node.utf8_text(source.as_bytes()) {
-                if text == field_name {
-                    let range = Range {
-                        start: Position::new(
-                            node.start_position().row as u32,
-                            node.start_position().column as u32,
-                        ),
-                        end: Position::new(
-                            node.end_position().row as u32,
-                            node.end_position().column as u32,
-                        ),
-                    };
-                    usages.push((node.id(), range));
-                }
-            }
-        }
-
-        // Recurse into children
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_for_field_usages(child, source, field_name, usages);
-        }
+/// Whether `name` is where a record type, an access, an accessor, a record,
+/// an update or a record pattern names a field
+fn names_a_field(name: tree_sitter::Node) -> bool {
+    let Some(parent) = name.parent() else {
+        return false;
+    };
+    match (name.kind(), parent.kind()) {
+        (
+            "lower_case_identifier",
+            "field_type" | "field_access_expr" | "field_accessor_function_expr",
+        ) => true,
+        // A record's or an update's field, and not its value
+        ("lower_case_identifier", "field") => parent.child(0) == Some(name),
+        ("lower_pattern", "record_pattern") => true,
+        _ => false,
     }
 }
 
