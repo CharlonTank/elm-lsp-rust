@@ -10,7 +10,10 @@ use crate::binder::BoundSymbolKind;
 use crate::pattern_scope::{name_taken, pattern_scope, variable_uses};
 use crate::type_checker::{FieldDefinition, TargetTypeAlias};
 
-use super::{FieldInfo, FieldUsage, FieldUsageType, RemoveFieldResult, SymbolReference, Workspace};
+use super::{
+    FieldInfo, FieldUsage, FieldUsageType, RecordLeftBehind, RemoveFieldResult, SymbolReference,
+    Workspace,
+};
 
 impl Workspace {
     /// Get all usages of a field across the workspace
@@ -521,15 +524,7 @@ impl Workspace {
         definition: &FieldDefinition,
     ) -> Vec<SymbolReference> {
         let mut references = Vec::new();
-
-        // Create target for filtering structural matches
-        let target = definition
-            .type_alias_name
-            .as_ref()
-            .map(|name| TargetTypeAlias {
-                name: name.clone(),
-                module: definition.module_name.clone(),
-            });
+        let target = target_of(definition);
 
         // Include the definition itself - use cached tree for correct node IDs
         if let Some(tree) = self.type_checker.get_tree(&definition.uri) {
@@ -577,20 +572,7 @@ impl Workspace {
                 if file_uri.as_str() == definition.uri && node.id() == definition.node_id {
                     continue;
                 }
-                // With a target, a match on the fields alone counts only for
-                // the alias whose field this is
-                let found = match &target {
-                    Some(target) => self.type_checker.find_field_definition_with_target(
-                        file_uri.as_str(),
-                        node,
-                        content,
-                        target,
-                    ),
-                    None => {
-                        self.type_checker
-                            .find_field_definition(file_uri.as_str(), node, content)
-                    }
-                };
+                let found = self.owner_of_field(file_uri.as_str(), node, content, target.as_ref());
                 let Some(found) = found else { continue };
                 if found.type_alias_name != definition.type_alias_name
                     || found.module_name != definition.module_name
@@ -627,6 +609,80 @@ impl Workspace {
 
         Self::deduplicate_references(&mut references);
         references
+    }
+
+    /// The field that the field name `node` of the file `uri` is of. With a
+    /// target, a match on the fields alone counts only for the alias whose
+    /// field is changed.
+    fn owner_of_field(
+        &self,
+        uri: &str,
+        node: tree_sitter::Node,
+        content: &str,
+        target: Option<&TargetTypeAlias>,
+    ) -> Option<FieldDefinition> {
+        match target {
+            Some(target) => self
+                .type_checker
+                .find_field_definition_with_target(uri, node, content, target),
+            None => self.type_checker.find_field_definition(uri, node, content),
+        }
+    }
+
+    /// The extensible records, `{ a | … }`, that have the field of
+    /// `definition`, that a use of their function gives a record of its
+    /// alias, but that
+    /// are not told to stand for it, as other uses give records of other
+    /// types, or of types not known. A change of the field leaves them as
+    /// they are, and the uses that give them the alias may then not compile.
+    /// One for each line.
+    pub fn records_left_behind(&self, definition: &FieldDefinition) -> Vec<RecordLeftBehind> {
+        let Some(target) = target_of(definition) else {
+            return Vec::new();
+        };
+        let mut left = Vec::new();
+        for (_module, file_uri) in self.iter_non_evergreen_modules() {
+            let (Some(tree), Some(content)) = (
+                self.type_checker.get_tree(file_uri.as_str()),
+                self.type_checker.get_source(file_uri.as_str()),
+            ) else {
+                continue;
+            };
+            for node in Self::find_field_usages_in_tree(tree, content, &definition.name) {
+                let Some(field) = node.parent().filter(|field| field.kind() == "field_type") else {
+                    continue;
+                };
+                let extensible = field.parent().filter(|record| {
+                    let mut cursor = record.walk();
+                    let mut parts = record.children(&mut cursor);
+                    parts.any(|part| part.kind() == "record_base_identifier")
+                });
+                let Some(record) = extensible else {
+                    continue;
+                };
+                let line = node.start_position().row as u32;
+                let uri = file_uri.as_str();
+                let known = left
+                    .last()
+                    .is_some_and(|last: &RecordLeftBehind| last.uri == uri && last.line == line);
+                if known
+                    || self
+                        .owner_of_field(uri, node, content, Some(&target))
+                        .is_some()
+                    || !self
+                        .type_checker
+                        .record_given_alias(uri, record, content, &target)
+                {
+                    continue;
+                }
+                left.push(RecordLeftBehind {
+                    uri: uri.to_string(),
+                    line,
+                    declared_in: declared_in(field, content),
+                });
+            }
+        }
+        left
     }
 
     /// The record patterns among `references` that could not bind a
@@ -678,28 +734,24 @@ impl Workspace {
         source: &str,
         field_name: &str,
     ) -> Vec<tree_sitter::Node<'t>> {
-        let mut found = Vec::new();
-        if !source.contains(field_name) {
-            return found;
-        }
-        let mut cursor = tree.walk();
-        loop {
-            let node = cursor.node();
-            if matches!(node.kind(), "lower_case_identifier" | "lower_pattern")
-                && &source[node.byte_range()] == field_name
-                && names_a_field(node)
-            {
-                found.push(node);
-            }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            while !cursor.goto_next_sibling() {
-                if !cursor.goto_parent() {
-                    return found;
+        // From where the text writes the name, as most of a file is not about
+        // the field: the name is then the node there, or one that holds that
+        // node alone, such as the pattern of a variable
+        let root = tree.root_node();
+        source
+            .match_indices(field_name)
+            .filter_map(|(start, _)| {
+                let range = start..start + field_name.len();
+                let mut node = root.descendant_for_byte_range(range.start, range.end)?;
+                while node.byte_range() == range {
+                    if names_a_field(node) {
+                        return Some(node);
+                    }
+                    node = node.parent()?;
                 }
-            }
-        }
+                None
+            })
+            .collect()
     }
 }
 
@@ -734,6 +786,32 @@ fn fields_beside(field: tree_sitter::Node, content: &str) -> Vec<String> {
         .map(|name| content[name.byte_range()].to_string())
         .collect();
     fields
+}
+
+/// The alias of the field `definition`, that a match on the fields alone
+/// must be of
+fn target_of(definition: &FieldDefinition) -> Option<TargetTypeAlias> {
+    Some(TargetTypeAlias {
+        name: definition.type_alias_name.clone()?,
+        module: definition.module_name.clone(),
+    })
+}
+
+/// The name of the function, port or alias whose annotation writes the type
+/// that holds `node`
+fn declared_in(node: tree_sitter::Node, content: &str) -> Option<String> {
+    let mut ancestor = node.parent();
+    while let Some(each) = ancestor {
+        if matches!(
+            each.kind(),
+            "type_annotation" | "port_annotation" | "type_alias_declaration"
+        ) {
+            let name = each.child_by_field_name("name")?;
+            return Some(content[name.byte_range()].to_string());
+        }
+        ancestor = each.parent();
+    }
+    None
 }
 
 /// The range of a node, its columns counted in bytes

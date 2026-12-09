@@ -1603,6 +1603,40 @@ test("a renamed field is followed through the patterns, lambdas and lets of anot
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: uses }), { text: "No errors or warnings", isError: false });
 });
 
+// An extensible record that two aliases fit stands for the alias that every use of its function
+// gives. Where the uses give both, the rename leaves it as it was and names it.
+test("a field rename names the extensible records that it leaves as they were", async (t) => {
+  const project = copyFixture(t);
+  const people = join(project, "src/People.elm");
+  const roles = join(project, "src/Roles.elm");
+  const peopleLines = [
+    ...["module People exposing (Guest, Person)", "", ""],
+    ...["type alias Person =", "    { name : String", "    , role : Int", "    , age : Int", "    }", "", ""],
+    ...["type alias Guest =", "    { name : String", "    , role : Int", "    }", ""],
+  ];
+  const roleLines = [
+    ...["module Roles exposing (isAdmin, isOwner, label)", "", "import People exposing (Guest, Person)", "", ""],
+    ...["isAdmin : { a | name : String, role : Int } -> Bool", "isAdmin someone =", "    someone.role == 1", "", ""],
+    ...["isOwner : { a | name : String, role : Int } -> Bool", "isOwner anyone =", "    anyone.role == 2", "", ""],
+    ...["label : { a | name : String, role : Int } -> String", "label tagged =", "    tagged.name ++ String.fromInt tagged.role", "", ""],
+    ...["checked : Person -> Guest -> Bool", "checked person guest =", "    isAdmin person && isOwner person && isOwner guest", ""],
+  ];
+  writeFileSync(people, peopleLines.join("\n"));
+  writeFileSync(roles, roleLines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: people, line: 5, character: 6, old_name: "role", newName: "rank" });
+  assert.equal(renamed.isError, false, renamed.text);
+  const text = readFileSync(roles, "utf-8");
+  assert.match(text, /^isAdmin : \{ a \| name : String, rank : Int \} -> Bool$/m);
+  assert.match(text, /^    someone\.rank == 1$/m);
+  assert.match(text, /^isOwner : \{ a \| name : String, role : Int \} -> Bool$/m);
+  assert.match(renamed.text, /Left as they were: .* gives them a Person/);
+  assert.match(renamed.text, /Roles\.elm:11 \(isOwner\)$/m);
+  // A record that no use gives a Person cannot keep one from compiling
+  assert.doesNotMatch(renamed.text, /isAdmin|label/);
+});
+
 test("a field rename leaves all as it was where a pattern's variable would take a name in use", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Scales.elm");

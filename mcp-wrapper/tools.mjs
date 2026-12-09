@@ -170,6 +170,26 @@ async function applyEdits(changes, client, workspaceRoot) {
   };
 }
 
+// The extensible records that a change of the field `field` left as they
+// were, as `elm.fieldRecordsLeftBehind` gives them: records that the field's
+// alias fits and that a use of their function gives one of the alias, but
+// that other uses give records of other types.
+function recordsLeftBehind(left, field) {
+  const records = left?.success ? left.records : [];
+  if (records.length === 0) {
+    return "";
+  }
+  const shown = records
+    .slice(0, 20)
+    .map((record) => `  ${fileURLToPath(record.uri)}:${record.line + 1}${record.declared_in ? ` (${record.declared_in})` : ""}`);
+  const more = records.length > 20 ? `\n  ... and ${records.length - 20} more` : "";
+  return (
+    `\n\nLeft as they were: these records written \`{ a | ... }\` have the field "${field}", ` +
+    `and a use of their function gives them a ${left.typeName}, but other uses give records of another type, or of a type not known. ` +
+    `The uses that give a ${left.typeName} may not compile:\n${shown.join("\n")}${more}`
+  );
+}
+
 // Constructor usages that block or survive a variant removal, with call chains.
 function formatConstructorUsages(usages) {
   const shown = usages.slice(0, 10).map((usage, index) => {
@@ -567,6 +587,7 @@ export const tools = [
     readOnly: false,
     description:
       "Rename a record field across the entire project (type-aware), with the variable that a record pattern such as `{ width }` binds. " +
+      "Names the extensible records `{ a | ... }` with the field that it left as they were, as their function is given records of its alias and of another type. " +
       "Fails if position is not on a field, if the record has a field of the new name, or if a pattern's variable would take a name already in use where it is bound.",
     input: {
       file_path: elmFile(),
@@ -592,8 +613,13 @@ export const tools = [
         throw new ToolError("No field found at this position or rename not possible");
       }
 
+      // Asked before the edits change the files the server reads
+      const left = await client.executeCommand("elm.fieldRecordsLeftBehind", [uri, line, character]);
       const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
-      return `Renamed field "${old_name}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):\n${summary}`;
+      return (
+        `Renamed field "${old_name}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):\n${summary}` +
+        recordsLeftBehind(left, old_name)
+      );
     },
   },
 
