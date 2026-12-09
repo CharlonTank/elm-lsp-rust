@@ -628,9 +628,11 @@ export const tools = [
     title: "Move function",
     readOnly: false,
     description:
-      "Move a function from one module to another. Imports that list it by name, as in " +
-      "`import Utils exposing (greet)`, are pointed at the new module. Uses by qualified name, " +
-      "through an alias or through `exposing (..)` stay as they were, and so does the target module's own import of the function. " +
+      "Move a function from one module to another. Its uses in the other modules follow it: an import that lists it, as in " +
+      "`import Utils exposing (greet)`, exposes it from the new module instead, a use by a qualified name, `Utils.greet` or `U.greet`, " +
+      "takes the name that the file gives the new module, with an import of it where the file has none, and a bare use through " +
+      "`import Utils exposing (..)` gets it exposed from an import of the new module. The target's own uses lose their qualifier, " +
+      "and its import of the old module stops listing the function. " +
       "The target gets the imports that the function relies on, and what it uses of its old module where no import cycle results; the answer names what stays behind. " +
       "A function that its old module still calls does not move into a module that imports the old one, directly or through other modules: the import back would close a cycle. " +
       "The move also reports success where a name in the function and one in the target shadow each other, which the compiler refuses, " +
