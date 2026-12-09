@@ -43,9 +43,6 @@ impl Wanted<'_> {
 const ALIAS_DEPTH: usize = 8;
 
 thread_local! {
-    /// The parameters of functions without annotations whose calls are
-    /// being read, the function's file, where it starts and which parameter
-    static READING_CALLS: RefCell<HashSet<(String, usize, usize)>> = RefCell::new(HashSet::new());
     /// Whether the question being answered ran out of steps or met a
     /// question that was still being answered, so that its answer holds
     /// only where it was asked
@@ -73,6 +70,9 @@ pub(super) enum Question {
     Type,
     /// The type that the place of the expression asks of it
     Asked,
+    /// The type that the uses of a function give its parameter of that
+    /// index, asked of the function's declaration
+    Given(usize),
 }
 
 fn cut_short() -> Option<Type> {
@@ -957,13 +957,7 @@ impl TypeChecker {
                     .iter()
                     .position(|param| param.id() == root.id())?;
                 let declaration = binder.parent()?;
-                match annotation_of(declaration) {
-                    Some(annotation) => match self.annotated_type(uri, annotation)? {
-                        Type::Function(function) => function.params.get(index).cloned(),
-                        _ => None,
-                    },
-                    None => self.type_from_calls(uri, declaration, index, source, steps),
-                }
+                self.parameter_type(uri, declaration, index, source, steps)
             }
             "value_declaration" => {
                 let body = binder.child_by_field_name("body")?;
@@ -974,12 +968,84 @@ impl TypeChecker {
         self.type_in_pattern(uri, root, bound, wanted, source)
     }
 
-    /// The type of the parameter `index` of a function without an
-    /// annotation, from the calls that give it: where the function is one of
-    /// the module's own, which the module does not expose, and is only ever
-    /// called, each time with an argument of the same type that the project
-    /// declares. Elm gives such a function a type of its own at each call,
-    /// so that one call of another type tells nothing about the others.
+    /// The type of the parameter `index` of the function that `declaration`
+    /// declares: what its annotation writes, or else what its uses give. An
+    /// extensible record, `{ a | … }`, that the fields of several aliases
+    /// fit is the alias that the uses give, where they all give one.
+    pub(super) fn parameter_type(
+        &self,
+        uri: &str,
+        declaration: Node,
+        index: usize,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let Some(annotation) = annotation_of(declaration) else {
+            return self.type_from_calls(uri, declaration, index, source, steps);
+        };
+        let Type::Function(function) = self.annotated_type(uri, annotation)? else {
+            return None;
+        };
+        let annotated = function.params.get(index)?;
+        match annotated {
+            Type::Record(record) if record.base_type.is_some() => {
+                let fields: Vec<String> = record.fields.keys().cloned().collect();
+                if self.field_of_extensible(&fields, fields.first()?).is_some() {
+                    return Some(annotated.clone());
+                }
+                let given = self
+                    .type_from_calls(uri, declaration, index, source, steps)
+                    .filter(|given| {
+                        matches!(given, Type::Union(_))
+                            && fields
+                                .iter()
+                                .all(|field| self.field_type(uri, given, field).is_some())
+                    });
+                Some(given.unwrap_or_else(|| annotated.clone()))
+            }
+            _ => Some(annotated.clone()),
+        }
+    }
+
+    /// The type of the parameter that the record type `record` of an
+    /// annotation writes, where it is one of the annotated function, as
+    /// `parameter_type` takes it
+    pub(super) fn type_of_annotated_parameter(
+        &self,
+        uri: &str,
+        record: Node,
+        source: &str,
+    ) -> Option<Type> {
+        let arrows = record
+            .parent()
+            .filter(|node| node.kind() == "type_expression")?;
+        let annotation = arrows
+            .parent()
+            .filter(|node| node.kind() == "type_annotation")?;
+        // The types between the arrows, of which only the first one is
+        // called a part
+        let mut cursor = arrows.walk();
+        let parts: Vec<Node> = arrows
+            .children(&mut cursor)
+            .filter(|part| part.kind().contains("type"))
+            .collect();
+        let index = parts.iter().position(|part| part.id() == record.id())?;
+        // The last one is what the function gives
+        if index + 1 == parts.len() {
+            return None;
+        }
+        let declaration = annotation.next_named_sibling().filter(|declaration| {
+            annotation_of(*declaration).map(|written| written.id()) == Some(annotation.id())
+        })?;
+        self.parameter_type(uri, declaration, index, source, STEPS)
+    }
+
+    /// The type of the parameter `index` of a function, from the uses that
+    /// give it: those of its `let`, or of its module, and of the modules that
+    /// import it where its module exposes it. Each use must give an argument
+    /// of one type, which the project declares. Elm gives a function without
+    /// an annotation a type of its own at each call, so that one call of
+    /// another type tells nothing about the others.
     fn type_from_calls(
         &self,
         uri: &str,
@@ -988,14 +1054,47 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        // Functions that call each other would be followed round and round
-        let parameter = (uri.to_string(), declaration.start_byte(), index);
-        if !READING_CALLS.with(|reading| reading.borrow_mut().insert(parameter.clone())) {
-            return cut_short();
+        // Kept, as each use of the parameter asks for it. Functions that call
+        // each other, which would be followed round and round, meet the
+        // question while it is being answered.
+        self.remembered(Question::Given(index), uri, declaration, steps, || {
+            self.type_given_by_calls(uri, declaration, index, source, steps)
+        })
+    }
+
+    /// The uses of `name`, a value that the module at `uri` declares and
+    /// exposes, in the other modules of the project: after a qualifier that an
+    /// import of the module gives, or alone where the import exposes it
+    fn uses_elsewhere(&self, uri: &str, name: &str) -> Vec<(&str, Node<'_>)> {
+        let Some(module) = self.file(uri).and_then(|file| file.type_modules()) else {
+            return Vec::new();
+        };
+        let module = module.own_module();
+        let mut uses = Vec::new();
+        for (other, file) in &self.files {
+            if other == uri || !file.source.contains(name) || !file.source.contains(module) {
+                continue;
+            }
+            let (Some(tree), Some(modules)) = (file.tree(), file.type_modules()) else {
+                continue;
+            };
+            for import in modules.imports() {
+                if import.module_name != module {
+                    continue;
+                }
+                let qualifier = import.alias.as_deref().unwrap_or(&import.module_name);
+                let mut written = vec![format!("{qualifier}.{name}")];
+                if import.exposing.exposes_value(name) {
+                    written.push(name.to_string());
+                }
+                for written in written {
+                    let found =
+                        pattern_scope::variable_uses(tree.root_node(), &written, &file.source);
+                    uses.extend(found.into_iter().map(|node| (other.as_str(), node)));
+                }
+            }
         }
-        let found = self.type_given_by_calls(uri, declaration, index, source, steps);
-        READING_CALLS.with(|reading| reading.borrow_mut().remove(&parameter));
-        found
+        uses
     }
 
     /// The one type that the calls of `declaration`'s function give as its
@@ -1012,25 +1111,29 @@ impl TypeChecker {
         // A function of a `let` is used in the `let`, and one of the module
         // in the module, which must not expose it
         let scope = declaration.parent()?;
-        match scope.kind() {
-            "let_in_expr" => {}
+        let elsewhere = match scope.kind() {
+            "let_in_expr" => Vec::new(),
             "file" => {
                 let tree = self.file(uri)?.tree()?;
                 if module_header::exposing(tree, source).exposes_value(name) {
-                    return None;
+                    self.uses_elsewhere(uri, name)
+                } else {
+                    Vec::new()
                 }
             }
             _ => return None,
-        }
+        };
         // Within its own body the function has one type, which a call there
         // gives as well as it is given
         let within = declaration.byte_range();
+        let here = pattern_scope::variable_uses(scope, name, source)
+            .into_iter()
+            .filter(|function| !within.contains(&function.start_byte()))
+            .map(|function| (uri, function));
         let mut found: Option<Type> = None;
-        for function in pattern_scope::variable_uses(scope, name, source) {
-            if within.contains(&function.start_byte()) {
-                continue;
-            }
-            let given = self.parameter_given(uri, function, index, source, steps)?;
+        for (at, function) in here.chain(elsewhere) {
+            let at_source = &self.file(at)?.source;
+            let given = self.parameter_given(at, function, index, at_source, steps)?;
             if matches!(given, Type::Var(_)) {
                 return None;
             }
@@ -2259,6 +2362,84 @@ tallest : Maybe.Shelf Size -> Size -> Float
 tallest sizes default =
     (Maybe.first sizes |> Maybe.withDefault default).height
 "#;
+
+    #[test]
+    fn test_an_extensible_record_is_the_alias_that_the_uses_of_its_function_give() {
+        const PEOPLE: &str = "module People exposing (..)\n\n\ntype alias Person =\n    { name : String\n    , role : Int\n    , age : Int\n    }\n\n\ntype alias Guest =\n    { name : String\n    , role : Int\n    }\n";
+        const ROLES: &str = r#"module Roles exposing (describe, isAdmin, isOwner)
+
+
+isAdmin : { a | name : String, role : Int } -> Maybe Int
+isAdmin someone =
+    if someone.role == 1 then
+        Just 1
+
+    else
+        Nothing
+
+
+isOwner : { a | name : String, role : Int } -> Bool
+isOwner anyone =
+    anyone.role == 2
+
+
+describe someone =
+    someone.name
+"#;
+        const ADMIN: &str = r#"module Admin exposing (..)
+
+import People exposing (Guest, Person)
+import Roles as R exposing (isOwner)
+
+
+checked : Person -> Bool
+checked person =
+    R.isAdmin person
+
+
+owned : Person -> Guest -> Bool
+owned person guest =
+    isOwner person && isOwner guest
+
+
+described : Person -> String
+described person =
+    R.describe person
+"#;
+        let mut checker = TypeChecker::new();
+        let files = [
+            ("file:///People.elm", PEOPLE),
+            ("file:///Roles.elm", ROLES),
+            ("file:///Admin.elm", ADMIN),
+        ];
+        for (uri, source) in files {
+            checker.index_file(uri, source);
+        }
+        let alias_of = |written: &str| {
+            let at = ROLES.find(written).unwrap() + written.len() - 1;
+            let tree = checker.get_tree("file:///Roles.elm").unwrap();
+            let name = tree.root_node().descendant_for_byte_range(at, at).unwrap();
+            let definition = checker.find_field_definition("file:///Roles.elm", name, ROLES)?;
+            definition.type_alias_name
+        };
+        let person = Some("Person".to_string());
+        assert_eq!(
+            alias_of("a | name : String, role"),
+            person,
+            "in the annotation"
+        );
+        assert_eq!(alias_of("someone.role"), person, "in the body");
+        assert_eq!(
+            alias_of("anyone.role"),
+            None,
+            "a function that uses give records of two aliases"
+        );
+        assert_eq!(
+            alias_of("someone.name"),
+            person,
+            "a function without an annotation that another module calls"
+        );
+    }
 
     #[test]
     fn test_a_field_is_told_through_the_annotations_of_packages_and_pipelines() {
