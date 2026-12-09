@@ -664,6 +664,32 @@ test("a moved function takes along the imports it needs", async (t) => {
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("a moved function's uses by a qualified name and through exposing everything follow it", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  // Uses names greet after Utils and after an alias of it, Everything takes all of Utils, and
+  // Target calls greet both ways
+  writeFileSync(at("Uses.elm"), ["module Uses exposing (both)", "", "import Types", "import Utils", "import Utils as U", "", "", "both : String", "both =", "    Utils.greet Types.defaultUser ++ U.greet Types.defaultUser", ""].join("\n"));
+  writeFileSync(at("Everything.elm"), ["module Everything exposing (bare)", "", "import Types exposing (defaultUser)", "import Utils exposing (..)", "", "", "bare : String", "bare =", "    greet defaultUser", ""].join("\n"));
+  writeFileSync(at("Target.elm"), ["module Target exposing (..)", "", "import Types exposing (defaultUser)", "import Utils exposing (greet)", "", "", "shout : String", "shout =", "    String.toUpper (Utils.greet defaultUser) ++ greet defaultUser", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const moved = await callTool(client, "elm_move_function", { file_path: at("Utils.elm"), line: 11, function_name: "greet", target_module: at("Target.elm") });
+  assert.equal(moved.isError, false, moved.text);
+  assert.match(moved.text, /^- Updated imports in 3 other file\(s\)\.$/m);
+  const text = (name) => readFileSync(at(name), "utf-8");
+  assert.match(text("Uses.elm"), /^import Target\nimport Types\nimport Utils\nimport Utils as U$/m);
+  assert.match(text("Uses.elm"), /^    Target\.greet Types\.defaultUser \+\+ Target\.greet Types\.defaultUser$/m);
+  assert.match(text("Everything.elm"), /^import Target exposing \(greet\)$/m);
+  assert.match(text("Main.elm"), /^import Target exposing \(greet\)$/m);
+  // The target's own uses go without a qualifier, and its import of Utils takes what greet needs instead
+  assert.match(text("Target.elm"), /^    String\.toUpper \(greet defaultUser\) \+\+ greet defaultUser$/m);
+  assert.match(text("Target.elm"), /^import Utils exposing \(helper\)$/m);
+  for (const name of ["Uses.elm", "Everything.elm", "Target.elm", "Main.elm"]) {
+    assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at(name) }), { text: "No errors or warnings", isError: false }, name);
+  }
+});
+
 test("a moved function's imports keep their aliases and get the names it takes from them", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);

@@ -8,6 +8,7 @@
  */
 
 import { join } from "path";
+import { fileURLToPath } from "url";
 import { existsSync, readdirSync, statSync } from "fs";
 import { ToolError } from "./errors.mjs";
 import { indexOfColumn, projectDirectories, readForEdit, toFileUri, writeEdited } from "./workspace.mjs";
@@ -523,15 +524,12 @@ function elmFilesIn(dir, seen) {
   return files;
 }
 
-// Point an importing file at the function's new module. Returns the new
-// content, or null when the file does not expose the function from the source.
-function retargetImport(content, functionName, sourceModuleName, targetModuleName) {
+// The text without the function in the imports of the source that list it, or null where none
+// does. A file can import a module more than once. An import that exposed nothing else stays
+// without its list, because the file can name the module by itself as well, as in Utils.greet.
+function withoutListed(content, functionName, sourceModuleName) {
   const listing = (text) => importedLists(text, sourceModuleName).find((list) => indexIn(list, functionName) !== -1);
   if (!listing(content)) return null;
-
-  // Drop the function from every import of the source that lists it, since a file can import a
-  // module more than once. One that exposed nothing else stays without its list, because the
-  // file can name the module by itself as well, as in Utils.greet.
   let without = content;
   for (let source = listing(without); source; source = listing(without)) {
     without =
@@ -539,9 +537,45 @@ function retargetImport(content, functionName, sourceModuleName, targetModuleNam
         ? withoutItem(without, source, indexIn(source, functionName))
         : without.slice(0, source.exposing).trimEnd() + without.slice(source.close + 1);
   }
+  return without;
+}
 
-  // Expose it from an import of the target instead
-  return withExposed(without, targetModuleName, functionName);
+// The lines with the qualifiers of the uses at `places`, as the language server gives them, in
+// the place of the name that the qualifier ends at: `Utils.greet` and `U.greet` become
+// `Target.greet` with "Target", and `greet` with "". The places of the bare uses come back too.
+function requalified(lines, places, qualifier) {
+  const qualified = [];
+  const bare = [];
+  for (const place of places) {
+    const text = lines[place.line];
+    const at = indexOfColumn(text, place.character);
+    const found = /(?<![\p{L}\d_.])[\p{Lu}][\p{L}\d_]*(?:\.[\p{Lu}][\p{L}\d_]*)*\.$/u.exec(text.slice(0, at));
+    if (found) qualified.push({ line: place.line, start: found.index, end: at });
+    else bare.push(place);
+  }
+  const written = [...lines];
+  qualified.sort((one, other) => other.line - one.line || other.start - one.start);
+  for (const { line, start, end } of qualified) {
+    written[line] = written[line].slice(0, start) + (qualifier && `${qualifier}.`) + written[line].slice(end);
+  }
+  return { lines: written, qualified: qualified.length, bare };
+}
+
+// Point another file at the function's new module, where the language server finds uses of the
+// function at `places`, or an import lists it. A use by a qualified name takes the name that the
+// file gives the new module, which an import of its own gives where the file imports it under
+// none. An import that listed the function exposes it from the new module instead, and so does
+// one of the new module where a bare use came from `exposing (..)`. Returns the new content, or
+// null where nothing changes.
+function pointedAtTarget(content, places, functionName, sourceModuleName, targetModuleName) {
+  const target = importsIn(content).find((found) => found.module === targetModuleName);
+  const lines = content.split("\n");
+  const uses = requalified(lines, places, target?.name ?? targetModuleName);
+  let pointed = uses.lines.join("\n");
+  if (uses.qualified > 0 && !target) pointed = withImportLine(pointed, `import ${targetModuleName}`, targetModuleName, headOf(lines));
+  const unlisted = withoutListed(pointed, functionName, sourceModuleName);
+  if (unlisted !== null || uses.bare.length > 0) pointed = withExposed(unlisted ?? pointed, targetModuleName, functionName);
+  return pointed === content ? null : pointed;
 }
 
 // The line that tells what the function uses of its old module and leaves there: an import of
@@ -571,12 +605,17 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   const sourceLines = sourceContent.split("\n");
   assertPlaced(sourceLines, absPath, functionName, { first, last, before, unread });
   const targetContent = readForEdit(absTargetModule);
-  const targetLines = targetContent.split("\n");
 
   const [start, end] = [withDocComment(sourceLines, first, before), withClosingComments(sourceLines, last)];
   const sourceModuleName = moduleNameOf(sourceContent, absPath);
   const targetModuleName = moduleNameOf(targetContent, absTargetModule);
   const used = await client.getUsedNames(toFileUri(absPath), first, last.line, targetModuleName);
+  // The uses of the function in each file, by the file's identity on disk, before anything moves
+  const uses = new Map();
+  for (const { uri, range } of (await client.getReferences(toFileUri(absPath), first, 0)) ?? []) {
+    const file = fileAt(fileURLToPath(uri));
+    if (file) uses.set(file, [...(uses.get(file) ?? []), range.start]);
+  }
 
   // The function's lines, where the names it takes from the target module lose their qualifier:
   // a module writes its own names bare. The places are those of the source, from right to left.
@@ -588,6 +627,10 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
     functionLines[line - start] = text.slice(0, indexOfColumn(text, from)) + text.slice(indexOfColumn(text, to));
   }
   const functionText = functionLines.join("\n");
+
+  // The target names the function by itself once it is its own, and imports it no more
+  const ownUses = requalified(targetContent.split("\n"), uses.get(fileAt(absTargetModule)) ?? [], "").lines.join("\n");
+  const targetLines = (withoutListed(ownUses, functionName, sourceModuleName) ?? ownUses).split("\n");
 
   const targetUri = toFileUri(absTargetModule);
   await client.openDocument(targetUri, targetContent);
@@ -664,7 +707,7 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   const seen = new Set([fileAt(absPath), fileAt(absTargetModule)]);
   const others = projectDirectories(workspaceRoot).flatMap((directory) => elmFilesIn(directory, seen));
   const retargeted = others
-    .map((elmFile) => [elmFile, retargetImport(readForEdit(elmFile), functionName, sourceModuleName, targetModuleName)])
+    .map((elmFile) => [elmFile, pointedAtTarget(readForEdit(elmFile), uses.get(fileAt(elmFile)) ?? [], functionName, sourceModuleName, targetModuleName)])
     .filter(([, newContent]) => newContent !== null);
   const filesUpdated = retargeted.length;
 
