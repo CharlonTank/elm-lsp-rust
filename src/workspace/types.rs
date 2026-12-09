@@ -136,6 +136,10 @@ pub struct CaseExpressionInfo {
     pub insert_range: Option<Range>,
     /// The indentation to use for the new branch
     pub indentation: String,
+    /// What the case writes before the variants, as `Page.Home.`, and so
+    /// before the new one. Empty where it names them bare.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub qualifier: String,
 }
 
 /// Result of preparing to add a variant
