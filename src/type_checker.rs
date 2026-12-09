@@ -561,7 +561,12 @@ impl TypeChecker {
                         .filter_map(|c| c.child_by_field_name("name"))
                         .map(|name| source[name.byte_range()].to_string())
                         .collect();
-                    return self.field_of_extensible(&fields, field_name);
+                    // Where several aliases fit, the one that the uses of the
+                    // function give the parameter
+                    return self.field_of_extensible(&fields, field_name).or_else(|| {
+                        let ty = self.type_of_annotated_parameter(uri, record, source)?;
+                        self.field_definition_from_type_impl(&ty, field_name, uri, target_alias)
+                    });
                 };
                 let alias_name = self.get_type_alias_name(&type_alias, source)?;
                 let module_name = self.get_module_name(uri, source);
