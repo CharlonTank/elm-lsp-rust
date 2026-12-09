@@ -971,7 +971,8 @@ impl TypeChecker {
     /// The type of the parameter `index` of the function that `declaration`
     /// declares: what its annotation writes, or else what its uses give. An
     /// extensible record, `{ a | … }`, that the fields of several aliases
-    /// fit is the alias that the uses give, where they all give one.
+    /// fit, as the parameter or within its type, `List { a | … }`, is the
+    /// alias that the uses give in its place, where they all give one.
     pub(super) fn parameter_type(
         &self,
         uri: &str,
@@ -987,28 +988,161 @@ impl TypeChecker {
             return None;
         };
         let annotated = function.params.get(index)?;
-        match annotated {
-            Type::Record(record) if record.base_type.is_some() => {
-                let fields: Vec<String> = record.fields.keys().cloned().collect();
-                if self.field_of_extensible(&fields, fields.first()?).is_some() {
-                    return Some(annotated.clone());
-                }
-                let given = self
-                    .type_from_calls(uri, declaration, index, source, steps)
-                    .filter(|given| {
-                        matches!(given, Type::Union(_))
-                            && fields
-                                .iter()
-                                .all(|field| self.field_type(uri, given, field).is_some())
-                    });
-                Some(given.unwrap_or_else(|| annotated.clone()))
+        if !self.has_unsettled_record(annotated) {
+            return Some(annotated.clone());
+        }
+        Some(
+            match self.type_from_calls(uri, declaration, index, source, steps) {
+                Some(given) => self.refined(uri, annotated, &given),
+                None => annotated.clone(),
+            },
+        )
+    }
+
+    /// The one alias that has all the fields of the extensible record
+    /// `record`, where one alone has them
+    fn alias_fitting(&self, record: &RecordType) -> Option<FieldDefinition> {
+        record.base_type.as_ref()?;
+        let fields: Vec<String> = record.fields.keys().cloned().collect();
+        self.field_of_extensible(&fields, fields.first()?)
+    }
+
+    /// Whether `ty` has an extensible record that the fields of no alias or
+    /// of several fit
+    fn has_unsettled_record(&self, ty: &Type) -> bool {
+        let mut found = false;
+        rewrite(ty, &mut |part| {
+            if let Type::Record(record) = part {
+                found |= record.base_type.is_some() && self.alias_fitting(record).is_none();
             }
-            _ => Some(annotated.clone()),
+            None
+        });
+        found
+    }
+
+    /// `ty`, with each extensible record in it that the fields of one alias
+    /// alone fit, that alias
+    fn with_records_settled(&self, ty: &Type) -> Type {
+        rewrite(ty, &mut |part| {
+            let Type::Record(record) = part else {
+                return None;
+            };
+            let alias = self.alias_fitting(record)?;
+            Some(Type::union(
+                alias.module_name,
+                alias.type_alias_name?,
+                Vec::new(),
+            ))
+        })
+    }
+
+    /// `annotated`, with each extensible record in it that `given` has an
+    /// alias in place of, an alias that has all the record's fields, that
+    /// alias
+    fn refined(&self, uri: &str, annotated: &Type, given: &Type) -> Type {
+        let all = |annotated: &[Type], given: &[Type]| -> Vec<Type> {
+            annotated
+                .iter()
+                .zip(given)
+                .map(|(annotated, given)| self.refined(uri, annotated, given))
+                .collect()
+        };
+        match (annotated, given) {
+            (Type::Record(record), Type::Union(_))
+                if record.base_type.is_some()
+                    && record
+                        .fields
+                        .keys()
+                        .all(|field| self.field_type(uri, given, field).is_some()) =>
+            {
+                given.clone()
+            }
+            (Type::Record(record), Type::Record(other)) => Type::Record(RecordType {
+                fields: record
+                    .fields
+                    .iter()
+                    .map(|(name, ty)| {
+                        let refined = match other.fields.get(name) {
+                            Some(other) => self.refined(uri, ty, other),
+                            None => ty.clone(),
+                        };
+                        (name.clone(), refined)
+                    })
+                    .collect(),
+                ..record.clone()
+            }),
+            (Type::Union(union), Type::Union(other))
+                if union.name == other.name && union.params.len() == other.params.len() =>
+            {
+                Type::Union(UnionType {
+                    params: all(&union.params, &other.params),
+                    ..union.clone()
+                })
+            }
+            (Type::Tuple(tuple), Type::Tuple(other)) if tuple.types.len() == other.types.len() => {
+                Type::Tuple(TupleType {
+                    types: all(&tuple.types, &other.types),
+                    ..tuple.clone()
+                })
+            }
+            (Type::Function(function), Type::Function(other))
+                if function.params.len() == other.params.len() =>
+            {
+                Type::Function(FunctionType {
+                    params: all(&function.params, &other.params),
+                    ret: Box::new(self.refined(uri, &function.ret, &other.ret)),
+                    ..function.clone()
+                })
+            }
+            _ => annotated.clone(),
         }
     }
 
-    /// The type of the parameter that the record type `record` of an
-    /// annotation writes, where it is one of the annotated function, as
+    /// The alias that `refined` puts in place of the extensible record of
+    /// `annotated` that has the fields `fields`
+    fn settled<'t>(annotated: &Type, refined: &'t Type, fields: &[&str]) -> Option<&'t Type> {
+        let first = |pairs: Vec<(&Type, &'t Type)>| {
+            pairs
+                .into_iter()
+                .find_map(|(annotated, refined)| Self::settled(annotated, refined, fields))
+        };
+        match (annotated, refined) {
+            (Type::Record(record), Type::Union(_))
+                if record.base_type.is_some()
+                    && record.fields.len() == fields.len()
+                    && fields
+                        .iter()
+                        .all(|field| record.fields.contains_key(*field)) =>
+            {
+                Some(refined)
+            }
+            (Type::Record(record), Type::Record(other)) => first(
+                record
+                    .fields
+                    .iter()
+                    .filter_map(|(name, ty)| Some((ty, other.fields.get(name)?)))
+                    .collect(),
+            ),
+            (Type::Union(union), Type::Union(other)) => {
+                first(union.params.iter().zip(&other.params).collect())
+            }
+            (Type::Tuple(tuple), Type::Tuple(other)) => {
+                first(tuple.types.iter().zip(&other.types).collect())
+            }
+            (Type::Function(function), Type::Function(other)) => first(
+                function
+                    .params
+                    .iter()
+                    .zip(&other.params)
+                    .chain([(&*function.ret, &*other.ret)])
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The alias that the record type `record` of an annotation stands for,
+    /// where it is in a parameter of the annotated function, as
     /// `parameter_type` takes it
     pub(super) fn type_of_annotated_parameter(
         &self,
@@ -1016,20 +1150,27 @@ impl TypeChecker {
         record: Node,
         source: &str,
     ) -> Option<Type> {
-        let arrows = record
-            .parent()
-            .filter(|node| node.kind() == "type_expression")?;
-        let annotation = arrows
-            .parent()
-            .filter(|node| node.kind() == "type_annotation")?;
-        // The types between the arrows, of which only the first one is
-        // called a part
+        // The type of the parameter that holds the record, between the arrows
+        // of the annotation, of which only the first one is called a part
+        let mut part = record;
+        let arrows = loop {
+            let parent = part.parent()?;
+            if parent.kind() == "type_expression"
+                && parent
+                    .parent()
+                    .is_some_and(|annotation| annotation.kind() == "type_annotation")
+            {
+                break parent;
+            }
+            part = parent;
+        };
+        let annotation = arrows.parent()?;
         let mut cursor = arrows.walk();
         let parts: Vec<Node> = arrows
             .children(&mut cursor)
             .filter(|part| part.kind().contains("type"))
             .collect();
-        let index = parts.iter().position(|part| part.id() == record.id())?;
+        let index = parts.iter().position(|each| each.id() == part.id())?;
         // The last one is what the function gives
         if index + 1 == parts.len() {
             return None;
@@ -1037,13 +1178,23 @@ impl TypeChecker {
         let declaration = annotation.next_named_sibling().filter(|declaration| {
             annotation_of(*declaration).map(|written| written.id()) == Some(annotation.id())
         })?;
-        self.parameter_type(uri, declaration, index, source, STEPS)
+        let Type::Function(function) = self.annotated_type(uri, annotation)? else {
+            return None;
+        };
+        let refined = self.parameter_type(uri, declaration, index, source, STEPS)?;
+        let mut cursor = record.walk();
+        let fields: Vec<&str> = record
+            .children_by_field_name("fieldType", &mut cursor)
+            .filter_map(|field| field.child_by_field_name("name"))
+            .map(|name| &source[name.byte_range()])
+            .collect();
+        Self::settled(function.params.get(index)?, &refined, &fields).cloned()
     }
 
     /// The type of the parameter `index` of a function, from the uses that
     /// give it: those of its `let`, or of its module, and of the modules that
-    /// import it where its module exposes it. Each use must give an argument
-    /// of one type, which the project declares. Elm gives a function without
+    /// import it where its module exposes it. The uses must give arguments
+    /// of one type. Elm gives a function without
     /// an annotation a type of its own at each call, so that one call of
     /// another type tells nothing about the others.
     fn type_from_calls(
@@ -1137,16 +1288,16 @@ impl TypeChecker {
             if matches!(given, Type::Var(_)) {
                 return None;
             }
-            // Two uses tell one type where they give one custom type or
-            // alias, whose name says it, and their type variables make them
-            // the same: `Nothing` and `Just contact`. A record written out
-            // has fields of types that may not be known.
+            // A record that the annotation of another function writes, of
+            // fields that one alias alone has, is that alias, which another
+            // use may give by name
+            let given = self.with_records_settled(&given);
+            // Two uses tell one type where their type variables make them the
+            // same: `Nothing` and `Just contact`, or two records written out
+            // with the same fields
             found = Some(match found {
                 None => given,
-                Some(earlier @ Type::Union(_)) if matches!(given, Type::Union(_)) => {
-                    unified(&earlier, &given)?
-                }
-                Some(_) => return None,
+                Some(earlier) => unified(&earlier, &given)?,
             });
         }
         found
@@ -2262,6 +2413,26 @@ fromNowhere =
             0
 
 
+type alias Shelves =
+    { upper : Maybe { size : Size, label : String }
+    , lower : Maybe { size : Size, label : String }
+    }
+
+
+shelved : Shelves -> Maybe Float
+shelved shelves =
+    let
+        heightOf row =
+            row.size.height
+    in
+    case Maybe.map heightOf shelves.upper of
+        Just _ ->
+            Maybe.map heightOf shelves.lower
+
+        Nothing ->
+            Nothing
+
+
 held : Size -> Float
 held size =
     case Filled size of
@@ -2366,7 +2537,9 @@ tallest sizes default =
     #[test]
     fn test_an_extensible_record_is_the_alias_that_the_uses_of_its_function_give() {
         const PEOPLE: &str = "module People exposing (..)\n\n\ntype alias Person =\n    { name : String\n    , role : Int\n    , age : Int\n    }\n\n\ntype alias Guest =\n    { name : String\n    , role : Int\n    }\n";
-        const ROLES: &str = r#"module Roles exposing (describe, isAdmin, isOwner)
+        const ROLES: &str = r#"module Roles exposing (describe, isAdmin, isElder, isOwner, roleOf)
+
+import People exposing (Person)
 
 
 isAdmin : { a | name : String, role : Int } -> Maybe Int
@@ -2385,6 +2558,31 @@ isOwner anyone =
 
 describe someone =
     someone.name
+
+
+isSenior : { a | name : String, role : Int } -> Bool
+isSenior senior =
+    senior.role > 3
+
+
+isElder : { a | name : String, role : Int, age : Int } -> Bool
+isElder elder =
+    elder.age > 70 && isSenior elder
+
+
+isSeniorPerson : Person -> Bool
+isSeniorPerson person =
+    isSenior person
+
+
+roleOf : Maybe { a | name : String, role : Int } -> Int
+roleOf maybeSomeone =
+    case maybeSomeone of
+        Just found ->
+            found.role
+
+        Nothing ->
+            0
 "#;
         const ADMIN: &str = r#"module Admin exposing (..)
 
@@ -2405,6 +2603,16 @@ owned person guest =
 described : Person -> String
 described person =
     R.describe person
+
+
+roled : Person -> Int
+roled person =
+    R.roleOf (Just person)
+
+
+elder : Person -> Bool
+elder person =
+    R.isElder person
 "#;
         let mut checker = TypeChecker::new();
         let files = [
@@ -2438,6 +2646,17 @@ described person =
             alias_of("someone.name"),
             person,
             "a function without an annotation that another module calls"
+        );
+        assert_eq!(
+            alias_of("Maybe { a | name : String, role"),
+            person,
+            "a record within the type of a parameter, in the annotation"
+        );
+        assert_eq!(alias_of("found.role"), person, "and in the body");
+        assert_eq!(
+            alias_of("senior.role"),
+            person,
+            "a record that only one alias fits, given by a use, is that alias"
         );
     }
 
@@ -2589,6 +2808,11 @@ described person =
                 "grownSize.height",
                 size("Size"),
                 "a pipeline whose first value is not known",
+            ),
+            (
+                "row.size.height",
+                size("Size"),
+                "a function of a let that two records written out are given",
             ),
             (
                 "made.height",
