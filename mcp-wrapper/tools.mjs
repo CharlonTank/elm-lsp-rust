@@ -204,7 +204,18 @@ export async function locateDeclarations(filePath, symbol, kinds, container) {
   return res.matches;
 }
 
-// Auto-detect rename when `kind` is omitted in `elm_rename`.
+async function finishRename({ client, workspaceRoot, kind, oldName, newName, typeName, changes }) {
+  const { fileCount, totalEdits, summary } = await applyEdits(changes, client, workspaceRoot);
+  const leftovers = await formatLeftovers(client, oldName);
+  const owner = kind === "variant" && typeName ? ` in type ${typeName}` : "";
+  const heading =
+    kind === "field"
+      ? `Renamed field "${oldName}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):`
+      : `Renamed ${kind} "${oldName}" to "${newName}"${owner}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s):`;
+  return `${heading}\n${summary}${leftovers}\nAll Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`;
+}
+
+// Auto-detect rename (type, variant, function, or field) when `kind` is omitted in `elm_rename`.
 export const AUTO_RENAME_TOOL = {
   name: "elm_rename",
   readOnly: false,
@@ -215,24 +226,19 @@ export const AUTO_RENAME_TOOL = {
     newName: z.string(),
   },
   async run({ file_path, line, character, old_name, newName }) {
+    assertName("symbol", newName, /^\p{Lu}/u.test(old_name) ? "upper" : "lower");
     const { client, uri, workspaceRoot } = await openElmFile(file_path);
-    const prepared = await client.prepareRename(uri, line, character);
-    if (!prepared) {
-      // Type annotation lines are matched by elm_rename_function even when prepareRename returns null
-      return tools.find((t) => t.name === "elm_rename_function").run({ file_path, line, character, old_name, newName });
-    }
-    assertExpectedName("symbol", old_name, prepared.placeholder || "", line);
-    const result = await client.rename(uri, line, character, newName);
-    if (!result || !result.changes) {
-      throw new ToolError("No symbol found at this position or rename not possible");
-    }
-    const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
-    const leftovers = await formatLeftovers(client, old_name);
-    return (
-      `Renamed "${old_name}" to "${newName}"\n` +
-      `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
-      `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
-    );
+    const result = await client.executeCommand("elm.rename", [uri, line, character, newName]);
+    assertExpectedName(result?.kind || "symbol", old_name, result?.oldName, line, result?.error);
+    return finishRename({
+      client,
+      workspaceRoot,
+      kind: result.kind,
+      oldName: result.oldName,
+      newName: result.newName,
+      typeName: result.typeName,
+      changes: result.changes,
+    });
   },
 };
 
@@ -258,14 +264,15 @@ function renameTool({ kind, command, description, fileDescription }) {
       // A refusal names no symbol and gives the reason
       assertExpectedName(kind, old_name, result.oldName, line, result.error);
 
-      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
-      const leftovers = await formatLeftovers(client, result.oldName);
-      const owner = kind === "variant" ? ` in type ${result.typeName}` : "";
-      return (
-        `Renamed ${kind} "${result.oldName}" to "${result.newName}"${owner}\n` +
-        `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
-        `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
-      );
+      return finishRename({
+        client,
+        workspaceRoot,
+        kind,
+        oldName: result.oldName,
+        newName: result.newName,
+        typeName: result.typeName,
+        changes: result.changes,
+      });
     },
   };
 }
@@ -632,12 +639,7 @@ export const tools = [
         throw new ToolError("No field found at this position or rename not possible");
       }
 
-      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
-      const leftovers = await formatLeftovers(client, old_name);
-      return (
-        `Renamed field "${old_name}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):\n${summary}${leftovers}\n` +
-        `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
-      );
+      return finishRename({ client, workspaceRoot, kind: "field", oldName: old_name, newName, changes: result.changes });
     },
   },
 

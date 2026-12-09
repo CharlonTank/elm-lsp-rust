@@ -53,6 +53,7 @@ const CMD_PREPARE_REMOVE_VARIANT: &str = "elm.prepareRemoveVariant";
 const CMD_REMOVE_VARIANT: &str = "elm.removeVariant";
 const CMD_RENAME_FILE: &str = "elm.renameFile";
 const CMD_MOVE_FILE: &str = "elm.moveFile";
+const CMD_RENAME: &str = "elm.rename";
 const CMD_RENAME_VARIANT: &str = "elm.renameVariant";
 const CMD_RENAME_TYPE: &str = "elm.renameType";
 const CMD_RENAME_FUNCTION: &str = "elm.renameFunction";
@@ -816,44 +817,79 @@ impl LanguageServer for ElmLanguageServer {
                     Err(e) => json!({ "success": false, "error": e.to_string() }),
                 }))
             }
-            CMD_RENAME_VARIANT | CMD_RENAME_TYPE | CMD_RENAME_FUNCTION => {
+            CMD_RENAME | CMD_RENAME_VARIANT | CMD_RENAME_TYPE | CMD_RENAME_FUNCTION => {
                 // Expected arguments: [uri, line, character, newName]
                 let uri: Url = argument(&params, 0)?;
                 let position = position_of(&params)?;
                 let new_name: String = argument(&params, 3)?;
                 let wanted = match params.command.as_str() {
-                    CMD_RENAME_VARIANT => "variant",
-                    CMD_RENAME_TYPE => "type",
-                    _ => "function",
+                    CMD_RENAME_VARIANT => Some("variant"),
+                    CMD_RENAME_TYPE => Some("type"),
+                    CMD_RENAME_FUNCTION => Some("function"),
+                    _ => None,
                 };
-                let (kind, old_name) = self.symbol_at(&uri, position);
-                if kind != wanted {
+                let (mut kind, mut old_name) = self.symbol_at(&uri, position);
+                if wanted.is_none() && kind == "unknown" {
+                    if let Ok(Some((field_name, _))) =
+                        self.with_workspace(|ws| Ok(ws.field_name_at_position(&uri, position)))
+                    {
+                        kind = "field";
+                        old_name = field_name;
+                    }
+                }
+                if let Some(wanted) = wanted {
+                    if kind != wanted {
+                        return Ok(Some(json!({
+                            "success": false,
+                            "error": format!(
+                                "Position is not on a {}. Found '{}' instead. Use elm_rename_{} for this symbol.",
+                                wanted,
+                                kind,
+                                if kind == "unknown" { "..." } else { kind }
+                            )
+                        })));
+                    }
+                } else if kind == "unknown" {
                     return Ok(Some(json!({
                         "success": false,
-                        "error": format!(
-                            "Position is not on a {}. Found '{}' instead. Use elm_rename_{} for this symbol.",
-                            wanted,
-                            kind,
-                            if kind == "unknown" { "..." } else { kind }
-                        )
+                        "error": "No symbol found at this position"
                     })));
                 }
-                Ok(Some(
-                    match self.rename_symbol(&uri, kind, &old_name, &new_name) {
-                        Ok(Some(changes)) => json!({
-                            "success": true,
-                            "oldName": old_name,
-                            "newName": new_name,
-                            "typeName": self.variant_at(&uri, position).map(|(symbol, _)| symbol.name),
-                            "changes": changes
-                        }),
-                        Ok(None) => json!({
-                            "success": false,
-                            "error": format!("Rename not possible for this {}", kind)
-                        }),
-                        Err(e) => json!({ "success": false, "error": e.to_string() }),
-                    },
-                ))
+                let changes = if kind == "field" {
+                    match self.with_workspace(|ws| {
+                        Ok(ws.rename_field_at(&uri, position, &new_name))
+                    }) {
+                        Ok(Some(Ok(places))) => {
+                            let mut map: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+                            for place in places {
+                                map.entry(place.uri)
+                                    .or_default()
+                                    .push(TextEdit::new(place.range, new_name.clone()));
+                            }
+                            Ok(Some(map))
+                        }
+                        Ok(Some(Err(e))) => Err(anyhow::anyhow!(e)),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    self.rename_symbol(&uri, kind, &old_name, &new_name)
+                };
+                Ok(Some(match changes {
+                    Ok(Some(changes)) => json!({
+                        "success": true,
+                        "kind": kind,
+                        "oldName": old_name,
+                        "newName": new_name,
+                        "typeName": self.variant_at(&uri, position).map(|(symbol, _)| symbol.name),
+                        "changes": changes
+                    }),
+                    Ok(None) => json!({
+                        "success": false,
+                        "error": format!("Rename not possible for this {}", kind)
+                    }),
+                    Err(e) => json!({ "success": false, "error": e.to_string() }),
+                }))
             }
             CMD_NOTIFY_FILE_RENAMED => {
                 // Expected arguments: [old_path, new_path]

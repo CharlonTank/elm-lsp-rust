@@ -2800,6 +2800,15 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   assert.match(readFileSync(recs, "utf-8"), /\{ total : Int \}/);
   assert.match(readFileSync(recs, "utf-8"), /\{ count : String \}/);
 
+  // Direct elm_rename without kind auto-detects type, variant, field, and function via Rust elm.rename
+  const autoAll = join(project, "src/AutoAll.elm");
+  writeFileSync(autoAll, "module AutoAll exposing (..)\n\ntype Color = Red | Blue\n\ntype alias Boxed = { weight : Int }\n");
+  assert.equal((await callTool(client, "elm_rename", { file: autoAll, old_name: "Color", new_name: "Hue" })).isError, false);
+  assert.equal((await callTool(client, "elm_rename", { file: autoAll, old_name: "Red", new_name: "Crimson" })).isError, false);
+  assert.equal((await callTool(client, "elm_rename", { file: autoAll, old_name: "weight", new_name: "mass" })).isError, false);
+  assert.match(readFileSync(autoAll, "utf-8"), /type Hue = Crimson \| Blue/);
+  assert.match(readFileSync(autoAll, "utf-8"), /\{ mass : Int \}/);
+
   // Direct elm_rename auto-finds type even when line: 0, char: 7 points at `module SameName`
   const same = join(project, "src/SameName.elm");
   writeFileSync(same, 'module SameName exposing (SameName)\n\n-- type SameName = Fake\n\ntype alias SameName =\n    { count : Int }\n');
