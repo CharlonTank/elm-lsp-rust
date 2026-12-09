@@ -1573,10 +1573,64 @@ test.todo("a renamed field is renamed wherever its record is taken apart", async
   assert.equal(readFileSync(file, "utf-8"), lines.join("\n").replaceAll("width", "breadth"));
 });
 
-// Removing a field takes more along in two layouts: an alias on one line goes whole, and the
-// first field of a literal on several lines leaves its brace alone on a line. Until the tool
-// edits the field and nothing else, this fails.
-test.todo("a removed field takes nothing else along", async (t) => {
+test("a field is not taken for one of another alias where the record's type is unknown", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Stamps.elm");
+  // Session and Handoff both have a createdAt. stamp has no type signature, so what its lambda
+  // updates is unknown, and it is a Handoff where it is called.
+  const lines = [
+    ...["module Stamps exposing (Handoff, Session, mint, stamp, stamped)", "", ""],
+    ...["type alias Session =", "    { email : String", "    , createdAt : Int", "    , lastUsedAt : Int", "    }", "", ""],
+    ...["type alias Handoff =", "    { email : String", "    , createdAt : Maybe Int", "    }", "", ""],
+    ...["mint : String -> Int -> Session", "mint email now =", "    { email = email, createdAt = now, lastUsedAt = now }", "", ""],
+    ...["stamp now handoffs =", "    List.map (\\handoff -> { handoff | createdAt = Just now }) handoffs", "", ""],
+    ...["stamped : List Handoff", "stamped =", '    stamp 1 [ { email = "a", createdAt = Nothing } ]', ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+  const text = () => readFileSync(file, "utf-8");
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: file, line: 5, character: 6, old_name: "createdAt", newName: "bornAt" });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.equal(text(), lines.join("\n").replace("    , createdAt : Int", "    , bornAt : Int").replace("createdAt = now", "bornAt = now"));
+  const removed = await callTool(client, "elm_remove_field", { file_path: file, line: 5, character: 6, field_name: "bornAt" });
+  assert.equal(removed.isError, false, removed.text);
+  assert.equal(text(), lines.join("\n").replace("    , createdAt : Int\n", "").replace(", createdAt = now", ""));
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("a removed field leaves each record laid out as it was", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Points.elm");
+  const lines = [
+    ...["module Points exposing (Point, height, lift, origin, shift, sum)", "", ""],
+    ...["type alias Point =", "    { x : Int -- across", "    , y : Int -- down", "    , z : Int", "    }", "", ""],
+    ...["origin : Point", "origin =", "    { x = 0, y = 0, z = 0 }", "", ""],
+    ...["lift : Point -> Point", "lift point =", "    { point | y = 1 }", "", ""],
+    ...["shift : Point -> Point", "shift point =", "    { point", "        | x = 1", "        , y = 2", "    }", "", ""],
+    ...["height : Point -> Int", "height { y } =", "    0", "", ""],
+    ...["sum : Point -> Int", "sum { x, y, z } =", "    x + z", ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const removed = await callTool(client, "elm_remove_field", { file_path: file, line: 5, character: 6, field_name: "y" });
+  assert.equal(removed.isError, false, removed.text);
+  // The line of the field goes with its comment, an update of the field alone leaves the record it
+  // updates, and a pattern of the field alone becomes _
+  const left = lines
+    .join("\n")
+    .replace("    , y : Int -- down\n", "")
+    .replace("{ x = 0, y = 0, z = 0 }", "{ x = 0, z = 0 }")
+    .replace("    { point | y = 1 }", "    point")
+    .replace("        , y = 2\n", "")
+    .replace("height { y } =", "height _ =")
+    .replace("sum { x, y, z } =", "sum { x, z } =");
+  assert.equal(readFileSync(file, "utf-8"), left);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("a removed field takes nothing else along", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Pets.elm");
   const person = "type alias Person = { name : String, age : Int }";

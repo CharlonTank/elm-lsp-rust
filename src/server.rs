@@ -2660,7 +2660,8 @@ impl LanguageServer for ElmLanguageServer {
                     }
                 };
 
-                if let Some((type_name, field_name, all_fields, _)) = field_info {
+                // The uses that the preparation found are those that the removal edits
+                if let Some((type_name, field_name, all_fields, usages)) = field_info {
                     let other_fields: Vec<&String> =
                         all_fields.iter().filter(|f| *f != &field_name).collect();
 
@@ -2669,10 +2670,10 @@ impl LanguageServer for ElmLanguageServer {
                         if let Ok(ws) = self.workspace.read() {
                             if let Some(workspace) = ws.as_ref() {
                                 workspace.remove_field(
-                                    &uri,
                                     &type_name,
                                     &field_name,
                                     all_fields.len(),
+                                    &usages,
                                 )
                             } else {
                                 Err(anyhow::anyhow!("Workspace not initialized"))
