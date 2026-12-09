@@ -642,23 +642,121 @@ test("a rename lands on its symbol on a line with non-ASCII text before it", asy
   assert.match(readFileSync(at("Types.elm"), "utf-8"), /^import \u00c9t\u00e9 exposing \(first, welcome, last\)$/m);
 });
 
-// The move takes the function's text and nothing the text depends on. Until it
-// brings the imports along, this fails.
-test.todo("a moved function takes along the imports it needs", async (t) => {
+test("a moved function takes along the imports it needs", async (t) => {
   const project = copyFixture(t);
   const target = join(project, "src/Target.elm");
   writeFileSync(target, "module Target exposing (..)\n");
   const client = await connect(t, { cwd: project });
 
   // greet : User -> String, and User comes from an import of Utils
-  await callTool(client, "elm_move_function", {
+  const moved = await callTool(client, "elm_move_function", {
     file_path: join(project, "src/Utils.elm"),
     line: 11,
     character: 0,
     function_name: "greet",
     target_module: target,
   });
-  assert.match(readFileSync(target, "utf-8"), /^import Types exposing \(User\)$/m);
+  assert.equal(moved.isError, false, moved.text);
+  // greet calls helper, which stays in Utils. Utils calls greet no more and imports nothing that
+  // leads to Target, so Target imports helper from there and Utils does not import Target.
+  assert.match(readFileSync(target, "utf-8"), /^import Types exposing \(User\)\nimport Utils exposing \(helper\)$/m);
+  assert.doesNotMatch(readFileSync(join(project, "src/Utils.elm"), "utf-8"), /^import Target/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") }), { text: "No errors or warnings", isError: false });
+});
+
+test("a moved function's imports keep their aliases and get the names it takes from them", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  const shapes = ["module Shapes exposing (Shape(..), area)", "", "", "type Shape", "    = Circle Float", "    | Square Float", "", "", "area : Shape -> Float", "area shape =", "    case shape of", "        Circle r ->", "            r * r", "", "        Square s ->", "            s * s", ""];
+  writeFileSync(at("Shapes.elm"), shapes.join("\n"));
+  // Of the imports, Html gives names by a list, Html.Attributes by an alias and Shapes all it has.
+  // Size and label are the source's own, text_ and name are bound in the function, and String and
+  // Debug are imported by every module.
+  const source = [
+    "module Source exposing (describe)",
+    "",
+    "import Html exposing (Html, div, text)",
+    "import Html.Attributes as Attr",
+    "import Shapes exposing (..)",
+    "import Types exposing (User)",
+    "",
+    "",
+    "type Size",
+    "    = Small",
+    "    | Big",
+    "",
+    "",
+    "label : String -> String",
+    "label s =",
+    "    s",
+    "",
+    "",
+    "describe : User -> Shape -> Size -> Html msg",
+    "describe user shape size =",
+    "    let",
+    "        text_ =",
+    "            label user.name",
+    "",
+    "        { name } =",
+    "            user",
+    "    in",
+    "    case ( shape, size ) of",
+    "        ( Circle _, Small ) ->",
+    '            div [ Attr.class "c" ] [ Html.text text_, text name ]',
+    "",
+    "        ( Square side, _ ) ->",
+    '            div [] [ text (String.fromFloat (area (Square side))), Html.text (Debug.toString (User "a" "b" 1)) ]',
+    "",
+    "        _ ->",
+    '            text ""',
+    "",
+  ];
+  writeFileSync(at("Source.elm"), source.join("\n"));
+  // The target imports Html with a list, and Shapes with the type alone
+  writeFileSync(at("Target.elm"), ["module Target exposing (other)", "", "import Html exposing (Html)", "import Shapes exposing (Shape)", "", "", "other : Shape -> Html msg", "other _ =", '    Html.text ""', ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const moved = await callTool(client, "elm_move_function", { file_path: at("Source.elm"), line: 19, function_name: "describe", target_module: at("Target.elm") });
+  assert.equal(moved.isError, false, moved.text);
+  assert.match(moved.text, /^- Imported into target module what the function uses of Html, Html\.Attributes, Shapes, Types, Source$/m);
+  const imports = [
+    "module Target exposing (other, describe)",
+    "",
+    "import Html exposing (Html, div, text)",
+    "import Html.Attributes as Attr",
+    "import Shapes exposing (Shape(..), area)",
+    "import Source exposing (Size(..), label)",
+    "import Types exposing (User)",
+    "",
+    "",
+  ];
+  assert.ok(readFileSync(at("Target.elm"), "utf-8").startsWith(imports.join("\n")), readFileSync(at("Target.elm"), "utf-8"));
+  assert.match(readFileSync(at("Source.elm"), "utf-8"), /^module Source exposing \(Size\(\.\.\), label\)\n\nimport Html exposing/);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
+});
+
+test("a moved function's names of its old module stay unimported where an import would close a cycle", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Target.elm"), "module Target exposing (..)\n\n\nshout : String -> String\nshout =\n    String.toUpper\n");
+  const client = await connect(t, { cwd: project });
+  const move = (line, name) => callTool(client, "elm_move_function", { file_path: at("Utils.elm"), line, function_name: name, target_module: at("Target.elm") });
+
+  // greet calls helper, which still calls formatName, so Utils imports helper from Target
+  const fromCaller = await move(16, "helper");
+  assert.equal(fromCaller.isError, false, fromCaller.text);
+  assert.match(fromCaller.text, /^- The function uses formatName of Utils, which stays there\. Utils still calls the function, so importing it into Target would close an import cycle: move it as well$/m);
+  assert.match(readFileSync(at("Utils.elm"), "utf-8"), /^import Target exposing \(helper\)$/m);
+  assert.doesNotMatch(readFileSync(at("Target.elm"), "utf-8"), /^import Utils/m);
+
+  // Loud imports Target, and its function calls quiet of Loud and shout of Target, behind a letter of two bytes
+  writeFileSync(at("Loud.elm"), ["module Loud exposing (loud)", "", "import Target", "", "", "loud : String -> String", "loud text =", '    "é" ++ Target.shout (quiet text)', "", "", "quiet : String -> String", "quiet text =", "    text", ""].join("\n"));
+  const loud = await callTool(client, "elm_move_function", { file_path: at("Loud.elm"), line: 6, function_name: "loud", target_module: at("Target.elm") });
+  assert.equal(loud.isError, false, loud.text);
+  assert.match(loud.text, /^- The function uses quiet of Loud, which stays there\. Loud reaches Target through its imports, so importing it into Target would close an import cycle: move it as well$/m);
+  assert.match(loud.text, /^- Wrote the function's names of Target without their qualifier, as they are its own now$/m);
+  assert.match(readFileSync(at("Target.elm"), "utf-8"), /^loud text =\n    "é" \+\+ shout \(quiet text\)$/m);
+  assert.doesNotMatch(readFileSync(at("Target.elm"), "utf-8"), /^import Loud/m);
 });
 
 test("the uses of a variant that starts with a letter outside ASCII are found", async (t) => {
@@ -2050,8 +2148,9 @@ test("a function is moved into a port module whose name holds a digit", async (t
 test("a module without an import gets its first one above its declarations, whatever a string below holds", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
-  // A template in a string, with a line that reads like an import in the first column and one that is indented
-  const page = ["page : String", "page =", '    """', "import Html exposing (text)", "    import Html.Attributes", '"""'];
+  // A template in a string, with a line that reads like an import in the first column and one that is
+  // indented. page calls title, which moves, so Templates imports it.
+  const page = ["page : String", "page =", '    """', "import Html exposing (text)", "    import Html.Attributes", '"""', "        ++ title"];
   writeFileSync(at("Templates.elm"), ["module Templates exposing (page, title)", "", "", ...page, "", "", "title : String", "title =", '    "Title"', ""].join("\n"));
   writeFileSync(at("Told.elm"), "module Told exposing (told)\n\n\ntold : Int\ntold =\n    0\n");
   writeFileSync(at("Main.elm"), readFileSync(at("Main.elm"), "utf-8").replace("import Browser\n", "import Browser\nimport Templates\nimport Told\n"));
@@ -2094,15 +2193,15 @@ test("a function moves between modules whatever their exposing lists look like",
   write("Note.elm", ["module Note exposing (keep {- ) -}) -- (", ...word("keep")]);
   write("One.elm", ["module One exposing (single)", ...word("single")]);
   // No import, and a doc comment that belongs to the first declaration and not to the module
-  write("Doc.elm", ["module Doc exposing (said, told)", "", "", "{-| What was said.", "-}", "said : String -> String", "said text =", "    text", ...word("told")]);
+  write("Doc.elm", ["module Doc exposing (said, told)", "", "", "{-| What was said.", "-}", "said : String -> String", "said text =", "    told text", ...word("told")]);
   // No import either, and the doc comment of the module below two other comments, each of which holds what opens one
   const legal = ["", "-- Licensed to no one {-| in particular", "{- All rights", "{-| reserved -}", "-}", "", "{-| The small print.", "-}"];
-  write("Legal.elm", ["module Legal exposing (fine, print)", ...legal, "", "", "{-| What is fine.", "-}", "fine : String -> String", "fine text =", "    text", ...word("print")]);
+  write("Legal.elm", ["module Legal exposing (fine, print)", ...legal, "", "", "{-| What is fine.", "-}", "fine : String -> String", "fine text =", "    print text", ...word("print")]);
   // The module line opens a comment that goes on below it, and the first function is used by the second
   write("Stamp.elm", ["module Stamp exposing (ink, stamp) {- Licensed", "to no one", "-}", ...word("ink"), ...word("stamp", "ink text")]);
   // Two doc comments, the module's and the first declaration's, with two other comments between them
   const noted = ["-- A note.", "{- And another. -}", "{-| Documentation for kept. -}", "kept : String -> String"];
-  write("Noted.elm", ["module Noted exposing (kept, sent)", "", "{-| Module documentation. -}", ...noted, "kept text =", "    text", ...word("sent")]);
+  write("Noted.elm", ["module Noted exposing (kept, sent)", "", "{-| Module documentation. -}", ...noted, "kept text =", "    sent text", ...word("sent")]);
   // A list in groups, as a package lays one out beside its docs: two names to a line
   write("Grouped.elm", ["module Grouped exposing", "    ( one, two", "    , three, four", "    )", ...word("one"), ...word("two"), ...word("three"), ...word("four")]);
   // A list with comments on lines of their own, a name that is commented out and the title of a group, and with
@@ -2155,10 +2254,10 @@ test("a function moves between modules whatever their exposing lists look like",
   top("Aliased.elm", ["module Aliased exposing (loud)", "", "import Text exposing (shout)", "import Words as W", ""]);
   top("Twice.elm", ["module Twice exposing (twice)", "", "import Text exposing (shout)", "import Words exposing (Kind(..))", "import Words", ""]);
   assert.equal(text("Gen.elm"), page.join("\n") + "\n");
-  // Words imports Text by now, and takes the second function into that import
+  // Words imports Text by now. It calls the second function nowhere, so that one joins no import of it.
   const last = await move("Words.elm", "whisper");
   assert.equal(last.isError, false, last.text);
-  top("Words.elm", [...once, "module Words exposing", "    ( Kind(..)", "    )", "", "import Text exposing (shout, whisper)", "", "{- The words."]);
+  top("Words.elm", [...once, "module Words exposing", "    ( Kind(..)", "    )", "", "import Text exposing (shout)", "", "{- The words."]);
   top("Text.elm", ["module Text exposing", "    ( Case(..) -- every case (for now), and more", "    , lower {- ) -}", "    , shout", "    , whisper", "    )"]);
 
   // A list on one line, with the parentheses of another item in front of the name and one more in a comment.
@@ -2166,7 +2265,7 @@ test("a function moves between modules whatever their exposing lists look like",
   // behind the last name
   const behind = await move("Solo.elm", "only", "Note.elm");
   assert.equal(behind.isError, false, behind.text);
-  top("Solo.elm", ["module Solo exposing (Flag(..) {- ) -})", "", "import Note exposing (only)"]);
+  top("Solo.elm", ["module Solo exposing (Flag(..) {- ) -})", "", ""]);
   top("Note.elm", ["module Note exposing (keep, only {- ) -}) -- ("]);
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Main.elm") }), { text: "No errors or warnings", isError: false });
 
@@ -2177,7 +2276,8 @@ test("a function moves between modules whatever their exposing lists look like",
     lists[1],
     "- Updated imports in 0 other file(s).",
   ]);
-  top("One.elm", ["module One exposing (single)", "", "import Text exposing (single)"]);
+  // single was all that One declared
+  assert.equal(text("One.elm"), "module One exposing (single)\n");
 
   // A name that leaves a group leaves the lines of the list as they were
   const groups = (...list) => text("Grouped.elm").split("\n").slice(1, 1 + list.length);
@@ -2205,10 +2305,10 @@ test("a function moves between modules whatever their exposing lists look like",
   top("Wide.elm", ["module Wide exposing ( wide, under )"]);
   // The last name of a list leaves the parenthesis that closes the list on its line
   assert.equal((await move("Closed.elm", "far")).isError, false);
-  top("Closed.elm", ["module Closed exposing", "    ( near", "     )", "", "import Text exposing (far)"]);
+  top("Closed.elm", ["module Closed exposing", "    ( near", "     )", "", ""]);
   // And the first name leaves the comment in front of the next one
   assert.equal((await move("Front.elm", "ahead")).isError, false);
-  top("Front.elm", ["module Front exposing ({- then -} behind)", "", "import Text exposing (ahead)"]);
+  top("Front.elm", ["module Front exposing ({- then -} behind)", "", ""]);
 
   // Where the commas end the lines, a name takes the comma behind it along, and the comment of the name above stays
   assert.equal((await move("Ends.elm", "gamma")).isError, false);
@@ -2231,7 +2331,8 @@ test("a function moves between modules whatever their exposing lists look like",
   assert.equal((await move("Seasons.elm", "autumn")).isError, false);
   top("Seasons.elm", ["module Seasons exposing (spring", "     -- the fall", "    , winter", "    )"]);
 
-  // The first import of a module goes above the doc comment of its first declaration
+  // The first import of a module goes above the doc comment of its first declaration. In Doc, Legal, Noted and
+  // Stamp, the function that stays calls the one that moves, which the module then imports.
   assert.equal((await move("Doc.elm", "told")).isError, false);
   top("Doc.elm", ["module Doc exposing (said)", "", "import Text exposing (told)", "", "", "{-| What was said.", "-}", "said : String -> String"]);
   // And below the doc comment of the module, which is the first one that is no part of another comment
@@ -2327,36 +2428,39 @@ test("a function moves whole, with its doc comment, and takes nothing else along
   // What follows a function is no part of it: a comment between sections, a function with a doc comment of its
   // own, one whose name starts with a letter outside ASCII. Shapes has a doc comment and no import.
   const kinds = ["", "", "type Kind", "    = Kind", ""];
-  const rest = ["", "", "-- SECTION", "", "", ...keep, "", "", "étés : Int", "étés =", "    2", "", "", ...apart, ...kinds];
+  // étés calls the three functions that move, so Shapes imports each of them from where it goes
+  const etes = ["étés : Int", "étés =", "    String.length (describe keep) + apart"];
+  const rest = ["", "", "-- SECTION", "", "", ...keep, "", "", ...etes, "", "", ...apart, ...kinds];
   writeFileSync(at("Shapes.elm"), ["module Shapes exposing (describe, keep, étés, apart)", "", "{-| Shapes.", "-}", "", "", ...describe, ...rest].join("\n"));
   writeFileSync(at("Told.elm"), "module Told exposing (told)\n\n\ntold : Int\ntold =\n    0\n");
-  writeFileSync(at("Tail.elm"), "module Tail exposing (head, tail)\n\n\nhead : Int\nhead =\n    1\n\n\ntail : Int\ntail =\n    2\n");
+  writeFileSync(at("Tail.elm"), "module Tail exposing (head, tail)\n\n\nhead : Int\nhead =\n    tail\n\n\ntail : Int\ntail =\n    2\n");
   // Neither has an import. The one doc comment of First stands right above its first function, and
-  // the one of Lone apart from it, which makes it the module's.
-  const second = ["", "", "second : Int", "second =", "    2", ""];
-  writeFileSync(at("First.elm"), ["module First exposing (first, second)", "", "", "{-| The first.", "-}", "first : Int", "first =", "    1", ...second].join("\n"));
-  writeFileSync(at("Lone.elm"), ["module Lone exposing (lone, second)", "", "{-| About Lone.", "-}", "", "", "lone : Int", "lone =", "    1", ...second].join("\n"));
+  // the one of Lone apart from it, which makes it the module's. In each module, second calls the
+  // function that moves, which the module then imports.
+  const second = (first) => ["", "", "second : Int", "second =", `    ${first}`, ""];
+  writeFileSync(at("First.elm"), ["module First exposing (first, second)", "", "", "{-| The first.", "-}", "first : Int", "first =", "    1", ...second("first")].join("\n"));
+  writeFileSync(at("Lone.elm"), ["module Lone exposing (lone, second)", "", "{-| About Lone.", "-}", "", "", "lone : Int", "lone =", "    1", ...second("lone")].join("\n"));
   // The one doc comment of Listed stands right above its first function as well, and lists names with @docs
   const listed = ["module Listed exposing (listed, second)", "", "{-| What the module is for.", "", "@docs listed, second", "", "-}"];
-  writeFileSync(at("Listed.elm"), [...listed, "listed : Int", "listed =", "    1", ...second].join("\n"));
+  writeFileSync(at("Listed.elm"), [...listed, "listed : Int", "listed =", "    1", ...second("listed")].join("\n"));
   // The compiler reads @docs anywhere in a comment: in the middle of a line in Spoken, on the one line of
   // Brief's, indented in Indented's. Worded's names @docstrings, a word of its own.
   const spoken = ["{-| What Spoken is for. See @docs spoken, second", "-}"];
-  writeFileSync(at("Spoken.elm"), ["module Spoken exposing (spoken, second)", "", "", ...spoken, "spoken : Int", "spoken =", "    1", ...second].join("\n"));
-  writeFileSync(at("Brief.elm"), ["module Brief exposing (brief, second)", "", "{-| @docs brief, second -}", "brief : Int", "brief =", "    1", ...second].join("\n"));
+  writeFileSync(at("Spoken.elm"), ["module Spoken exposing (spoken, second)", "", "", ...spoken, "spoken : Int", "spoken =", "    1", ...second("spoken")].join("\n"));
+  writeFileSync(at("Brief.elm"), ["module Brief exposing (brief, second)", "", "{-| @docs brief, second -}", "brief : Int", "brief =", "    1", ...second("brief")].join("\n"));
   const indented = ["{-| What Indented is for.", "", "    @docs indented, second", "", "-}"];
-  writeFileSync(at("Indented.elm"), ["module Indented exposing (indented, second)", "", ...indented, "indented : Int", "indented =", "    1", ...second].join("\n"));
+  writeFileSync(at("Indented.elm"), ["module Indented exposing (indented, second)", "", ...indented, "indented : Int", "indented =", "    1", ...second("indented")].join("\n"));
   const worded = ["{-| Its @docstrings are elsewhere.", "-}", "worded : Int", "worded =", "    1"];
-  writeFileSync(at("Worded.elm"), ["module Worded exposing (worded, second)", "", ...worded, ...second].join("\n"));
+  writeFileSync(at("Worded.elm"), ["module Worded exposing (worded, second)", "", ...worded, ...second("worded")].join("\n"));
   // The doc comment of beta stands apart from it, and alpha is the first thing in a module without imports
-  const beta = ["", "", "{-| Doc of beta.", "-}", "", "beta : Int", "beta =", "    2", ""];
+  const beta = ["", "", "{-| Doc of beta.", "-}", "", "beta : Int", "beta =", "    alpha", ""];
   writeFileSync(at("Apart.elm"), ["module Apart exposing (alpha, beta)", "", "", "alpha : Int", "alpha =", "    1", ...beta].join("\n"));
   // A comment that the last import opens, and one that the last token of a function opens. Each holds
   // a line that reads like a doc comment, above a function that has none.
   const noted = ["import Tail {- a note behind the last import", "{-| that reads like a doc comment -}", "-}"];
   const trail = ["trail : Int", "trail =", "    5 {- and one behind the last token", "{-| that reads like one too -}", "    -}"];
   const plain = ["plain : Int", "plain =", "    4"];
-  const kept = ["", "", "kept : Int", "kept =", "    6", ""];
+  const kept = ["", "", "kept : Int", "kept =", "    plain + trail", ""];
   writeFileSync(at("Trail.elm"), ["module Trail exposing (kept, plain, trail)", "", ...noted, "", "", ...trail, "", "", ...plain, ...kept].join("\n"));
   const imports = ["Apart", "Brief", "First", "Indented", "Listed", "Lone", "Shapes", "Spoken", "Tail", "Told", "Trail", "Worded"].map((name) => `import ${name}\n`).join("");
   writeFileSync(at("Main.elm"), readFileSync(at("Main.elm"), "utf-8").replace("import Browser\n", `import Browser\n${imports}`));
@@ -2382,7 +2486,7 @@ test("a function moves whole, with its doc comment, and takes nothing else along
 
   // The doc comment of a function is the last one above it, also behind a blank line and a note. With the
   // imports above keep, and with a function above apart.
-  const section = ["", "", "-- SECTION", "", "", "étés : Int", "étés =", "    2"];
+  const section = ["", "", "-- SECTION", "", "", ...etes];
   assert.equal((await move("keep", "keep =")).isError, false);
   assert.equal(text("Told.elm"), [...told, "", "", ...keep, ""].join("\n").replace("(told, describe)", "(told, describe, keep)"));
   assert.equal(text("Shapes.elm"), ["module Shapes exposing (étés, apart)", "", "{-| Shapes.", "-}", "", "import Told exposing (describe, keep)", ...section, "", "", ...apart, ...kinds].join("\n"));
@@ -2392,31 +2496,31 @@ test("a function moves whole, with its doc comment, and takes nothing else along
 
   // The last function of a file leaves the blank lines above it to no one
   assert.equal((await move("tail", "tail =", "Tail.elm")).isError, false);
-  assert.equal(text("Tail.elm"), "module Tail exposing (head)\n\nimport Told exposing (tail)\n\n\nhead : Int\nhead =\n    1\n");
+  assert.equal(text("Tail.elm"), "module Tail exposing (head)\n\nimport Told exposing (tail)\n\n\nhead : Int\nhead =\n    tail\n");
 
   // The first function of a module takes the doc comment right above it along, and leaves the module its own
   assert.equal((await move("first", "first =", "First.elm")).isError, false);
-  assert.equal(text("First.elm"), ["module First exposing (second)", "", "import Told exposing (first)", ...second].join("\n"));
+  assert.equal(text("First.elm"), ["module First exposing (second)", "", "import Told exposing (first)", ...second("first")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n\n\n{-| The first.\n-}\nfirst : Int\nfirst =\n    1\n"), text("Told.elm"));
   assert.equal((await move("lone", "lone =", "Lone.elm")).isError, false);
-  assert.equal(text("Lone.elm"), ["module Lone exposing (second)", "", "{-| About Lone.", "-}", "", "import Told exposing (lone)", ...second].join("\n"));
+  assert.equal(text("Lone.elm"), ["module Lone exposing (second)", "", "{-| About Lone.", "-}", "", "import Told exposing (lone)", ...second("lone")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n    1\n\n\nlone : Int\nlone =\n    1\n"), text("Told.elm"));
   // A doc comment with @docs is the module's, wherever the first function starts
   assert.equal((await move("listed", "listed =", "Listed.elm")).isError, false);
-  assert.equal(text("Listed.elm"), [...listed.with(0, "module Listed exposing (second)"), "", "import Told exposing (listed)", ...second].join("\n"));
+  assert.equal(text("Listed.elm"), [...listed.with(0, "module Listed exposing (second)"), "", "import Told exposing (listed)", ...second("listed")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n    1\n\n\nlisted : Int\nlisted =\n    1\n"), text("Told.elm"));
   assert.equal((await move("spoken", "spoken =", "Spoken.elm")).isError, false);
-  assert.equal(text("Spoken.elm"), ["module Spoken exposing (second)", "", "", ...spoken, "", "import Told exposing (spoken)", ...second].join("\n"));
+  assert.equal(text("Spoken.elm"), ["module Spoken exposing (second)", "", "", ...spoken, "", "import Told exposing (spoken)", ...second("spoken")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n    1\n\n\nspoken : Int\nspoken =\n    1\n"), text("Told.elm"));
   assert.equal((await move("brief", "brief =", "Brief.elm")).isError, false);
-  assert.equal(text("Brief.elm"), ["module Brief exposing (second)", "", "{-| @docs brief, second -}", "", "import Told exposing (brief)", ...second].join("\n"));
+  assert.equal(text("Brief.elm"), ["module Brief exposing (second)", "", "{-| @docs brief, second -}", "", "import Told exposing (brief)", ...second("brief")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n    1\n\n\nbrief : Int\nbrief =\n    1\n"), text("Told.elm"));
   assert.equal((await move("indented", "indented =", "Indented.elm")).isError, false);
-  assert.equal(text("Indented.elm"), ["module Indented exposing (second)", "", ...indented, "", "import Told exposing (indented)", ...second].join("\n"));
+  assert.equal(text("Indented.elm"), ["module Indented exposing (second)", "", ...indented, "", "import Told exposing (indented)", ...second("indented")].join("\n"));
   assert.ok(text("Told.elm").endsWith("\n    1\n\n\nindented : Int\nindented =\n    1\n"), text("Told.elm"));
   // One without it is the function's where it stands right above it
   assert.equal((await move("worded", "worded =", "Worded.elm")).isError, false);
-  assert.equal(text("Worded.elm"), ["module Worded exposing (second)", "", "import Told exposing (worded)", ...second].join("\n"));
+  assert.equal(text("Worded.elm"), ["module Worded exposing (second)", "", "import Told exposing (worded)", ...second("worded")].join("\n"));
   assert.ok(text("Told.elm").endsWith(`\n    1\n\n\n${worded.join("\n")}\n`), text("Told.elm"));
 
   // Without its first function, the doc comment of the next one is the first thing below the module
@@ -2445,11 +2549,12 @@ test("a function stays in its file where the parser could not read the lines aro
   // out by hand has it. The parser does not. For it the function with that case goes on to the end of the
   // file, and the two below it are none of the symbols.
   const rounded = ["", "", "rounded : Int -> Int", "rounded number =", "    number", "        |> (\\n ->", "             case n of", "              1 -> 2", "              _ -> n)"];
-  write("Laid.elm", ["module Laid exposing (one, rounded, three, two)", ...number("one", 1), ...rounded, ...number("two", 2), ...number("three", 3)]);
+  // three calls the functions that move out of Laid, so Laid imports each of them from where it goes
+  write("Laid.elm", ["module Laid exposing (one, rounded, three, two)", ...number("one", 1), ...rounded, ...number("two", 2), ...number("three", "one + two + rounded 3")]);
   // A file in the middle of an edit, with a string that is left open. The parser ends that declaration on the
   // type signature of the next one, which stays without it and without its doc comment.
   const open = ["", "", "open : String", "open =", '    "left open'];
-  write("Edited.elm", ["module Edited exposing (..)", ...number("one", 1), ...open, ...number("two", 2), ...number("three", 3)]);
+  write("Edited.elm", ["module Edited exposing (..)", ...number("one", 1), ...open, ...number("two", "three"), ...number("three", 3)]);
   // Two declarations that the symbols lack, above the first function and between two. Only a module of the
   // core library declares an operator.
   write("Kernel.elm", ["module Kernel exposing (..)", "", "", "infix right 5 (::) = one", ...number("one", 1), "", "", "infix left  6 (+)  = two", ...number("two", 2)]);
@@ -2463,7 +2568,7 @@ test("a function stays in its file where the parser could not read the lines aro
   // A line of a body that starts in the first column. The function ends above it, for the parser and for the compiler.
   const cut = ["", "", "cut : Int -> Int", "cut number =", "    case number of", "        1 ->", "            2"];
   const rest = ['"left behind', "        _ ->", "            3"];
-  write("Cut.elm", ["module Cut exposing (..)", ...cut, ...rest, ...number("two", 2)]);
+  write("Cut.elm", ["module Cut exposing (..)", ...cut, ...rest, ...number("two", "cut 1")]);
   write("Told.elm", ["module Told exposing (told)", "", "", "told : Int", "told =", "    0"]);
   writeFileSync(at("Main.elm"), readFileSync(at("Main.elm"), "utf-8").replace("import Browser\n", "import Browser\nimport Laid\nimport Told\n"));
   const client = await connect(t, { cwd: project });
@@ -2502,11 +2607,11 @@ test("a function stays in its file where the parser could not read the lines aro
   assert.ok(text("Told.elm").endsWith(moved("one", 1)), text("Told.elm"));
   assert.equal((await move("Edited.elm", "three")).isError, false);
   assert.ok(text("Told.elm").endsWith(moved("three", 3)), text("Told.elm"));
-  assert.equal(text("Edited.elm"), ["module Edited exposing (..)", "", "import Told exposing (three)", ...number("one", 1), ...open, ...number("two", 2), ""].join("\n"));
+  assert.equal(text("Edited.elm"), ["module Edited exposing (..)", "", "import Told exposing (three)", ...number("one", 1), ...open, ...number("two", "three"), ""].join("\n"));
   // A function above such lines goes as far as the parser read it, and the rest of its body stays behind
   assert.equal((await move("Cut.elm", "cut", "cut number =")).isError, false);
   assert.ok(text("Told.elm").endsWith(`\n\n${cut.slice(2).join("\n")}\n`), text("Told.elm"));
-  assert.equal(text("Cut.elm"), ["module Cut exposing (..)", "", "import Told exposing (cut)", "", "", ...rest, ...number("two", 2), ""].join("\n"));
+  assert.equal(text("Cut.elm"), ["module Cut exposing (..)", "", "import Told exposing (cut)", "", "", ...rest, ...number("two", "cut 1"), ""].join("\n"));
 
   // elm-format lays the case out as the parser knows it
   assert.equal((await callTool(client, "elm_format", { file_path: at("Laid.elm") })).isError, false);

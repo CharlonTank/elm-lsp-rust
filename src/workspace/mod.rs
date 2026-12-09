@@ -20,6 +20,7 @@ mod field_operations;
 mod file_operations;
 mod move_function;
 mod types;
+mod used_imports;
 mod variant_operations;
 
 pub use erd::*;
@@ -377,6 +378,8 @@ pub struct Workspace {
     pub external_packages: Vec<ExternalPackage>,
     /// Symbols from external packages (indexed separately)
     pub external_symbols: HashMap<String, Vec<GlobalSymbol>>,
+    /// The file of each module of the packages
+    external_modules: HashMap<String, PathBuf>,
     /// The source files as the index last read them
     file_stamps: HashMap<PathBuf, Option<FileStamp>>,
     /// elm.json as it was read, or `None` when there was none
@@ -411,6 +414,7 @@ impl Workspace {
             is_lamdera_project: false,
             external_packages: Vec::new(),
             external_symbols: HashMap::new(),
+            external_modules: HashMap::new(),
             file_stamps: HashMap::new(),
             elm_json_text: None,
             listed_source_dirs: Vec::new(),
@@ -642,6 +646,9 @@ impl Workspace {
                     .unwrap_or("Unknown")
                     .to_string()
             });
+
+            self.external_modules
+                .insert(module_name.clone(), path.to_path_buf());
 
             // Add symbols to external index (not the main symbols index)
             for symbol in &symbols {
