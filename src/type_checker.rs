@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
-use crate::inference::{infer_file, InferenceResult, InferenceScope};
+use crate::inference::{infer_file, InferenceResult, InferenceScope, TypeModules};
+use crate::module_header::{self, ExposingInfo};
 use crate::parser::parse_elm;
 use crate::types::Type;
 
@@ -49,6 +50,7 @@ struct IndexedFile {
     source: String,
     tree: OnceLock<Option<Tree>>,
     symbol_links: OnceLock<Option<SymbolLinks>>,
+    type_modules: OnceLock<Option<TypeModules>>,
     inference: OnceLock<Option<InferenceResult>>,
 }
 
@@ -58,6 +60,7 @@ impl IndexedFile {
             source: source.to_string(),
             tree: OnceLock::new(),
             symbol_links: OnceLock::new(),
+            type_modules: OnceLock::new(),
             inference: OnceLock::new(),
         }
     }
@@ -69,6 +72,41 @@ impl IndexedFile {
     fn symbol_links(&self) -> Option<&SymbolLinks> {
         self.symbol_links
             .get_or_init(|| self.tree().map(|tree| bind_tree(&self.source, tree)))
+            .as_ref()
+    }
+
+    /// Whether the file declares a type alias called `name`. The text is
+    /// looked at first, so that only a file that may declare it is parsed.
+    fn declares_type_alias(&self, name: &str) -> bool {
+        let may_declare = self
+            .source
+            .match_indices("type alias")
+            .any(|(at, keyword)| {
+                let rest = self.source[at + keyword.len()..].trim_start();
+                rest.strip_prefix(name).is_some_and(|after| {
+                    !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                })
+            });
+        if !may_declare {
+            return false;
+        }
+        let Some(tree) = self.tree() else {
+            return false;
+        };
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let declares = root.children(&mut cursor).any(|child| {
+            child.kind() == "type_alias_declaration"
+                && child
+                    .child_by_field_name("name")
+                    .is_some_and(|n| &self.source[n.byte_range()] == name)
+        });
+        declares
+    }
+
+    fn type_modules(&self) -> Option<&TypeModules> {
+        self.type_modules
+            .get_or_init(|| self.tree().map(|tree| TypeModules::of(tree, &self.source)))
             .as_ref()
     }
 
@@ -597,22 +635,11 @@ impl TypeChecker {
 
     /// Get module name from the file
     fn get_module_name(&self, uri: &str, source: &str) -> String {
-        // Try to parse from source
-        if let Some(tree) = self.get_tree(uri) {
-            let mut cursor = tree.root_node().walk();
-            for child in tree.root_node().children(&mut cursor) {
-                if child.kind() == "module_declaration" {
-                    if let Some(name) = child.child_by_field_name("name").or_else(|| {
-                        child
-                            .children(&mut child.walk())
-                            .find(|c| c.kind() == "upper_case_qid")
-                    }) {
-                        if let Ok(text) = name.utf8_text(source.as_bytes()) {
-                            return text.to_string();
-                        }
-                    }
-                }
-            }
+        if let Some(name) = self
+            .get_tree(uri)
+            .and_then(|tree| module_header::module_name(tree, source))
+        {
+            return name;
         }
 
         // Fall back to deriving from path
@@ -638,9 +665,13 @@ impl TypeChecker {
         }
 
         // Otherwise do local inference
-        let symbol_links = self.files.get(uri)?.symbol_links()?;
-
-        let mut scope = InferenceScope::new(source, uri.to_string(), symbol_links);
+        let file = self.files.get(uri)?;
+        let mut scope = InferenceScope::new(
+            source,
+            uri.to_string(),
+            file.symbol_links()?,
+            file.type_modules()?,
+        );
 
         // Find the containing value_declaration to establish parameter bindings
         // This is needed for field access like user.name where user is a function parameter
@@ -1495,12 +1526,9 @@ impl TypeChecker {
                 if r.fields.contains_key(field_name) {
                     // Try to find the alias
                     if let Some(alias) = &r.alias {
-                        // Look up the type alias in the codebase
-                        return self.find_field_in_type_alias(
-                            &alias.module,
-                            &alias.name,
-                            field_name,
-                        );
+                        let module =
+                            self.module_of_alias(_current_uri, &alias.module, &alias.name)?;
+                        return self.find_field_in_type_alias(&module, &alias.name, field_name);
                     }
                 }
                 None
@@ -1548,8 +1576,39 @@ impl TypeChecker {
             Type::Union(u) => {
                 // This might be a type alias - try to resolve it
                 // Type aliases like "Person" are stored as Union types
-                self.find_field_in_type_alias(&u.module, &u.name, field_name)
+                let module = self.module_of_alias(_current_uri, &u.module, &u.name)?;
+                self.find_field_in_type_alias(&module, &u.name, field_name)
             }
+            _ => None,
+        }
+    }
+
+    /// The module that declares the type alias `name` named in the file at
+    /// `uri`, where inference worked out `module` from that file alone. When
+    /// it could not, as for a type that came through `exposing (..)`: the one
+    /// module that declares such an alias, or else the one of those that the
+    /// file imports with `exposing (..)`. None where that leaves more than one,
+    /// rather than whichever comes first.
+    fn module_of_alias(&self, uri: &str, module: &str, name: &str) -> Option<String> {
+        if !module.is_empty() {
+            return Some(module.to_string());
+        }
+        let declaring: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, file)| file.declares_type_alias(name))
+            .map(|(uri, file)| self.get_module_name(uri, &file.source))
+            .collect();
+        if let [only] = declaring.as_slice() {
+            return Some(only.clone());
+        }
+        let file = self.files.get(uri)?;
+        let mut through_all = module_header::imports(file.tree()?, &file.source)
+            .into_iter()
+            .filter(|import| matches!(import.exposing, ExposingInfo::All))
+            .filter(|import| declaring.contains(&import.module_name));
+        match (through_all.next(), through_all.next()) {
+            (Some(import), None) => Some(import.module_name),
             _ => None,
         }
     }
@@ -2295,6 +2354,64 @@ mod tests {
     }
 
     #[test]
+    fn test_an_alias_without_its_module_is_told_by_the_imports_or_not_at_all() {
+        let mut checker = TypeChecker::new();
+        let page = |name: &str| {
+            format!("module {name} exposing (..)\n\ntype alias Model =\n    {{ title : String }}\n")
+        };
+        checker.index_file("file:///A.elm", &page("A"));
+        checker.index_file("file:///B.elm", &page("B"));
+        checker.index_file(
+            "file:///Only.elm",
+            "module Only exposing (..)\n\ntype alias Single =\n    { title : String }\n",
+        );
+        checker.index_file(
+            "file:///OneOfThem.elm",
+            "module OneOfThem exposing (..)\n\nimport A exposing (..)\nimport B\n",
+        );
+        checker.index_file(
+            "file:///Both.elm",
+            "module Both exposing (..)\n\nimport A exposing (..)\nimport B exposing (..)\n",
+        );
+
+        let module_of = |uri: &str, name: &str| checker.module_of_alias(uri, "", name);
+        assert_eq!(
+            module_of("file:///OneOfThem.elm", "Model").as_deref(),
+            Some("A")
+        );
+        assert_eq!(module_of("file:///Both.elm", "Model"), None);
+        assert_eq!(
+            module_of("file:///Both.elm", "Single").as_deref(),
+            Some("Only")
+        );
+        assert_eq!(module_of("file:///Both.elm", "Missing"), None);
+        // What inference worked out stands
+        assert_eq!(
+            checker
+                .module_of_alias("file:///Both.elm", "B", "Model")
+                .as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn test_a_file_is_parsed_only_when_its_text_may_declare_the_alias() {
+        let file = IndexedFile::new("module M exposing (..)\n\ntype alias ModelPart =\n    { a : Int }\n\n-- type alias Model\n");
+        assert!(!file.declares_type_alias("Mod"));
+        assert!(
+            !file.declares_type_alias("Model"),
+            "a comment declares nothing"
+        );
+        assert!(file.declares_type_alias("ModelPart"));
+        let unrelated = IndexedFile::new("module N exposing (..)\n\nx = 1\n");
+        assert!(!unrelated.declares_type_alias("Model"));
+        assert!(
+            unrelated.tree.get().is_none(),
+            "a file that cannot declare it is not parsed"
+        );
+    }
+
+    #[test]
     fn test_find_field_definition_in_type_alias() {
         let source = r#"
 module Test exposing (..)
@@ -2308,7 +2425,10 @@ type alias User =
         checker.index_file("test.elm", source);
 
         // Find the "name" field node in the tree the checker works with
-        let root = checker.get_tree("test.elm").expect("Could not parse").root_node();
+        let root = checker
+            .get_tree("test.elm")
+            .expect("Could not parse")
+            .root_node();
         let field = find_field_node(root, source, "name").expect("Could not find name field");
         let def = checker.find_field_definition("test.elm", field, source);
         assert!(def.is_some());

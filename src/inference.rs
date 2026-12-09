@@ -8,11 +8,12 @@
 //!
 //! Based on elm-language-server's typeInference.ts
 
-use std::collections::HashMap;
-use tree_sitter::Node;
+use std::collections::{HashMap, HashSet};
+use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
 use crate::disjoint_set::DisjointSet;
+use crate::module_header::{self, ImportInfo};
 use crate::types::{
     FieldReference, MutableRecordType, RecordFieldReferenceTable, RecordType, Type, TypeVar,
 };
@@ -28,6 +29,58 @@ pub struct InferenceResult {
     pub field_references: RecordFieldReferenceTable,
 }
 
+/// Which module declares a type that one file names, as far as that file
+/// tells: its own types, a type qualified with a module or an alias of one,
+/// and a type that an import exposes by name. A type that comes through an
+/// `exposing (..)` is not told, as that takes knowing the other modules.
+#[derive(Debug, Default)]
+pub struct TypeModules {
+    own_module: String,
+    own_types: HashSet<String>,
+    imports: Vec<ImportInfo>,
+}
+
+impl TypeModules {
+    pub fn of(tree: &Tree, source: &str) -> Self {
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let own_types = root
+            .children(&mut cursor)
+            .filter(|child| matches!(child.kind(), "type_declaration" | "type_alias_declaration"))
+            .filter_map(|declaration| declaration.child_by_field_name("name"))
+            .map(|name| source[name.byte_range()].to_string())
+            .collect();
+        Self {
+            own_module: module_header::module_name(tree, source).unwrap_or_default(),
+            own_types,
+            imports: module_header::imports(tree, source),
+        }
+    }
+
+    /// The module that declares the type written `name`, with the module or
+    /// alias `qualifier` before it when there is one. Empty where the file
+    /// does not tell.
+    pub fn module_of(&self, qualifier: Option<&str>, name: &str) -> String {
+        let module = match qualifier {
+            Some(qualifier) => self
+                .imports
+                .iter()
+                .find(|import| import.alias.as_deref() == Some(qualifier))
+                .map_or(qualifier, |import| import.module_name.as_str()),
+            None if self.own_types.contains(name) => self.own_module.as_str(),
+            None => self
+                .imports
+                .iter()
+                .find(|import| {
+                    matches!(import.exposing, module_header::ExposingInfo::Explicit(_))
+                        && import.exposing.exposes_type(name)
+                })
+                .map_or("", |import| import.module_name.as_str()),
+        };
+        module.to_string()
+    }
+}
+
 /// The main type inference engine
 pub struct InferenceScope<'a> {
     /// Source code
@@ -36,6 +89,8 @@ pub struct InferenceScope<'a> {
     uri: String,
     /// Symbol bindings from the binder (reserved for future type inference)
     _symbol_links: &'a SymbolLinks,
+    /// The modules that declare the types the file names
+    type_modules: &'a TypeModules,
     /// Type variable substitutions
     substitutions: DisjointSet,
     /// Expression types discovered during inference
@@ -51,11 +106,17 @@ pub struct InferenceScope<'a> {
 }
 
 impl<'a> InferenceScope<'a> {
-    pub fn new(source: &'a str, uri: String, symbol_links: &'a SymbolLinks) -> Self {
+    pub fn new(
+        source: &'a str,
+        uri: String,
+        symbol_links: &'a SymbolLinks,
+        type_modules: &'a TypeModules,
+    ) -> Self {
         Self {
             source,
             uri,
             _symbol_links: symbol_links,
+            type_modules,
             substitutions: DisjointSet::new(),
             expression_types: HashMap::new(),
             bindings: HashMap::new(),
@@ -71,6 +132,7 @@ impl<'a> InferenceScope<'a> {
             source: self.source,
             uri: self.uri.clone(),
             _symbol_links: self._symbol_links,
+            type_modules: self.type_modules,
             substitutions: self.substitutions.clone(),
             expression_types: HashMap::new(),
             bindings: HashMap::new(),
@@ -343,15 +405,12 @@ impl<'a> InferenceScope<'a> {
                 Type::maybe(inner)
             }
             _ => {
-                // Try to resolve from imports or local definitions
-                let parts: Vec<&str> = name.split('.').collect();
-                let simple_name = parts.last().unwrap_or(&name);
-                let module = if parts.len() > 1 {
-                    parts[..parts.len() - 1].join(".")
-                } else {
-                    String::new()
+                let (qualifier, simple_name) = match name.rsplit_once('.') {
+                    Some((qualifier, simple_name)) => (Some(qualifier), simple_name),
+                    None => (None, name),
                 };
-                Type::union(module, *simple_name, args)
+                let module = self.type_modules.module_of(qualifier, simple_name);
+                Type::union(module, simple_name, args)
             }
         }
     }
@@ -1060,7 +1119,8 @@ impl<'a> InferenceScope<'a> {
 /// High-level inference function for a source file
 pub fn infer_file(source: &str, tree: &tree_sitter::Tree, uri: &str) -> InferenceResult {
     let symbol_links = bind_tree(source, tree);
-    let mut scope = InferenceScope::new(source, uri.to_string(), &symbol_links);
+    let type_modules = TypeModules::of(tree, source);
+    let mut scope = InferenceScope::new(source, uri.to_string(), &symbol_links, &type_modules);
 
     // Infer all top-level declarations
     let mut cursor = tree.root_node().walk();
@@ -1083,6 +1143,37 @@ mod tests {
             .set_language(&tree_sitter_elm::LANGUAGE.into())
             .unwrap();
         parser.parse(source, None).unwrap()
+    }
+
+    #[test]
+    fn test_type_modules_tell_the_module_a_file_means() {
+        let source = r#"
+module Page.Home exposing (..)
+
+import Page.Settings as Settings
+import Shared exposing (Session, Flags(..))
+import Everything exposing (..)
+
+type alias Model = { title : String }
+
+type Msg = NoOp
+"#;
+        let tree = parse(source);
+        let modules = TypeModules::of(&tree, source);
+        assert_eq!(modules.module_of(None, "Model"), "Page.Home");
+        assert_eq!(modules.module_of(None, "Msg"), "Page.Home");
+        assert_eq!(
+            modules.module_of(Some("Settings"), "Model"),
+            "Page.Settings"
+        );
+        assert_eq!(
+            modules.module_of(Some("Page.Settings"), "Model"),
+            "Page.Settings"
+        );
+        assert_eq!(modules.module_of(None, "Session"), "Shared");
+        assert_eq!(modules.module_of(None, "Flags"), "Shared");
+        // Through exposing (..), or from nowhere the file names, it takes the other modules to tell
+        assert_eq!(modules.module_of(None, "Other"), "");
     }
 
     #[test]

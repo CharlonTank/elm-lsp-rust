@@ -1341,13 +1341,32 @@ test.todo("a variant added to a type is no branch by its bare name in a case ove
   assert.doesNotMatch(text("Shell.elm"), /^        Reset ->$/m);
 });
 
-test.todo("a renamed field leaves the field of that name in another module's record alone", async (t) => {
+test("a renamed field leaves the field of that name in another module's record alone", async (t) => {
   const { project, home, text, settings } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
   const renamed = await callTool(client, "elm_rename_field", { file_path: home, line: 4, character: 6, old_name: "title", newName: "heading" });
   assert.equal(renamed.isError, false, renamed.text);
   assert.match(text("Page/Home.elm"), /^            \{ model \| heading = model\.heading \}$/m);
+  assert.equal(text("Page/Settings.elm"), settings);
+});
+
+test("a renamed field follows its record's type through an alias, an exposing list and exposing (..)", async (t) => {
+  const { project, home, text, settings } = pagesOf(t);
+  const users = {
+    "Aliased.elm": ["module Aliased exposing (heading)", "", "import Page.Home as Home", "", "", "heading : Home.Model -> String", "heading model =", "    model.title", ""],
+    "Exposed.elm": ["module Exposed exposing (heading)", "", "import Page.Home exposing (Model)", "", "", "heading : Model -> String", "heading model =", "    model.title", ""],
+    "Everything.elm": ["module Everything exposing (heading)", "", "import Page.Home exposing (..)", "import Page.Settings", "", "", "heading : Model -> String", "heading model =", "    model.title", ""],
+    "Elsewhere.elm": ["module Elsewhere exposing (heading)", "", "import Page.Home", "import Page.Settings exposing (Model)", "", "", "heading : Model -> String", "heading model =", "    model.title", ""],
+  };
+  for (const [name, lines] of Object.entries(users)) writeFileSync(join(project, "src", name), lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: home, line: 4, character: 6, old_name: "title", newName: "heading" });
+  assert.equal(renamed.isError, false, renamed.text);
+  for (const name of ["Aliased.elm", "Exposed.elm", "Everything.elm"]) assert.match(text(name), /^    model\.heading$/m, name);
+  // Page.Home is imported there, but the Model is the one of Page.Settings
+  assert.match(text("Elsewhere.elm"), /^    model\.title$/m);
   assert.equal(text("Page/Settings.elm"), settings);
 });
 

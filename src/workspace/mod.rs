@@ -10,6 +10,8 @@ use walkdir::WalkDir;
 
 use crate::binder::BoundSymbolKind;
 use crate::document::ElmSymbol;
+use crate::module_header;
+pub use crate::module_header::{ExposingInfo, ImportInfo};
 use crate::parser::ElmParser;
 use crate::type_checker::TypeChecker;
 
@@ -279,19 +281,6 @@ pub struct ElmModule {
     pub symbols: Vec<ElmSymbol>,
     pub imports: Vec<ImportInfo>,
     pub exposing: ExposingInfo,
-}
-
-#[derive(Debug, Clone)]
-pub struct ImportInfo {
-    pub module_name: String,
-    pub alias: Option<String>,
-    pub exposing: ExposingInfo,
-}
-
-#[derive(Debug, Clone)]
-pub enum ExposingInfo {
-    All,
-    Explicit(Vec<String>),
 }
 
 /// Cross-file symbol reference
@@ -647,14 +636,12 @@ impl Workspace {
 
         if let Some(tree) = self.parser.parse(&content) {
             let symbols = self.parser.extract_symbols(&tree, &content);
-            let module_name = self
-                .extract_module_name(&tree, &content)
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Unknown")
-                        .to_string()
-                });
+            let module_name = module_header::module_name(&tree, &content).unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown")
+                    .to_string()
+            });
 
             // Add symbols to external index (not the main symbols index)
             for symbol in &symbols {
@@ -992,20 +979,18 @@ impl Workspace {
         let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
 
         if let Some(tree) = self.parser.parse(&content) {
-            let module_name = self
-                .extract_module_name(&tree, &content)
+            let module_name = module_header::module_name(&tree, &content)
                 .unwrap_or_else(|| self.path_to_module_name(path));
             if self.has_to_wait(path, &module_name) {
                 self.displaced.insert(path.to_path_buf(), module_name);
                 return Ok(());
             }
             let symbols = self.parser.extract_symbols(&tree, &content);
-            let imports = self.extract_imports(&tree, &content);
-            let exposing = self.extract_exposing(&tree, &content);
+            let imports = module_header::imports(&tree, &content);
+            let exposing = module_header::exposing(&tree, &content);
 
             // Index for type checking
-            self.type_checker
-                .index_file(uri.as_str(), &content);
+            self.type_checker.index_file(uri.as_str(), &content);
 
             // Index references from this file
             self.find_references_in_tree(&tree, &content, &uri, &module_name, &imports);
@@ -1176,20 +1161,18 @@ impl Workspace {
 
         // Re-index the file
         if let Some(tree) = self.parser.parse(content) {
-            let module_name = self
-                .extract_module_name(&tree, content)
+            let module_name = module_header::module_name(&tree, content)
                 .unwrap_or_else(|| self.path_to_module_name(&path));
 
             if self.has_to_wait(&path, &module_name) {
                 self.displaced.insert(path, module_name);
             } else {
                 let symbols = self.parser.extract_symbols(&tree, content);
-                let imports = self.extract_imports(&tree, content);
-                let exposing = self.extract_exposing(&tree, content);
+                let imports = module_header::imports(&tree, content);
+                let exposing = module_header::exposing(&tree, content);
 
                 // Re-index for type checking
-                self.type_checker
-                    .index_file(uri.as_str(), content);
+                self.type_checker.index_file(uri.as_str(), content);
 
                 // Re-index references for this file
                 self.find_references_in_tree(&tree, content, uri, &module_name, &imports);
@@ -1256,137 +1239,6 @@ impl Workspace {
         self.update_file(&new_uri, &text);
 
         Ok(())
-    }
-
-    fn extract_module_name(&self, tree: &tree_sitter::Tree, source: &str) -> Option<String> {
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-
-        for child in root.children(&mut cursor) {
-            if child.kind() == "module_declaration" {
-                let mut inner_cursor = child.walk();
-                for inner_child in child.children(&mut inner_cursor) {
-                    if inner_child.kind() == "upper_case_qid" {
-                        return Some(source[inner_child.byte_range()].to_string());
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn extract_imports(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<ImportInfo> {
-        let mut imports = Vec::new();
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-
-        for child in root.children(&mut cursor) {
-            if child.kind() == "import_clause" {
-                let mut module_name = None;
-                let mut alias = None;
-                let mut exposing = ExposingInfo::Explicit(Vec::new());
-
-                let mut inner_cursor = child.walk();
-                for inner_child in child.children(&mut inner_cursor) {
-                    match inner_child.kind() {
-                        "upper_case_qid" => {
-                            module_name = Some(source[inner_child.byte_range()].to_string());
-                        }
-                        "as_clause" => {
-                            let mut as_cursor = inner_child.walk();
-                            for as_child in inner_child.children(&mut as_cursor) {
-                                if as_child.kind() == "upper_case_identifier" {
-                                    alias = Some(source[as_child.byte_range()].to_string());
-                                }
-                            }
-                        }
-                        "exposing_list" => {
-                            exposing = self.parse_exposing_list(inner_child, source);
-                        }
-                        _ => {}
-                    }
-                }
-
-                if let Some(name) = module_name {
-                    imports.push(ImportInfo {
-                        module_name: name,
-                        alias,
-                        exposing,
-                    });
-                }
-            }
-        }
-
-        imports
-    }
-
-    fn extract_exposing(&self, tree: &tree_sitter::Tree, source: &str) -> ExposingInfo {
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-
-        for child in root.children(&mut cursor) {
-            if child.kind() == "module_declaration" {
-                let mut inner_cursor = child.walk();
-                for inner_child in child.children(&mut inner_cursor) {
-                    if inner_child.kind() == "exposing_list" {
-                        return self.parse_exposing_list(inner_child, source);
-                    }
-                }
-            }
-        }
-
-        ExposingInfo::Explicit(Vec::new())
-    }
-
-    fn parse_exposing_list(&self, node: tree_sitter::Node, source: &str) -> ExposingInfo {
-        let mut cursor = node.walk();
-        let mut exposed = Vec::new();
-
-        for child in node.children(&mut cursor) {
-            match child.kind() {
-                "double_dot" => return ExposingInfo::All,
-                "exposed_value" => {
-                    let mut inner_cursor = child.walk();
-                    for inner_child in child.children(&mut inner_cursor) {
-                        if inner_child.kind() == "lower_case_identifier" {
-                            exposed.push(source[inner_child.byte_range()].to_string());
-                        }
-                    }
-                }
-                "exposed_type" => {
-                    // Capture the full exposed type including (..) if present
-                    // e.g., "EventType(..)" should be stored as "EventType(..)"
-                    let mut type_name = String::new();
-                    let mut has_all_constructors = false;
-                    let mut inner_cursor = child.walk();
-                    for inner_child in child.children(&mut inner_cursor) {
-                        match inner_child.kind() {
-                            "upper_case_identifier" => {
-                                type_name = source[inner_child.byte_range()].to_string();
-                            }
-                            "exposed_union_constructors" => {
-                                // Check if it's (..) meaning all constructors
-                                let text = &source[inner_child.byte_range()];
-                                if text.contains("..") {
-                                    has_all_constructors = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if !type_name.is_empty() {
-                        if has_all_constructors {
-                            exposed.push(format!("{}(..)", type_name));
-                        } else {
-                            exposed.push(type_name);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        ExposingInfo::Explicit(exposed)
     }
 
     fn path_to_module_name(&self, path: &Path) -> String {
@@ -1565,7 +1417,10 @@ impl Workspace {
     /// line, as opposed to a name in their exposing lists
     fn is_module_name_in_import(ancestors: &[tree_sitter::Node]) -> bool {
         ancestors.last().is_some_and(|parent| {
-            matches!(parent.kind(), "import_clause" | "as_clause" | "module_declaration")
+            matches!(
+                parent.kind(),
+                "import_clause" | "as_clause" | "module_declaration"
+            )
         })
     }
 
@@ -2945,7 +2800,11 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let src_dir = temp_dir.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
-        fs::write(temp_dir.path().join("elm.json"), r#"{ "source-directories": ["src"] }"#).unwrap();
+        fs::write(
+            temp_dir.path().join("elm.json"),
+            r#"{ "source-directories": ["src"] }"#,
+        )
+        .unwrap();
         fs::write(
             src_dir.join("Utils.elm"),
             "module Utils exposing (greet)\n\n\ngreet : String -> String\ngreet name =\n    \"Hello \" ++ name\n",

@@ -2137,7 +2137,13 @@ impl LanguageServer for ElmLanguageServer {
                     let variant_range = variant.range;
 
                     // Use rename_variant_by_range with the variant's definition range directly
-                    match self.rename_variant_by_range(&uri, &type_name, &old_name, variant_range, &new_name) {
+                    match self.rename_variant_by_range(
+                        &uri,
+                        &type_name,
+                        &old_name,
+                        variant_range,
+                        &new_name,
+                    ) {
                         Ok(Some(edit)) => {
                             // Convert WorkspaceEdit to JSON
                             if let Some(changes) = edit.changes {
@@ -2892,10 +2898,7 @@ impl LanguageServer for ElmLanguageServer {
         }
     }
 
-    async fn formatting(
-        &self,
-        params: DocumentFormattingParams,
-    ) -> Result<Option<Vec<TextEdit>>> {
+    async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
         let uri = &params.text_document.uri;
         tracing::info!("formatting: uri={}", uri);
 
