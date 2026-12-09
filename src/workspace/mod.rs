@@ -1292,6 +1292,9 @@ impl Workspace {
         ancestors: &mut Vec<tree_sitter::Node<'t>>,
     ) {
         match node.kind() {
+            // A name and the module that it is written after, if any: its
+            // parts are no uses of their own, and `Alias.map` is no use of a
+            // `map` that an import exposes
             "value_qid" | "upper_case_qid" => {
                 if !Self::is_module_name_in_import(ancestors) {
                     let text = &source[node.byte_range()];
@@ -1306,9 +1309,10 @@ impl Workspace {
                     };
                     self.record_reference(text, Range { start, end }, kind, uri, imports);
                 }
+                return;
             }
             "lower_case_identifier" | "upper_case_identifier" => {
-                if !Self::is_in_declaration_context(node, ancestors) {
+                if !Self::is_in_declaration_context(ancestors) {
                     let text = &source[node.byte_range()];
                     let kind = Self::classify_reference_kind(node, text, ancestors);
                     let range = Range {
@@ -1434,26 +1438,16 @@ impl Workspace {
         })
     }
 
-    /// True when the identifier `node` declares a name or is part of a module
-    /// name, rather than referring to a symbol. `ancestors` run from the root
-    /// down to its parent.
-    fn is_in_declaration_context(node: tree_sitter::Node, ancestors: &[tree_sitter::Node]) -> bool {
+    /// True when the identifier whose `ancestors` run from the root down to
+    /// its parent declares a name or is part of a module name, rather than
+    /// referring to a symbol
+    fn is_in_declaration_context(ancestors: &[tree_sitter::Node]) -> bool {
         for (depth, parent) in ancestors.iter().enumerate().rev() {
             match parent.kind() {
                 "function_declaration_left"
                 | "type_declaration"
                 | "type_alias_declaration"
                 | "port_annotation" => return true,
-                // In a qualified identifier, the last part is the symbol and
-                // the parts before it name its module. The symbol goes on to
-                // be checked against the nodes above, such as a type declaration.
-                "value_qid" | "upper_case_qid" => {
-                    if let Some(last) = parent.child(parent.child_count().saturating_sub(1)) {
-                        if last.id() != node.id() {
-                            return true;
-                        }
-                    }
-                }
                 // In a module line or an import, the module's name is no
                 // reference, and an item of its exposing list is one
                 "module_declaration" | "import_clause" => {
@@ -2640,14 +2634,51 @@ mod tests {
         let mut workspace = Workspace::new(temp_dir.path().to_path_buf());
         workspace.initialize().unwrap();
 
-        // The two calls on the last line of Main. The name of each is recorded
-        // by its qualified identifier and by the identifier inside it, which
-        // makes four. A second pass over the files used to make eight.
+        // The two calls on the last line of Main, each recorded by its
+        // qualified identifier alone. A second pass over the files used to
+        // make twice as many.
         let calls = workspace.references["Utils.greet"]
             .iter()
             .filter(|r| r.uri.path().ends_with("/Main.elm") && r.range.start.line == 7)
             .count();
-        assert_eq!(calls, 4);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn test_a_qualified_name_is_no_use_of_the_bare_name_that_an_import_exposes() {
+        let (temp_dir, mut workspace) = create_test_workspace();
+        let src = temp_dir.path().join("src");
+        fs::write(
+            src.join("Routine.elm"),
+            "module Routine exposing (..)\n\n\ntype Status\n    = Active\n    | Stopped\n\n\nmap : (Status -> Status) -> Status -> Status\nmap f status =\n    f status\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("Grant.elm"),
+            "module Grant exposing (State(..))\n\n\ntype State\n    = Active\n    | Revoked\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("Main.elm"),
+            "module Main exposing (..)\n\nimport Grant as Identity\nimport Routine exposing (..)\n\n\ngranted : Identity.State -> Bool\ngranted state =\n    state == Identity.Active\n\n\nstarted : Status\nstarted =\n    map identity Active\n\n\ndoubled : List Int -> List Int\ndoubled =\n    List.map (\\n -> n * 2)\n",
+        )
+        .unwrap();
+        workspace.initialize().unwrap();
+        let routine = Url::from_file_path(src.join("Routine.elm")).unwrap();
+        // The lines of Main where `Routine` declares what the name means
+        let lines_in_main = |name: &str, owner: Option<&str>| {
+            let mut lines: Vec<u32> = workspace
+                .find_module_aware_references(name, "Routine", &routine, owner)
+                .into_iter()
+                .filter(|r| r.uri.path().ends_with("/Main.elm"))
+                .map(|r| r.range.start.line)
+                .collect();
+            lines.sort();
+            lines
+        };
+        // Not `Identity.Active` on line 8, nor `List.map` on line 18
+        assert_eq!(lines_in_main("Active", Some("Status")), vec![13]);
+        assert_eq!(lines_in_main("map", None), vec![13]);
     }
 
     #[test]
