@@ -759,6 +759,29 @@ test("a moved function's names of its old module stay unimported where an import
   assert.doesNotMatch(readFileSync(at("Target.elm"), "utf-8"), /^import Loud/m);
 });
 
+test("a function that its old module still calls is not moved into a module that imports the old one", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  const target = "module Target exposing (..)\n\nimport Utils\n\n\nshout : String -> String\nshout =\n    Utils.formatName\n";
+  writeFileSync(at("Target.elm"), target);
+  const utils = readFileSync(at("Utils.elm"), "utf-8");
+  const client = await connect(t, { cwd: project });
+  const move = (line, name) => callTool(client, "elm_move_function", { file_path: at("Utils.elm"), line, function_name: name, target_module: at("Target.elm") });
+
+  // greet still calls helper, and Utils would import it from Target, which imports Utils
+  const refused = await move(16, "helper");
+  assert.equal(refused.isError, true, refused.text);
+  assert.match(refused.text, /^Cannot move function: Utils still calls "helper", and Target imports Utils, directly or through other modules, so importing the function into Utils would close an import cycle\. Move the functions of Utils that call it first, or move it into a module that does not import Utils$/m);
+  assert.equal(readFileSync(at("Utils.elm"), "utf-8"), utils);
+  assert.equal(readFileSync(at("Target.elm"), "utf-8"), target);
+
+  // Nothing in Utils calls greet, which Target can import helper of Utils for
+  const moved = await move(11, "greet");
+  assert.equal(moved.isError, false, moved.text);
+  assert.doesNotMatch(readFileSync(at("Utils.elm"), "utf-8"), /^import Target/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
+});
+
 test("the uses of a variant that starts with a letter outside ASCII are found", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Saison.elm");
@@ -2957,12 +2980,13 @@ for (const [name, alsoAt] of [
     const body = /^formatName name =\n    String\.toUpper name$/m;
 
     // The target under its other name is the target. Written as another file, it was put back
-    // as it had been, with a new import, and the function was in no file.
-    const intoIt = await move("Main.elm", "Main.elm");
+    // as it had been, with a new import, and the function was in no file. Types imports nothing
+    // of Utils, which still calls the function and imports it from there.
+    const intoIt = await move("Types.elm", "Types.elm");
     assert.equal(intoIt.moved.isError, false, intoIt.moved.text);
-    assert.match(intoIt.moved.text, /Updated imports in 0 other file\(s\)/);
-    assert.match(intoIt.after["Main.elm"], body);
-    assert.equal(intoIt.after["Second.elm"], intoIt.after["Main.elm"]);
+    assert.match(intoIt.moved.text, /Updated imports in 1 other file\(s\)/);
+    assert.match(intoIt.after["Types.elm"], body);
+    assert.equal(intoIt.after["Second.elm"], intoIt.after["Types.elm"]);
     assert.doesNotMatch(intoIt.after["Utils.elm"], body);
 
     // A file that imports the function is written once

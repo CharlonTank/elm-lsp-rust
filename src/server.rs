@@ -2972,7 +2972,9 @@ impl LanguageServer for ElmLanguageServer {
                 // declarations starting on those lines rely on, each cut down to what they use
                 // of it, and "own", what they use of the rest of the file. With a target module
                 // it has "cycle" too: whether the file's module reaches that one through its
-                // imports, so that an import of the file's module there would close a cycle.
+                // imports, so that an import of the file's module there would close a cycle,
+                // and "cycle_back": whether that one reaches the file's module, so that an
+                // import of it into the file would close one.
                 let argument = |at: usize| params.arguments.get(at).cloned().unwrap_or_default();
                 let parsed = serde_json::from_value::<String>(argument(0)).and_then(|uri| {
                     let first = serde_json::from_value::<usize>(argument(1))?;
@@ -3008,6 +3010,8 @@ impl LanguageServer for ElmLanguageServer {
                     target.zip(crate::module_header::module_name(&tree, &text))
                 {
                     reply["cycle"] = serde_json::json!(workspace.imports_reach(&module, &target));
+                    reply["cycle_back"] =
+                        serde_json::json!(workspace.imports_reach(&target, &module));
                 }
                 Ok(Some(reply))
             }

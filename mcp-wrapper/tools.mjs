@@ -632,6 +632,7 @@ export const tools = [
       "`import Utils exposing (greet)`, are pointed at the new module. Uses by qualified name, " +
       "through an alias or through `exposing (..)` stay as they were, and so does the target module's own import of the function. " +
       "The target gets the imports that the function relies on, and what it uses of its old module where no import cycle results; the answer names what stays behind. " +
+      "A function that its old module still calls does not move into a module that imports the old one, directly or through other modules: the import back would close a cycle. " +
       "The move also reports success where a name in the function and one in the target shadow each other, which the compiler refuses, " +
       "as moving `f` into a module with `x f = f 0` does. Run elm_diagnostics on the project's entry module afterwards",
     input: {

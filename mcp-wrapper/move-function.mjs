@@ -614,6 +614,14 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   newSourceLines.splice(above, below - above, ...Array(blank).fill(""));
   const remaining = newSourceLines.join("\n");
   const calls = namesBelowImports(remaining, functionName);
+  // The old module imports the function from the new one where it still calls it, which closes a
+  // cycle where the new one reaches the old one through its imports
+  if (calls && used.cycle_back) {
+    throw new ToolError(
+      `Cannot move function: ${sourceModuleName} still calls "${functionName}", and ${targetModuleName} imports ${sourceModuleName}, directly or through other modules, so importing the function into ${sourceModuleName} would close an import cycle. ` +
+        `Move the functions of ${sourceModuleName} that call it first, or move it into a module that does not import ${sourceModuleName}`
+    );
+  }
   // The head is read from the file as it was. With its first function gone, the doc comment of
   // the next one could pass for the module's, and the import would part the two.
   const importing = calls ? withExposed(remaining, targetModuleName, functionName, headOf(sourceLines)) : remaining;
