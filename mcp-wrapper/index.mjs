@@ -45,9 +45,9 @@ const QUERY_SCHEMA = {
 };
 
 const INSTRUCTIONS =
-  "Elm LSP (abs paths, 0-indexed line/UTF-8 byte char; omit line/char on refactoring tools to auto-find). " +
-  "Always use elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, and elm_remove_field directly instead of Read/Grep/Edit: " +
-  "one call updates all Elm files project-wide. Verify with the compiler only; do not edit comments, string literals, or non-Elm files.";
+  "Call elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, or elm_remove_field as your FIRST tool call for any Elm refactoring (do NOT Read, Grep, or run Bash first). " +
+  "Omit line/char to auto-find; one call updates all Elm files project-wide (type-aware record fields, exposing lists, imports, callers, case branches, Debug.todo). " +
+  "Then verify with the compiler only; never edit comments, strings, or non-Elm files. (Abs paths, 0-indexed line/UTF-8 byte char.)";
 
 const INSTRUCTIONS_READ_ONLY =
   "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). " +
@@ -56,7 +56,7 @@ const INSTRUCTIONS_READ_ONLY =
 const DIRECT_TOOLS = [
   {
     name: "elm_rename",
-    description: "Rename Elm type, variant, function, or field project-wide (kind?: variant|type|function|field).",
+    description: "Type-aware project-wide rename for Elm type, variant, function, or record field (kind?: variant|type|function|field).",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,7 +98,6 @@ const DIRECT_TOOLS = [
         variant: { type: "string" },
         args: { type: "string" },
         branches: { type: "array" },
-        dry_run: { type: "boolean" },
       },
       required: ["file", "type", "variant"],
     },
@@ -114,7 +113,6 @@ const DIRECT_TOOLS = [
         name: { type: "string" },
         line: { type: "integer" },
         char: { type: "integer" },
-        dry_run: { type: "boolean" },
       },
       required: ["file", "name"],
     },
@@ -130,7 +128,6 @@ const DIRECT_TOOLS = [
         name: { type: "string" },
         line: { type: "integer" },
         char: { type: "integer" },
-        dry_run: { type: "boolean" },
       },
       required: ["file", "name"],
     },
@@ -487,15 +484,16 @@ function locateSymbol(filePath, line, character, symbol, toolName) {
   const startInLine = (text) => (toolName.includes("variant") && /^\s*type\s/.test(text) ? Math.max(0, text.indexOf("=")) : 0);
   const lineText = lines[line];
   if (lineText !== undefined) {
+    // Calling rename/remove pointing at the module name in `module Foo exposing (Foo)` should find the declaration, not the module name.
+    const modMatch = /^\s*(?:port\s+)?module\s+[\p{L}\d_.]+/u.exec(lineText);
+    if (modMatch && (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))) {
+      return scanFile();
+    }
     if (Number.isInteger(character) && character >= 0) {
       const buf = Buffer.from(lineText, "utf-8");
       if (buf.subarray(character, character + Buffer.byteLength(symbol, "utf-8")).toString("utf-8") === symbol) {
         return { line, character };
       }
-    }
-    // Calling rename/remove with line: 0 and no char on `module Foo exposing (Foo)` should find the declaration, not the module name.
-    if (character === undefined && /^\s*(?:port\s+)?module\s+/.test(lineText)) {
-      return scanFile();
     }
     const found = findSymbolByteOffset(lineText, symbol, startInLine(lineText));
     if (found !== null) return { line, character: found };
@@ -566,14 +564,16 @@ function mapToolArgs(toolName, p) {
       return { old_path: p.old_path ?? p.file ?? p.file_path, new_path: p.new_path ?? p.target ?? p.target_path };
     case "elm_prepare_add_variant":
       return { file_path, type_name: p.type_name ?? p.type, new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name };
-    case "elm_add_variant":
+    case "elm_add_variant": {
+      const branches = Array.isArray(p.branches) && p.branches.length === 0 ? undefined : p.branches;
       return {
         file_path,
         type_name: p.type_name ?? p.type,
         new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name,
         ...(p.variant_args !== undefined || p.args !== undefined ? { variant_args: p.variant_args ?? p.args } : {}),
-        ...(p.branches !== undefined && { branches: p.branches }),
+        ...(branches !== undefined && { branches }),
       };
+    }
     case "elm_prepare_remove_variant":
       return {
         file_path,

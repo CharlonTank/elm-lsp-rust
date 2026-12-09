@@ -2774,18 +2774,25 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   assert.match(renamed.text, /All Elm code references updated/);
   assert.match(readFileSync(utils, "utf-8"), /^assist name =$/m);
 
-  // Direct elm_rename auto-finds type even when line: 0 points at `module Same exposing (Same)`
+  // Direct elm_rename auto-finds type even when line: 0, char: 7 points at `module SameName`
   const same = join(project, "src/SameName.elm");
   writeFileSync(same, 'module SameName exposing (SameName)\n\n-- type SameName = Fake\n\ntype alias SameName =\n    { count : Int }\n');
   const renamedType = await callTool(client, "elm_rename", {
     file: same,
     line: 0,
+    char: 7,
     old_name: "SameName",
     new_name: "SameNameNew",
     kind: "type",
   });
   assert.equal(renamedType.isError, false, renamedType.text);
   assert.match(readFileSync(same, "utf-8"), /^type alias SameNameNew =$/m);
+
+  // Direct elm_add_variant treats empty branches: [] as default Debug.todo branches
+  const statusFile = join(project, "src/TestRemoveVariant.elm");
+  const added = await callTool(client, "elm_add_variant", { file: statusFile, type: "Status", variant: "Archived", branches: [] });
+  assert.equal(added.isError, false, added.text);
+  assert.match(readFileSync(statusFile, "utf-8"), /Archived/);
 
   // Direct elm_rename reports ambiguity cleanly when a name declares both a type and a variant
   const ambig = join(project, "src/Ambig.elm");
@@ -2799,7 +2806,6 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   assert.match(readFileSync(ambig, "utf-8"), /^type Crate = Box Int$/m);
 
   // Direct elm_remove_variant and elm_move_function auto-find without line/char
-  const statusFile = join(project, "src/TestRemoveVariant.elm");
   const removed = await callTool(client, "elm_remove_variant", { file: statusFile, name: "Active" });
   assert.equal(removed.isError, false, removed.text);
   assert.match(removed.text, /All Elm files updated/);
