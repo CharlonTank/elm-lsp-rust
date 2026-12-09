@@ -403,6 +403,7 @@ function findDeclarations(rawText, symbol, toolName) {
     toolName === "elm_prepare_remove_field" ||
     (toolName === "elm_rename" && !isUpper);
 
+  const typeNameRe = new RegExp(`^\\s*(${esc})(?![\\p{L}\\d_])`, "u");
   const typeRe = new RegExp(`^type\\s+(?:alias\\s+)?(${esc})(?![\\p{L}\\d_])`, "u");
   const variantRe = new RegExp(`[=|]\\s*(${esc})(?![\\p{L}\\d_])`, "gu");
   const funcRe = new RegExp(`^(${esc})(?=\\s*[:=]|\\s+\\S)`, "u");
@@ -415,13 +416,22 @@ function findDeclarations(rawText, symbol, toolName) {
   for (let i = 0; i < stripped.length; i++) {
     const s = stripped[i];
     if (/^\S/.test(s)) {
-      const aliasMatch = /^type\s+alias\s+([\p{L}\d_]+)/u.exec(s);
-      const customMatch = !aliasMatch ? /^type\s+([\p{L}\d_]+)/u.exec(s) : null;
+      const aliasMatch = /^type\s+alias(?:\s+([\p{L}\d_]+))?(?![\p{L}\d_])/u.exec(s);
+      const customMatch = !aliasMatch ? /^type(?:\s+([\p{L}\d_]+))?(?![\p{L}\d_])/u.exec(s) : null;
       block = aliasMatch
-        ? { kind: "alias", name: aliasMatch[1] }
+        ? { kind: "alias", name: aliasMatch[1] || null }
         : customMatch
-          ? { kind: "custom", name: customMatch[1] }
+          ? { kind: "custom", name: customMatch[1] || null }
           : null;
+    } else if (block && block.name === null && /\S/.test(s)) {
+      const nameMatch = /^\s*([\p{L}\d_]+)/u.exec(s);
+      if (nameMatch) {
+        block.name = nameMatch[1];
+        if (wantType && typeNameRe.test(s)) {
+          const idx = s.indexOf(symbol);
+          hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "type", label: `type ${symbol}` });
+        }
+      }
     }
 
     if (wantType) {
@@ -472,8 +482,10 @@ function locateSymbol(filePath, line, character, symbol, toolName) {
     const hits = findDeclarations(rawText, symbol, toolName);
     if (hits.length === 1) return { line: hits[0].line, character: hits[0].character };
     if (hits.length > 1) {
-      const choices = hits.map((h) => `line ${h.line} char ${h.character} (${h.label})`).join(", ");
-      throw new ToolError(`Multiple declarations of '${symbol}' in ${filePath}: ${choices}. Pass line (and char or kind) to disambiguate.`);
+      const choices = hits.map((h) => `line=${h.line} char=${h.character} (${h.label})`).join(", ");
+      throw new ToolError(
+        `Multiple declarations of '${symbol}' in ${filePath} (0-indexed): ${choices}. Pass exact 0-indexed line (and char or kind) to disambiguate.`
+      );
     }
     throw new ToolError(`Could not find declaration of '${symbol}' in ${filePath}. Pass line (0-indexed) explicitly.`);
   };
@@ -485,8 +497,12 @@ function locateSymbol(filePath, line, character, symbol, toolName) {
   const lineText = lines[line];
   if (lineText !== undefined) {
     // Calling rename/remove pointing at the module name in `module Foo exposing (Foo)` should find the declaration, not the module name.
-    const modMatch = /^\s*(?:port\s+)?module\s+[\p{L}\d_.]+/u.exec(lineText);
-    if (modMatch && (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))) {
+    const modMatch = /^\s*(?:port\s+)?module\s+([\p{L}\d_.]+)/u.exec(lineText);
+    if (
+      modMatch &&
+      modMatch[1].split(".").at(-1) === symbol &&
+      (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))
+    ) {
       return scanFile();
     }
     if (Number.isInteger(character) && character >= 0) {

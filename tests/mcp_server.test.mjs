@@ -2805,6 +2805,13 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   assert.equal(disambig.isError, false, disambig.text);
   assert.match(readFileSync(ambig, "utf-8"), /^type Crate = Box Int$/m);
 
+  // Direct elm_remove_variant handles multi-line `type\n    Name` declarations
+  const multiline = join(project, "src/MultilineType.elm");
+  writeFileSync(multiline, "module MultilineType exposing (Kind(..))\n\ntype\n    Kind\n    = Alpha\n    | Beta\n");
+  const removedMulti = await callTool(client, "elm_remove_variant", { file: multiline, name: "Alpha" });
+  assert.equal(removedMulti.isError, false, removedMulti.text);
+  assert.doesNotMatch(readFileSync(multiline, "utf-8"), /Alpha/);
+
   // Direct elm_remove_variant and elm_move_function auto-find without line/char
   const removed = await callTool(client, "elm_remove_variant", { file: statusFile, name: "Active" });
   assert.equal(removed.isError, false, removed.text);
