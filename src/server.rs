@@ -452,6 +452,7 @@ impl ElmLanguageServer {
                         name,
                         &symbol.module_name,
                         &symbol.definition_uri,
+                        None,
                     );
                     for r in refs {
                         // Skip Evergreen files - they are migration snapshots
@@ -522,9 +523,15 @@ impl ElmLanguageServer {
 
     /// Rename a variant using its definition range directly
     /// Variants are not indexed as top-level symbols, so we need this specialized function
+    /// Rename the variant `variant_name` of the custom type `type_name`
+    /// declared in `uri`. A use of a variant of that name that another module
+    /// declares stays as it is: in a file that does not import the declaring
+    /// module, or imports it without exposing the variant, the bare name is
+    /// another variant.
     fn rename_variant_by_range(
         &self,
         uri: &Url,
+        type_name: &str,
         variant_name: &str,
         variant_definition_range: Range,
         new_name: &str,
@@ -559,7 +566,16 @@ impl ElmLanguageServer {
         // Get all references from workspace
         if let Ok(ws) = self.workspace.read() {
             if let Some(workspace) = ws.as_ref() {
-                let refs = workspace.find_references(variant_name, None);
+                let refs = match workspace.declared_module_name(uri) {
+                    Some(module_name) => workspace.find_module_aware_references(
+                        variant_name,
+                        module_name,
+                        uri,
+                        Some(type_name),
+                    ),
+                    // A file the index does not hold has no module to tell its uses by
+                    None => workspace.find_references(variant_name, None),
+                };
                 for r in refs {
                     // Skip Evergreen files
                     if r.uri.path().contains("/Evergreen/") {
@@ -1373,7 +1389,7 @@ impl LanguageServer for ElmLanguageServer {
             }
         }
         // Check if this is a variant rename
-        if let Some((_type_name, variant_info, _, _, _)) =
+        if let Some((type_name, variant_info, _, _, _)) =
             self.get_variant_at_position(uri, position)
         {
             // Validate that variant name starts with uppercase
@@ -1390,6 +1406,7 @@ impl LanguageServer for ElmLanguageServer {
             tracing::info!("Renaming variant {} to {}", variant_info.name, new_name);
             return self.rename_variant_by_range(
                 uri,
+                &type_name,
                 &variant_info.name,
                 variant_info.range,
                 &new_name,
@@ -2120,7 +2137,7 @@ impl LanguageServer for ElmLanguageServer {
                     let variant_range = variant.range;
 
                     // Use rename_variant_by_range with the variant's definition range directly
-                    match self.rename_variant_by_range(&uri, &old_name, variant_range, &new_name) {
+                    match self.rename_variant_by_range(&uri, &type_name, &old_name, variant_range, &new_name) {
                         Ok(Some(edit)) => {
                             // Convert WorkspaceEdit to JSON
                             if let Some(changes) = edit.changes {

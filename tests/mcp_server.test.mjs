@@ -1298,7 +1298,7 @@ function pagesOf(t) {
   return { project, home: at("Page/Home.elm"), text, settings: text("Page/Settings.elm"), shell: text("Shell.elm") };
 }
 
-test.todo("a renamed variant leaves the variant of that name in another module alone", async (t) => {
+test("a renamed variant leaves the variant of that name in another module alone", async (t) => {
   const { project, home, text, settings, shell } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
@@ -1307,6 +1307,27 @@ test.todo("a renamed variant leaves the variant of that name in another module a
   assert.match(text("Page/Home.elm"), /^        Idle ->$/m);
   assert.equal(text("Page/Settings.elm"), settings);
   assert.equal(text("Shell.elm"), shell.replace("Page.Home.NoOp", "Page.Home.Idle"));
+});
+
+test("a renamed variant follows its type through an exposing list, exposing (..) and an alias", async (t) => {
+  const { project, home, text, settings } = pagesOf(t);
+  const users = {
+    "Exposed.elm": ["module Exposed exposing (isIdle)", "", "import Page.Home exposing (Msg(..))", "", "", "isIdle : Msg -> Bool", "isIdle msg =", "    msg == NoOp", ""],
+    "Everything.elm": ["module Everything exposing (idle)", "", "import Page.Home exposing (..)", "", "", "idle : Msg", "idle =", "    NoOp", ""],
+    "Aliased.elm": ["module Aliased exposing (idle)", "", "import Page.Home as Home", "", "", "idle : Home.Msg", "idle =", "    Home.NoOp", ""],
+    "Elsewhere.elm": ["module Elsewhere exposing (idle)", "", "import Page.Home", "import Page.Settings exposing (Msg(..))", "", "", "idle : Msg", "idle =", "    NoOp", ""],
+  };
+  for (const [name, lines] of Object.entries(users)) writeFileSync(join(project, "src", name), lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_variant", { file_path: home, line: 10, character: 6, old_name: "NoOp", newName: "Idle" });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.match(text("Exposed.elm"), /^    msg == Idle$/m);
+  assert.match(text("Everything.elm"), /^    Idle$/m);
+  assert.match(text("Aliased.elm"), /^    Home\.Idle$/m);
+  // Page.Home is imported there, but the bare NoOp is the one of Page.Settings
+  assert.match(text("Elsewhere.elm"), /^    NoOp$/m);
+  assert.equal(text("Page/Settings.elm"), settings);
 });
 
 test.todo("a variant added to a type is no branch by its bare name in a case over another type", async (t) => {
