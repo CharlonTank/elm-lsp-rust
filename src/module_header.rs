@@ -20,6 +20,14 @@ pub enum ExposingInfo {
 }
 
 impl ExposingInfo {
+    /// Whether the value `name` is in the list
+    pub fn exposes_value(&self, name: &str) -> bool {
+        match self {
+            ExposingInfo::All => true,
+            ExposingInfo::Explicit(names) => names.iter().any(|n| n == name),
+        }
+    }
+
     /// Whether the type `name` is in the list, with its variants or without
     pub fn exposes_type(&self, name: &str) -> bool {
         match self {

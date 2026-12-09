@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
@@ -13,6 +13,8 @@ use crate::inference::{infer_file, InferenceResult, InferenceScope, TypeModules}
 use crate::module_header::{self, ExposingInfo};
 use crate::parser::parse_elm;
 use crate::types::Type;
+
+mod expression_types;
 
 /// Result of finding a definition
 #[derive(Debug, Clone)]
@@ -39,6 +41,31 @@ pub struct FieldDefinition {
 pub struct TargetTypeAlias {
     pub name: String,
     pub module: String,
+}
+
+/// The two kinds of type that a module declares
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TypeKind {
+    /// `type alias Size = …`
+    Alias,
+    /// `type Shape = …`, with its variants
+    Custom,
+}
+
+impl TypeKind {
+    fn keyword(self) -> &'static str {
+        match self {
+            TypeKind::Alias => "type alias",
+            TypeKind::Custom => "type",
+        }
+    }
+
+    fn declaration(self) -> &'static str {
+        match self {
+            TypeKind::Alias => "type_alias_declaration",
+            TypeKind::Custom => "type_declaration",
+        }
+    }
 }
 
 /// What the type checker keeps of one file: its source. The parse tree, the
@@ -75,12 +102,13 @@ impl IndexedFile {
             .as_ref()
     }
 
-    /// Whether the file declares a type alias called `name`. The text is
-    /// looked at first, so that only a file that may declare it is parsed.
-    fn declares_type_alias(&self, name: &str) -> bool {
+    /// The declaration of the type called `name` of that kind in the file.
+    /// The text is looked at first, so that only a file that may declare it
+    /// is parsed.
+    fn type_declaration(&self, kind: TypeKind, name: &str) -> Option<Node<'_>> {
         let may_declare = self
             .source
-            .match_indices("type alias")
+            .match_indices(kind.keyword())
             .any(|(at, keyword)| {
                 let rest = self.source[at + keyword.len()..].trim_start();
                 rest.strip_prefix(name).is_some_and(|after| {
@@ -88,20 +116,57 @@ impl IndexedFile {
                 })
             });
         if !may_declare {
-            return false;
+            return None;
         }
-        let Some(tree) = self.tree() else {
-            return false;
-        };
-        let root = tree.root_node();
+        let root = self.tree()?.root_node();
         let mut cursor = root.walk();
-        let declares = root.children(&mut cursor).any(|child| {
-            child.kind() == "type_alias_declaration"
+        let declaration = root.children(&mut cursor).find(|child| {
+            child.kind() == kind.declaration()
                 && child
                     .child_by_field_name("name")
                     .is_some_and(|n| &self.source[n.byte_range()] == name)
         });
-        declares
+        declaration
+    }
+
+    /// Whether the text may declare a variant called `name`, written after
+    /// `=` or `|`. Only a file that may is parsed.
+    fn may_declare_variant(&self, name: &str) -> bool {
+        self.source.match_indices(name).any(|(at, _)| {
+            let before = self.source[..at].trim_end();
+            let after = &self.source[at + name.len()..];
+            (before.ends_with('=') || before.ends_with('|'))
+                && !after.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    }
+
+    /// The custom types of the file that have a variant called `name`
+    fn custom_types_with_variant(&self, name: &str) -> Vec<String> {
+        let Some(tree) = self.tree() else {
+            return Vec::new();
+        };
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let owners = root
+            .children(&mut cursor)
+            .filter(|child| child.kind() == TypeKind::Custom.declaration())
+            .filter(|declaration| {
+                let mut cursor = declaration.walk();
+                let has = declaration
+                    .children_by_field_name("unionVariant", &mut cursor)
+                    .any(|variant| {
+                        variant
+                            .child_by_field_name("name")
+                            .is_some_and(|variant_name| {
+                                &self.source[variant_name.byte_range()] == name
+                            })
+                    });
+                has
+            })
+            .filter_map(|declaration| declaration.child_by_field_name("name"))
+            .map(|type_name| self.source[type_name.byte_range()].to_string())
+            .collect();
+        owners
     }
 
     fn type_modules(&self) -> Option<&TypeModules> {
@@ -121,18 +186,120 @@ impl IndexedFile {
 pub struct TypeChecker {
     /// The indexed files by URI
     files: HashMap<String, IndexedFile>,
+    /// What the project declares under a name, worked out the first time a
+    /// question needs it, until a file changes. A field rename asks for the
+    /// same few names at each of its uses.
+    declared: Mutex<HashMap<Lookup, Vec<(String, String)>>>,
+}
+
+/// A name that the project may declare, as `TypeChecker::declared` keeps it
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Lookup {
+    /// A type of that kind: the module and the file of each
+    Type(TypeKind, String),
+    /// A variant: the module and the custom type of each
+    Variant(String),
+    /// A module: its name and its file
+    Module(String),
 }
 
 impl TypeChecker {
     pub fn new() -> Self {
         Self {
             files: HashMap::new(),
+            declared: Mutex::new(HashMap::new()),
         }
     }
 
     /// Index a file for type checking
     pub fn index_file(&mut self, uri: &str, source: &str) {
         self.files.insert(uri.to_string(), IndexedFile::new(source));
+        self.forget_declarers();
+    }
+
+    /// What `declared` keeps no longer holds once a file changes
+    fn forget_declarers(&mut self) {
+        self.declared
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// What the project declares under the name of `lookup`
+    fn declared(&self, lookup: Lookup) -> Vec<(String, String)> {
+        let lock = || {
+            self.declared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(found) = lock().get(&lookup) {
+            return found.clone();
+        }
+        let module_of = |uri: &str, file: &IndexedFile| self.get_module_name(uri, &file.source);
+        let found: Vec<(String, String)> = match &lookup {
+            Lookup::Type(kind, name) => self
+                .files
+                .iter()
+                .filter(|(_, file)| file.type_declaration(*kind, name).is_some())
+                .map(|(uri, file)| (module_of(uri, file), uri.clone()))
+                .collect(),
+            Lookup::Variant(name) => self
+                .files
+                .iter()
+                .filter(|(_, file)| file.may_declare_variant(name))
+                .flat_map(|(uri, file)| {
+                    let module = module_of(uri, file);
+                    file.custom_types_with_variant(name)
+                        .into_iter()
+                        .map(move |owner| (module.clone(), owner))
+                })
+                .collect(),
+            Lookup::Module(name) => self
+                .files
+                .iter()
+                .filter(|(_, file)| file.source.contains(name.as_str()))
+                .map(|(uri, file)| (module_of(uri, file), uri.clone()))
+                .filter(|(module, _)| module == name)
+                .collect(),
+        };
+        lock().insert(lookup, found.clone());
+        found
+    }
+
+    /// The module and the file of each type called `name` of that kind
+    fn declarers(&self, kind: TypeKind, name: &str) -> Vec<(String, String)> {
+        self.declared(Lookup::Type(kind, name.to_string()))
+    }
+
+    /// The module and the custom type of each variant called `name`
+    fn variant_owners(&self, name: &str) -> Vec<(String, String)> {
+        self.declared(Lookup::Variant(name.to_string()))
+    }
+
+    /// The file of the module called `name`, where one file alone is
+    fn file_of_module(&self, name: &str) -> Option<&str> {
+        match self.declared(Lookup::Module(name.to_string())).as_slice() {
+            [(_, uri)] => self.files.get_key_value(uri).map(|(uri, _)| uri.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The file and the declaration of the type called `name` of that kind
+    /// in `module`. Where `module` is not known, of the one module that
+    /// declares such a type.
+    fn declared_in(&self, module: &str, name: &str, kind: TypeKind) -> Option<(&str, Node<'_>)> {
+        let declarers = self.declarers(kind, name);
+        let uri = match declarers.as_slice() {
+            [(_, only)] if module.is_empty() => only,
+            _ => {
+                &declarers
+                    .iter()
+                    .find(|(declaring, _)| declaring == module)?
+                    .1
+            }
+        };
+        let (uri, file) = self.files.get_key_value(uri)?;
+        Some((uri.as_str(), file.type_declaration(kind, name)?))
     }
 
     /// Get the type of an expression at a given node
@@ -259,8 +426,25 @@ impl TypeChecker {
             "field_type" => {
                 // This is the definition itself
                 // Find the enclosing type alias
-                let type_alias_opt = self.find_enclosing_type_alias(parent);
-                let type_alias = type_alias_opt?;
+                let Some(type_alias) = self.find_enclosing_type_alias(parent) else {
+                    // A field of an extensible record that an annotation writes
+                    let record = parent.parent()?;
+                    let mut cursor = record.walk();
+                    let children: Vec<Node> = record.children(&mut cursor).collect();
+                    if !children
+                        .iter()
+                        .any(|c| c.kind() == "record_base_identifier")
+                    {
+                        return None;
+                    }
+                    let fields: Vec<String> = children
+                        .iter()
+                        .filter(|c| c.kind() == "field_type")
+                        .filter_map(|c| c.child_by_field_name("name"))
+                        .map(|name| source[name.byte_range()].to_string())
+                        .collect();
+                    return self.field_of_extensible(&fields, field_name);
+                };
                 let alias_name = self.get_type_alias_name(&type_alias, source)?;
                 let module_name = self.get_module_name(uri, source);
 
@@ -283,6 +467,12 @@ impl TypeChecker {
             "field_access_expr" => {
                 // Get the target's type
                 let target = parent.child_by_field_name("target")?;
+                if let Some(decided) = self
+                    .type_of_expression(uri, target, source)
+                    .and_then(|ty| self.field_of_type(uri, &ty, field_name))
+                {
+                    return decided;
+                }
                 let target_text = target.utf8_text(source.as_bytes()).unwrap_or("?");
                 let target_type = self.infer_type_of_node(uri, target, source);
 
@@ -396,6 +586,12 @@ impl TypeChecker {
                         .children(&mut record_expr.walk())
                         .find(|c| c.kind() == "record_base_identifier");
                     if let Some(base) = base_opt {
+                        if let Some(decided) = self
+                            .type_of_expression(uri, base, source)
+                            .and_then(|ty| self.field_of_type(uri, &ty, field_name))
+                        {
+                            return decided;
+                        }
                         let base_text = base.utf8_text(source.as_bytes()).unwrap_or("?");
                         let base_type = self.infer_type_of_node(uri, base, source);
                         tracing::debug!(
@@ -552,6 +748,12 @@ impl TypeChecker {
                 None
             }
             "record_pattern" => {
+                if let Some(decided) = self
+                    .type_of_pattern(uri, parent, source)
+                    .and_then(|ty| self.field_of_type(uri, &ty, field_name))
+                {
+                    return decided;
+                }
                 // Try to get the type being matched
                 let pattern_type = self.get_type(uri, parent.id());
                 if let Some(ref pattern_type) = pattern_type {
@@ -1498,8 +1700,12 @@ impl TypeChecker {
                 if r.fields.contains_key(field_name) {
                     // Try to find the alias
                     if let Some(alias) = &r.alias {
-                        let module =
-                            self.module_of_alias(_current_uri, &alias.module, &alias.name)?;
+                        let module = self.module_of_type(
+                            _current_uri,
+                            &alias.module,
+                            &alias.name,
+                            TypeKind::Alias,
+                        )?;
                         return self.find_field_in_type_alias(&module, &alias.name, field_name);
                     }
                 }
@@ -1547,28 +1753,34 @@ impl TypeChecker {
             Type::Union(u) => {
                 // This might be a type alias - try to resolve it
                 // Type aliases like "Person" are stored as Union types
-                let module = self.module_of_alias(_current_uri, &u.module, &u.name)?;
+                let module =
+                    self.module_of_type(_current_uri, &u.module, &u.name, TypeKind::Alias)?;
                 self.find_field_in_type_alias(&module, &u.name, field_name)
             }
             _ => None,
         }
     }
 
-    /// The module that declares the type alias `name` named in the file at
-    /// `uri`, where inference worked out `module` from that file alone. When
-    /// it could not, as for a type that came through `exposing (..)`: the one
-    /// module that declares such an alias, or else the one of those that the
-    /// file imports with `exposing (..)`. None where that leaves more than one,
-    /// rather than whichever comes first.
-    fn module_of_alias(&self, uri: &str, module: &str, name: &str) -> Option<String> {
+    /// The module that declares the type `name` of that kind named in the
+    /// file at `uri`, where inference worked out `module` from that file
+    /// alone. When it could not, as for a type that came through `exposing
+    /// (..)`: the one module that declares such a type, or else the one of
+    /// those that the file imports with `exposing (..)`. None where that
+    /// leaves more than one, rather than whichever comes first.
+    fn module_of_type(
+        &self,
+        uri: &str,
+        module: &str,
+        name: &str,
+        kind: TypeKind,
+    ) -> Option<String> {
         if !module.is_empty() {
             return Some(module.to_string());
         }
         let declaring: Vec<String> = self
-            .files
-            .iter()
-            .filter(|(_, file)| file.declares_type_alias(name))
-            .map(|(uri, file)| self.get_module_name(uri, &file.source))
+            .declarers(kind, name)
+            .into_iter()
+            .map(|(module, _)| module)
             .collect();
         if let [only] = declaring.as_slice() {
             return Some(only.clone());
@@ -1584,51 +1796,22 @@ impl TypeChecker {
         }
     }
 
-    /// Find a field definition in a type alias by name
+    /// The field `field_name` of the type alias `type_name` of `module`
     fn find_field_in_type_alias(
         &self,
         module: &str,
         type_name: &str,
         field_name: &str,
     ) -> Option<FieldDefinition> {
-        // Search through all indexed files
-        for (uri, file) in &self.files {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-
-            // Check if this is the right module
-            let file_module = self.get_module_name(uri, source);
-            if !module.is_empty() && file_module != module {
-                continue;
-            }
-
-            // Find the type alias
-            let mut cursor = tree.root_node().walk();
-            for child in tree.root_node().children(&mut cursor) {
-                if child.kind() == "type_alias_declaration" {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        let name = match name_node.utf8_text(source.as_bytes()) {
-                            Ok(n) => n,
-                            Err(_) => continue,
-                        };
-                        if name == type_name {
-                            // Found the type alias, now find the field
-                            if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                                return self.find_field_in_record_type(
-                                    type_expr,
-                                    field_name,
-                                    uri,
-                                    source,
-                                    type_name,
-                                    child.id(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        let (uri, declaration) = self.declared_in(module, type_name, TypeKind::Alias)?;
+        self.find_field_in_record_type(
+            declaration.child_by_field_name("typeExpression")?,
+            field_name,
+            uri,
+            &self.files.get(uri)?.source,
+            type_name,
+            declaration.id(),
+        )
     }
 
     /// Find a field in a record type expression
@@ -1914,6 +2097,7 @@ impl TypeChecker {
     /// Clear cached data for a file
     pub fn invalidate_file(&mut self, uri: &str) {
         self.files.remove(uri);
+        self.forget_declarers();
     }
 
     /// Get all field usages for a given field name
@@ -2326,7 +2510,8 @@ mod tests {
             "module Both exposing (..)\n\nimport A exposing (..)\nimport B exposing (..)\n",
         );
 
-        let module_of = |uri: &str, name: &str| checker.module_of_alias(uri, "", name);
+        let module_of =
+            |uri: &str, name: &str| checker.module_of_type(uri, "", name, TypeKind::Alias);
         assert_eq!(
             module_of("file:///OneOfThem.elm", "Model").as_deref(),
             Some("A")
@@ -2340,7 +2525,7 @@ mod tests {
         // What inference worked out stands
         assert_eq!(
             checker
-                .module_of_alias("file:///Both.elm", "B", "Model")
+                .module_of_type("file:///Both.elm", "B", "Model", TypeKind::Alias)
                 .as_deref(),
             Some("B")
         );
@@ -2349,14 +2534,13 @@ mod tests {
     #[test]
     fn test_a_file_is_parsed_only_when_its_text_may_declare_the_alias() {
         let file = IndexedFile::new("module M exposing (..)\n\ntype alias ModelPart =\n    { a : Int }\n\n-- type alias Model\n");
-        assert!(!file.declares_type_alias("Mod"));
-        assert!(
-            !file.declares_type_alias("Model"),
-            "a comment declares nothing"
-        );
-        assert!(file.declares_type_alias("ModelPart"));
+        let declares =
+            |file: &IndexedFile, name: &str| file.type_declaration(TypeKind::Alias, name).is_some();
+        assert!(!declares(&file, "Mod"));
+        assert!(!declares(&file, "Model"), "a comment declares nothing");
+        assert!(declares(&file, "ModelPart"));
         let unrelated = IndexedFile::new("module N exposing (..)\n\nx = 1\n");
-        assert!(!unrelated.declares_type_alias("Model"));
+        assert!(!declares(&unrelated, "Model"));
         assert!(
             unrelated.tree.get().is_none(),
             "a file that cannot declare it is not parsed"

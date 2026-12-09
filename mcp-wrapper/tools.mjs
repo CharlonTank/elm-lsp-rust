@@ -565,7 +565,9 @@ export const tools = [
     name: "elm_rename_field",
     title: "Rename field",
     readOnly: false,
-    description: "Rename a record field across the entire project (type-aware). Fails if position is not on a field.",
+    description:
+      "Rename a record field across the entire project (type-aware), with the variable that a record pattern such as `{ width }` binds. " +
+      "Fails if position is not on a field, if the record has a field of the new name, or if a pattern's variable would take a name already in use where it is bound.",
     input: {
       file_path: elmFile(),
       line: wholeNumber("Line number of the field (0-indexed)"),
@@ -910,7 +912,7 @@ export const tools = [
     readOnly: true,
     description:
       "Check if a field can be removed from a type alias. Returns field info, usage count, and other fields for reference. " +
-      "Field accesses will be replaced with Debug.todo, record patterns will have the field removed or become _ if it's the only field.",
+      "Field accesses and the uses of a record pattern's variable will be replaced with Debug.todo, record patterns will have the field removed or become _ if it's the only field.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
       ...position("field name"),
@@ -940,6 +942,7 @@ export const tools = [
       summary += `- Field accesses (.field): ${result.fieldAccessCount || 0} (will be replaced with Debug.todo)\n`;
       summary += `- Field accessors (.field as function): ${result.fieldAccessorCount || 0} (will be replaced with Debug.todo)\n`;
       summary += `- Record patterns ({ field }): ${result.recordPatternCount || 0} (will be removed from pattern)\n`;
+      summary += `- Uses of a record pattern's variable: ${result.patternVariableCount || 0} (will be replaced with Debug.todo)\n`;
       summary += `- Record literals ({ field = value }): ${result.recordLiteralCount || 0} (will be removed)\n`;
       summary += `- Record updates ({ x | field = value }): ${result.recordUpdateCount || 0} (will be removed)\n`;
       summary += `- **Total:** ${result.totalUsages || 0}\n`;
@@ -956,8 +959,8 @@ export const tools = [
     title: "Remove field",
     readOnly: false,
     description:
-      "Remove a field from a type alias. Field accesses are replaced with Debug.todo, record patterns have the field removed " +
-      "(or become _ if it's the only field), and record literals/updates have the field removed.",
+      "Remove a field from a type alias. Field accesses and the uses of a record pattern's variable are replaced with Debug.todo, " +
+      "record patterns have the field removed (or become _ if it's the only field), and record literals/updates have the field removed.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
       ...position("field name"),

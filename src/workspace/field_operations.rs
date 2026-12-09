@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use tower_lsp::lsp_types::*;
 
 use crate::binder::BoundSymbolKind;
+use crate::pattern_scope::{name_taken, pattern_scope, variable_uses};
 use crate::type_checker::{FieldDefinition, TargetTypeAlias};
 
 use super::{FieldInfo, FieldUsage, FieldUsageType, RemoveFieldResult, SymbolReference, Workspace};
@@ -39,9 +40,14 @@ impl Workspace {
                 Err(_) => continue,
             };
 
-            // Classify the usage type
+            // A use of the variable that a record pattern binds is told apart by
+            // the reference itself, as a use is anywhere a value goes
             let (usage_type, full_range, replacement_text) =
-                self.classify_field_usage(&content, r.range.start, field_name);
+                if r.kind == Some(BoundSymbolKind::FunctionParameter) {
+                    (FieldUsageType::PatternVariable, Some(r.range), None)
+                } else {
+                    self.classify_field_usage(&content, r.range.start, field_name)
+                };
 
             // Get context line
             let context = content
@@ -98,21 +104,22 @@ impl Workspace {
             }
         };
 
-        // Walk up to find the context
-        let mut current = Some(node);
-        while let Some(n) = current {
+        // The name of the field, then what writes it: its record type, a field
+        // of a record, a lower pattern of a record pattern, an access or an
+        // accessor. Nothing further away, which holds the name otherwise.
+        for n in std::iter::successors(Some(node), |n| n.parent()).take(3) {
             match n.kind() {
                 "field_type" => {
                     // Field in type definition: { name : String }
-                    let range = self.get_field_definition_range(&n, content);
-                    return (FieldUsageType::Definition, Some(range), None);
+                    let (range, replacement) = self.get_field_definition_range(&n, content);
+                    return (FieldUsageType::Definition, Some(range), replacement);
                 }
                 "field" => {
                     // Could be record literal or record update
                     if let Some(parent) = n.parent() {
                         if parent.kind() == "record_expr" {
                             // Check if it's a record update
-                            if self.is_record_update(&parent, content) {
+                            if self.is_record_update(&parent) {
                                 let (range, replacement) =
                                     self.get_record_update_field_range(&parent, &n, content);
                                 return (FieldUsageType::RecordUpdate, Some(range), replacement);
@@ -159,22 +166,39 @@ impl Workspace {
                 }
                 _ => {}
             }
-            current = n.parent();
         }
 
         // Default to field access if we can't determine
         (FieldUsageType::FieldAccess, None, None)
     }
 
-    /// Check if a record_expr is a record update (has a | in it)
-    fn is_record_update(&self, node: &tree_sitter::Node, content: &str) -> bool {
-        let text = &content[node.byte_range()];
-        text.contains('|')
+    /// Whether a record_expr updates a record, `{ record | … }`
+    fn is_record_update(&self, node: &tree_sitter::Node) -> bool {
+        node.child_by_field_name("baseRecord").is_some()
     }
 
-    /// The stretch to remove for a field of a record type, with a comma
-    fn get_field_definition_range(&self, field_node: &tree_sitter::Node, content: &str) -> Range {
-        separated_item_range(*field_node, content).unwrap_or_else(|| node_range(*field_node))
+    /// The stretch to remove for a field of a record type, with a comma. The
+    /// only field of an extensible record, `{ a | field : T }`, takes the
+    /// record along and leaves `a` in its place.
+    fn get_field_definition_range(
+        &self,
+        field_node: &tree_sitter::Node,
+        content: &str,
+    ) -> (Range, Option<String>) {
+        if let Some(range) = separated_item_range(*field_node, content) {
+            return (range, None);
+        }
+        let base = field_node.parent().and_then(|record| {
+            let mut cursor = record.walk();
+            let base = record
+                .children(&mut cursor)
+                .find(|child| child.kind() == "record_base_identifier");
+            base.map(|base| (record, content[base.byte_range()].to_string()))
+        });
+        match base {
+            Some((record, base)) => (node_range(record), Some(base)),
+            None => (node_range(*field_node), None),
+        }
     }
 
     /// The stretch to remove for a field of a record or of an update, with a comma
@@ -254,70 +278,41 @@ impl Workspace {
         Some((type_alias_name, field_name, all_fields, usages))
     }
 
-    /// Find the type alias name, field name, and all fields at a position
+    /// The type alias, the field and the fields of its record, where `node`
+    /// is the name of a field of a type alias
     fn find_field_at_position(
         &self,
         node: tree_sitter::Node,
         content: &str,
     ) -> Option<(String, String, Vec<String>)> {
-        // Walk up to find field_type and type_alias_declaration
-        let mut current = Some(node);
-        let mut field_name = None;
-
-        while let Some(n) = current {
-            if n.kind() == "lower_case_identifier" && field_name.is_none() {
-                field_name = Some(content[n.byte_range()].to_string());
-            }
-
-            if n.kind() == "type_alias_declaration" {
-                // Found the type alias
-                let type_name = n
-                    .child_by_field_name("name")
-                    .map(|name_node| content[name_node.byte_range()].to_string())?;
-
-                // Find all fields in this type
-                let mut all_fields = Vec::new();
-                let mut cursor = n.walk();
-                Self::collect_fields_in_type(&mut cursor, content, &mut all_fields);
-
-                return Some((type_name, field_name?, all_fields));
-            }
-
-            current = n.parent();
+        let field = std::iter::successors(Some(node), |node| node.parent())
+            .find(|node| node.kind() == "field_type")?;
+        let name = field.child_by_field_name("name")?;
+        if !name.byte_range().contains(&node.start_byte()) {
+            return None;
         }
-
-        None
+        let alias = std::iter::successors(Some(field), |node| node.parent())
+            .find(|node| node.kind() == "type_alias_declaration")?;
+        let alias_name = alias.child_by_field_name("name")?;
+        Some((
+            content[alias_name.byte_range()].to_string(),
+            content[name.byte_range()].to_string(),
+            fields_beside(field, content),
+        ))
     }
 
-    /// Collect all field names in a type alias
-    fn collect_fields_in_type(
-        cursor: &mut tree_sitter::TreeCursor,
-        content: &str,
-        fields: &mut Vec<String>,
-    ) {
-        loop {
-            let node = cursor.node();
-            if node.kind() == "field_type" {
-                // Get the field name (first lower_case_identifier child)
-                for i in 0..node.child_count() {
-                    if let Some(child) = node.child(i) {
-                        if child.kind() == "lower_case_identifier" {
-                            fields.push(content[child.byte_range()].to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if cursor.goto_first_child() {
-                Self::collect_fields_in_type(cursor, content, fields);
-                cursor.goto_parent();
-            }
-
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
+    /// The fields of the record that the field `definition` belongs to
+    pub fn record_fields(&self, definition: &FieldDefinition) -> Vec<String> {
+        let (Some(tree), Some(source)) = (
+            self.type_checker.get_tree(&definition.uri),
+            self.type_checker.get_source(&definition.uri),
+        ) else {
+            return Vec::new();
+        };
+        Self::find_node_by_id(tree.root_node(), definition.node_id)
+            .and_then(|name| name.parent())
+            .map(|field| fields_beside(field, source))
+            .unwrap_or_default()
     }
 
     /// Remove a field from a type alias and update all usages
@@ -341,9 +336,12 @@ impl Workspace {
         // Count usages by type for the message
         let mut replaced_accesses = 0;
         let mut replaced_accessors = 0;
+        let mut replaced_variables = 0;
         let mut removed_patterns = 0;
         let mut removed_literals = 0;
         let mut removed_updates = 0;
+        // What takes the place of a value that the field gave
+        let todo = format!("(Debug.todo \"FIXME: Field Removal: {}\")", field_name);
 
         for usage in usages {
             let usage_uri =
@@ -359,14 +357,17 @@ impl Workspace {
                         }
                     }
                     FieldUsageType::FieldAccess => {
-                        // Replace with Debug.todo
                         replaced_accesses += 1;
                         TextEdit {
                             range,
-                            new_text: format!(
-                                "(Debug.todo \"FIXME: Field Removal: {}\")",
-                                field_name
-                            ),
+                            new_text: todo.clone(),
+                        }
+                    }
+                    FieldUsageType::PatternVariable => {
+                        replaced_variables += 1;
+                        TextEdit {
+                            range,
+                            new_text: todo.clone(),
                         }
                     }
                     FieldUsageType::FieldAccessor => {
@@ -435,6 +436,12 @@ impl Workspace {
                 parts.push(format!(
                     "removed from {} record pattern(s)",
                     removed_patterns
+                ));
+            }
+            if replaced_variables > 0 {
+                parts.push(format!(
+                    "replaced {} use(s) of a record pattern's variable with Debug.todo",
+                    replaced_variables
                 ));
             }
             if removed_literals > 0 {
@@ -618,35 +625,19 @@ impl Workspace {
                                 type_context: definition.type_alias_name.clone(),
                             });
 
-                            // For record pattern fields, also find all variable usages
-                            // of this name within the enclosing function scope.
-                            // BUT ONLY if there are no OTHER bindings for the same name
-                            // (case patterns, let bindings, lambda params, etc.)
-                            if is_record_pattern {
-                                if let Some(scope_node) = Self::find_enclosing_scope(node) {
-                                    // Check if the scope has other bindings that would shadow this variable
-                                    let has_other_bindings = Self::scope_has_other_bindings(
-                                        scope_node,
-                                        content,
-                                        field_name,
-                                        node.id(),
-                                    );
-
-                                    if !has_other_bindings {
-                                        let var_usages = self.find_variable_usages_in_scope(
-                                            scope_node, content, field_name,
-                                            node, // Exclude the pattern field itself
-                                        );
-                                        for (var_range, _) in var_usages {
-                                            references.push(SymbolReference {
-                                                uri: file_uri.clone(),
-                                                range: var_range,
-                                                is_definition: false,
-                                                kind: Some(BoundSymbolKind::FunctionParameter), // Treated as local variable
-                                                type_context: definition.type_alias_name.clone(),
-                                            });
-                                        }
-                                    }
+                            // A record pattern binds a variable of the field's name: its uses
+                            // go with the field
+                            if let Some(scope) =
+                                is_record_pattern.then(|| pattern_scope(node)).flatten()
+                            {
+                                for variable in variable_uses(scope, field_name, content) {
+                                    references.push(SymbolReference {
+                                        uri: file_uri.clone(),
+                                        range: node_range(variable),
+                                        is_definition: false,
+                                        kind: Some(BoundSymbolKind::FunctionParameter),
+                                        type_context: definition.type_alias_name.clone(),
+                                    });
                                 }
                             }
                         } else {
@@ -663,6 +654,47 @@ impl Workspace {
 
         Self::deduplicate_references(&mut references);
         references
+    }
+
+    /// The record patterns among `references` that could not bind a
+    /// variable called `new_name`, as the name is taken where they bind it,
+    /// each as its file and line
+    pub fn record_patterns_taking(
+        &self,
+        references: &[SymbolReference],
+        new_name: &str,
+    ) -> Vec<String> {
+        references
+            .iter()
+            .filter(|reference| reference.kind == Some(BoundSymbolKind::RecordPatternField))
+            .filter(|reference| {
+                let uri = reference.uri.as_str();
+                let (Some(tree), Some(source)) = (
+                    self.type_checker.get_tree(uri),
+                    self.type_checker.get_source(uri),
+                ) else {
+                    return false;
+                };
+                let start = reference.range.start;
+                let point = tree_sitter::Point::new(start.line as usize, start.character as usize);
+                let field = tree
+                    .root_node()
+                    .descendant_for_point_range(point, point)
+                    .and_then(|node| {
+                        std::iter::successors(Some(node), |node| node.parent())
+                            .find(|node| node.kind() == "lower_pattern")
+                    });
+                field.is_some_and(|field| name_taken(field, new_name, source))
+            })
+            .map(|reference| {
+                let path = reference
+                    .uri
+                    .to_file_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| reference.uri.to_string());
+                format!("{}:{}", path, reference.range.start.line + 1)
+            })
+            .collect()
     }
 
     /// Find all field usages in a tree that match the given field name
@@ -736,6 +768,21 @@ impl Workspace {
             self.walk_for_field_usages(child, source, field_name, usages);
         }
     }
+}
+
+/// The names of the fields of the record type that `field` is a field of
+fn fields_beside(field: tree_sitter::Node, content: &str) -> Vec<String> {
+    let Some(record) = field.parent() else {
+        return Vec::new();
+    };
+    let mut cursor = record.walk();
+    let fields = record
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "field_type")
+        .filter_map(|child| child.child_by_field_name("name"))
+        .map(|name| content[name.byte_range()].to_string())
+        .collect();
+    fields
 }
 
 /// The range of a node, its columns counted in bytes

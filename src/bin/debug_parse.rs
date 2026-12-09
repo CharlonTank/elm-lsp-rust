@@ -5,7 +5,11 @@ fn elm_language() -> Language {
 }
 
 fn main() {
-    let source = r#"module Test exposing (main, greet)
+    // The file given as argument, or else a sample module
+    let file = std::env::args().nth(1).map(|path| {
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("Cannot read {}: {}", path, e))
+    });
+    let sample = r#"module Test exposing (main, greet)
 
 import Html exposing (Html, text)
 
@@ -30,6 +34,7 @@ main : Html msg
 main =
     text (greet "World")
 "#;
+    let source = file.as_deref().unwrap_or(sample);
 
     let mut parser = Parser::new();
     parser
