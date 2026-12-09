@@ -232,6 +232,10 @@ pub struct TypeChecker {
     /// The files of each module of the project, by its name, read the first
     /// time a question looks for a module, until a file changes
     modules: Mutex<Option<Arc<ModuleFiles>>>,
+    /// The type that each alias declaration writes, with its type
+    /// variables, read the first time a question needs it, until a file
+    /// changes
+    aliases: Mutex<DeclaredAliases>,
     /// The modules of the project's packages, by name, read the first time
     /// a question needs one of their annotations
     packages: HashMap<String, PackageModule>,
@@ -249,6 +253,29 @@ type Declarers = HashMap<(TypeKind, String), Vec<(String, String)>>;
 
 /// The files of each module, by its name
 type ModuleFiles = HashMap<String, Vec<String>>;
+
+/// The alias declarations of each file, by their declarations
+type DeclaredAliases = HashMap<String, HashMap<usize, Arc<DeclaredAlias>>>;
+
+/// The type that an alias declaration writes, and its type variables
+struct DeclaredAlias {
+    body: Arc<Type>,
+    parameters: Vec<String>,
+}
+
+/// What `mutex` keeps, also where a thread panicked while it held it
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What `mutex` keeps, to change without locking it, as its owner can
+fn kept<T>(mutex: &mut Mutex<T>) -> &mut T {
+    mutex
+        .get_mut()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// A module of one of the project's packages: its file, which is read only
 /// for the types of its values
@@ -277,6 +304,7 @@ impl TypeChecker {
             declared: Mutex::new(HashMap::new()),
             records: Mutex::new(None),
             modules: Mutex::new(None),
+            aliases: Mutex::new(HashMap::new()),
             packages: HashMap::new(),
             package_files: HashMap::new(),
             answers: Mutex::new(HashMap::new()),
@@ -322,36 +350,20 @@ impl TypeChecker {
         self.forget_declarers();
     }
 
-    /// What `declared`, `records` and `answers` keep no longer holds once a
-    /// file changes
+    /// What the caches of the questions keep no longer holds once a file
+    /// changes
     fn forget_declarers(&mut self) {
-        self.answers
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.declared
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        *self
-            .records
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self
-            .modules
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        kept(&mut self.answers).clear();
+        kept(&mut self.declared).clear();
+        *kept(&mut self.records) = None;
+        *kept(&mut self.modules) = None;
+        kept(&mut self.aliases).clear();
     }
 
     /// The module and the file of each type called `name` of that kind
     fn declarers(&self, kind: TypeKind, name: &str) -> Vec<(String, String)> {
-        let lock = || {
-            self.declared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        };
         let lookup = (kind, name.to_string());
-        if let Some(found) = lock().get(&lookup) {
+        if let Some(found) = lock(&self.declared).get(&lookup) {
             return found.clone();
         }
         let found: Vec<(String, String)> = self
@@ -360,7 +372,7 @@ impl TypeChecker {
             .filter(|(_, file)| file.type_declaration(kind, name).is_some())
             .map(|(uri, file)| (self.get_module_name(uri, &file.source), uri.clone()))
             .collect();
-        lock().insert(lookup, found.clone());
+        lock(&self.declared).insert(lookup, found.clone());
         found
     }
 
@@ -379,10 +391,7 @@ impl TypeChecker {
     /// until a file changes. A file that imports many modules looks for each
     /// of them.
     fn module_files(&self) -> Arc<ModuleFiles> {
-        let mut kept = self
-            .modules
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kept = lock(&self.modules);
         kept.get_or_insert_with(|| {
             let mut index = ModuleFiles::new();
             for (uri, file) in &self.files {

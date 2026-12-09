@@ -313,19 +313,23 @@ impl<'a> InferenceScope<'a> {
         }
     }
 
+    /// Give the alias `alias_type` to the record written out that `node`
+    /// gives as its value: `node` itself, or what its parentheses, the `in`
+    /// of its `let`, the branches of its `case` or of its `if` give. Not to
+    /// the records written within those, which are of their own types.
     fn propagate_alias_to_record_recursive(
         &mut self,
         node: Node,
         alias_type: &crate::types::UnionType,
     ) {
-        if node.kind() == "record_expr" {
-            // Check if this is a record literal (no base identifier)
-            let has_base = node
-                .children(&mut node.walk())
-                .any(|c| c.kind() == "record_base_identifier");
-
-            if !has_base {
-                // This is a record construction - annotate it with the alias
+        match node.kind() {
+            "record_expr" => {
+                let has_base = node
+                    .children(&mut node.walk())
+                    .any(|c| c.kind() == "record_base_identifier");
+                if has_base {
+                    return;
+                }
                 if let Some(Type::Record(mut record_type)) =
                     self.expression_types.get(&node.id()).cloned()
                 {
@@ -336,19 +340,41 @@ impl<'a> InferenceScope<'a> {
                     });
                     self.expression_types
                         .insert(node.id(), Type::Record(record_type));
-                    tracing::debug!(
-                        "propagate_alias_to_record: annotated record at node {} with alias {}",
-                        node.id(),
-                        alias_type.name
-                    );
                 }
             }
-        }
-
-        // Recurse into children
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.propagate_alias_to_record_recursive(child, alias_type);
+            "parenthesized_expr" => {
+                if let Some(inner) = node.named_child(0) {
+                    self.propagate_alias_to_record_recursive(inner, alias_type);
+                }
+            }
+            "let_in_expr" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.propagate_alias_to_record_recursive(body, alias_type);
+                }
+            }
+            "case_of_expr" => {
+                let mut cursor = node.walk();
+                let branches: Vec<Node> =
+                    node.children_by_field_name("branch", &mut cursor).collect();
+                for branch in branches {
+                    if let Some(value) = branch.child_by_field_name("expr") {
+                        self.propagate_alias_to_record_recursive(value, alias_type);
+                    }
+                }
+            }
+            "if_else_expr" => {
+                // A condition, then its value, and the value of the last `else`
+                let mut cursor = node.walk();
+                let parts: Vec<Node> = node
+                    .children_by_field_name("exprList", &mut cursor)
+                    .collect();
+                for (position, part) in parts.iter().enumerate() {
+                    if position % 2 == 1 || position + 1 == parts.len() {
+                        self.propagate_alias_to_record_recursive(*part, alias_type);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

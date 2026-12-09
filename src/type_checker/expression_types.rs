@@ -12,9 +12,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tree_sitter::Node;
 
-use super::{FieldDefinition, IndexedFile, TargetTypeAlias, TypeChecker, TypeKind};
+use super::{
+    lock, DeclaredAlias, FieldDefinition, IndexedFile, TargetTypeAlias, TypeChecker, TypeKind,
+};
 use crate::inference::InferenceScope;
 use crate::module_header::{self, ExposingInfo};
 use crate::pattern_scope::{self, binding_pattern, binds, declared_name, parameters};
@@ -127,11 +130,7 @@ impl TypeChecker {
         answer: impl FnOnce() -> Option<Type>,
     ) -> Option<Type> {
         let key = (question, expression.id());
-        let answers = || {
-            self.answers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        };
+        let answers = || lock(&self.answers);
         if let Some(known) = answers().get(uri).and_then(|known| known.get(&key)) {
             match known.within {
                 None => return known.found.clone(),
@@ -357,18 +356,110 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
+        let (operands, operators) = self.operated(uri, expression, source, steps)?;
+        self.type_of_operated(uri, &operands, &operators, source, steps)
+    }
+
+    /// The operands of the operators of `expression`, and the operators,
+    /// one fewer
+    fn operated<'t>(
+        &self,
+        uri: &str,
+        expression: Node<'t>,
+        source: &str,
+        steps: usize,
+    ) -> Option<(Vec<Node<'t>>, Vec<Infix>)> {
         let mut cursor = expression.walk();
         let parts: Vec<Node> = expression
             .children_by_field_name("part", &mut cursor)
             .collect();
-        let operands: Vec<Node> = parts.iter().step_by(2).copied().collect();
+        let operands = parts.iter().step_by(2).copied().collect();
         let operators = parts
             .iter()
             .skip(1)
             .step_by(2)
             .map(|operator| self.infix(uri, &source[operator.byte_range()], steps))
             .collect::<Option<Vec<Infix>>>()?;
-        self.type_of_operated(uri, &operands, &operators, source, steps)
+        Some((operands, operators))
+    }
+
+    /// Where the operator applied last is among `operators`: of the lowest
+    /// precedence, the last one of those that group to the left, the first
+    /// one of the others
+    fn applied_last(operators: &[Infix]) -> Option<usize> {
+        let lowest = operators.iter().map(|infix| infix.precedence).min()?;
+        let mut at_lowest = (0..operators.len()).filter(|&at| operators[at].precedence == lowest);
+        if operators
+            .iter()
+            .any(|infix| infix.precedence == lowest && infix.left)
+        {
+            at_lowest.next_back()
+        } else {
+            at_lowest.next()
+        }
+    }
+
+    /// The type that the operand `place` of the operators of `expression` is
+    /// asked for: what the operator that takes it takes on its side, as
+    /// what the other side is tells, or else what the operator is asked to
+    /// give. `entry :: entries` asks for an entry of the type of the list.
+    fn expected_operand(
+        &self,
+        uri: &str,
+        expression: Node,
+        place: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let (operands, operators) = self.operated(uri, expression, source, steps)?;
+        let mut index = operands.iter().position(|operand| *operand == place)?;
+        let (mut operands, mut operators) = (operands.as_slice(), operators.as_slice());
+        // What the operands that are left are asked to give, together:
+        // first what the place of the expression asks, read only where the
+        // other side of the operator leaves the type open, then what the
+        // operator takes on their side
+        let mut asked: Option<Option<Type>> = None;
+        while !operators.is_empty() {
+            let at = Self::applied_last(operators)?;
+            let (params, given) = unfold(&instantiated(&operators[at].function));
+            let [left, right] = params.as_slice() else {
+                return None;
+            };
+            let mut values = HashMap::new();
+            let on_left = index <= at;
+            let (side, other) = if on_left {
+                let other = self.type_of_operated(
+                    uri,
+                    &operands[at + 1..],
+                    &operators[at + 1..],
+                    source,
+                    steps,
+                );
+                operands = &operands[..=at];
+                operators = &operators[..at];
+                (left, other.map(|other| (right, other)))
+            } else {
+                let other =
+                    self.type_of_operated(uri, &operands[..=at], &operators[..at], source, steps);
+                operands = &operands[at + 1..];
+                operators = &operators[at + 1..];
+                index -= at + 1;
+                (right, other.map(|other| (left, other)))
+            };
+            if let Some((param, other)) = other {
+                bind(param, &other, &mut values);
+            }
+            if has_variables(&resolved(side, &values)) {
+                let whole = asked.get_or_insert_with(|| {
+                    self.expected_type_within(uri, expression, source, steps)
+                });
+                if let Some(whole) = whole {
+                    bind(&given, whole, &mut values);
+                }
+            }
+            asked = Some(Some(resolved(side, &values)));
+        }
+        asked.flatten()
     }
 
     /// The type of `operands` joined by `operators`, one fewer
@@ -383,18 +474,7 @@ impl TypeChecker {
         if operators.is_empty() {
             return self.type_of_expression_within(uri, *operands.first()?, source, steps);
         }
-        // The operator applied last: of the lowest precedence, the last one of
-        // those that group to the left, the first one of the others
-        let lowest = operators.iter().map(|infix| infix.precedence).min()?;
-        let mut at_lowest = (0..operators.len()).filter(|&at| operators[at].precedence == lowest);
-        let at = if operators
-            .iter()
-            .any(|infix| infix.precedence == lowest && infix.left)
-        {
-            at_lowest.next_back()?
-        } else {
-            at_lowest.next()?
-        };
+        let at = Self::applied_last(operators)?;
         // The operands only where what the operator gives hangs on them: `==`
         // gives a `Bool`, and `"a" ++ b` a `String`
         let function = &operators[at].function;
@@ -606,12 +686,15 @@ impl TypeChecker {
                     }
                     taken += 1;
                 }
-                if taken <= params.len() {
+                // What the call is asked to give, only where the arguments
+                // leave the parameter open, as it asks the place of the call
+                let param = params.get(position)?;
+                if taken <= params.len() && has_variables(&resolved(param, &values)) {
                     if let Some(asked) = self.expected_type_within(uri, context, source, steps) {
                         bind(&folded(&params[taken..], &ret), &asked, &mut values);
                     }
                 }
-                Some(resolved(params.get(position)?, &values))
+                Some(resolved(param, &values))
             }
             "bin_op_expr" => {
                 // A function of a pipeline takes what comes before it
@@ -620,16 +703,18 @@ impl TypeChecker {
                 }
                 // A function of a composition takes what the one before it
                 // gives, and the first one what the composition is asked to take
-                let functions = Self::chain(context, source, ">>", "<<")?;
-                let position = functions.iter().position(|function| *function == place)?;
-                let asked = self.expected_type_within(uri, context, source, steps)?;
-                let (asked_params, _) = unfold(&asked);
-                let input = functions[..position]
-                    .iter()
-                    .try_fold(asked_params.first()?.clone(), |value, function| {
-                        self.applied(uri, *function, value, source, steps)
-                    })?;
-                Some(Type::function(vec![input], Type::fresh_var()))
+                if let Some(functions) = Self::chain(context, source, ">>", "<<") {
+                    let position = functions.iter().position(|function| *function == place)?;
+                    let asked = self.expected_type_within(uri, context, source, steps)?;
+                    let (asked_params, _) = unfold(&asked);
+                    let input = functions[..position]
+                        .iter()
+                        .try_fold(asked_params.first()?.clone(), |value, function| {
+                            self.applied(uri, *function, value, source, steps)
+                        })?;
+                    return Some(Type::function(vec![input], Type::fresh_var()));
+                }
+                self.expected_operand(uri, context, place, source, steps)
             }
             // The value of a field: that field of the record asked for, or
             // of the record that an update updates
@@ -641,7 +726,9 @@ impl TypeChecker {
                     return self.field_type(uri, &record, &source[name.byte_range()]);
                 }
                 let asked = self.expected_type_within(uri, record_expr, source, steps)?;
-                let asked = self.record_of(uri, &asked)?;
+                let Type::Record(asked) = &*self.record_of(uri, &asked)? else {
+                    return None;
+                };
                 let wanted = asked.fields.get(&source[name.byte_range()])?;
                 if !has_variables(wanted) {
                     return Some(wanted.clone());
@@ -711,11 +798,13 @@ impl TypeChecker {
                 Some(folded(params.get(taken..)?, &ret))
             }
             "value_declaration" if context.child_by_field_name("body") == Some(place) => {
-                let annotated = self.annotated_type(uri, annotation_of(context)?)?;
                 let taken = context
                     .child_by_field_name("functionDeclarationLeft")
                     .map_or(0, |left| parameters(left).len());
-                let (params, ret) = unfold(&annotated);
+                let Some(annotation) = annotation_of(context) else {
+                    return self.result_asked_by_uses(uri, context, taken, source, steps);
+                };
+                let (params, ret) = unfold(&self.annotated_type(uri, annotation)?);
                 Some(folded(params.get(taken..)?, &ret))
             }
             _ => None,
@@ -770,14 +859,14 @@ impl TypeChecker {
                     .declaration_of(uri, named, TypeKind::Custom)
                     .map(|_| None);
             };
-            match body {
+            match &*body {
                 Type::Record(record) if record.fields.contains_key(field) => {
                     let module =
                         self.module_of_type(uri, &named.module, &named.name, TypeKind::Alias)?;
                     return Some(self.find_field_in_type_alias(&module, &named.name, field));
                 }
                 Type::Record(record) => return record.base_type.is_none().then_some(None),
-                Type::Union(_) => current = body,
+                Type::Union(_) => current = (*body).clone(),
                 _ => return Some(None),
             }
         }
@@ -1356,6 +1445,48 @@ impl TypeChecker {
         Some(here.chain(elsewhere).collect())
     }
 
+    /// What the uses of the function that `declaration` declares, without an
+    /// annotation, ask of what it gives once it has its `taken` parameters,
+    /// where they all ask one type
+    fn result_asked_by_uses(
+        &self,
+        uri: &str,
+        declaration: Node,
+        taken: usize,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let mut found: Option<Type> = None;
+        for (at, function) in self.uses_of_function(uri, declaration, source)? {
+            let at_source = &self.file(at)?.source;
+            let call = function.parent().filter(|call| {
+                call.kind() == "function_call_expr"
+                    && call.child_by_field_name("target") == Some(function)
+            });
+            let (place, given) = match call {
+                Some(call) => {
+                    let mut cursor = call.walk();
+                    (
+                        call,
+                        call.children_by_field_name("arg", &mut cursor).count(),
+                    )
+                }
+                None => (function, 0),
+            };
+            let asked = self.expected_type_within(at, place, at_source, steps)?;
+            let (params, ret) = unfold(&asked);
+            let asked = folded(params.get(taken.checked_sub(given)?..)?, &ret);
+            if matches!(asked, Type::Var(_)) {
+                return None;
+            }
+            found = Some(match found {
+                None => asked,
+                Some(earlier) => unified(&earlier, &asked)?,
+            });
+        }
+        found
+    }
+
     /// The type that a use of a function gives its parameter `index`: the
     /// argument of a call, or else what the place of the function, or of the
     /// call that gives it fewer arguments, asks of it
@@ -1558,8 +1689,9 @@ impl TypeChecker {
             })
             // The core's, where the sources of the packages are not there
             .or_else(|| match name {
-                "Just" | "Nothing" => Some(core_union("Maybe", &["a"])),
-                "Ok" | "Err" => Some(core_union("Result", &["error", "value"])),
+                "Just" | "Nothing" => Some(core_union("Maybe", "Maybe", &["a"])),
+                "Ok" | "Err" => Some(core_union("Result", "Result", &["error", "value"])),
+                "True" | "False" => Some(core_union("Basics", "Bool", &[])),
                 _ => None,
             })
     }
@@ -1591,16 +1723,19 @@ impl TypeChecker {
     /// The type of `field` in a record of type `record`, through the record
     /// aliases that it names
     fn field_type(&self, uri: &str, record: &Type, field: &str) -> Option<Type> {
-        self.record_of(uri, record)?.fields.get(field).cloned()
+        match &*self.record_of(uri, record)? {
+            Type::Record(record) => record.fields.get(field).cloned(),
+            _ => None,
+        }
     }
 
     /// The record that the type `ty` is, through the aliases that name it
-    fn record_of(&self, uri: &str, ty: &Type) -> Option<RecordType> {
-        let mut ty = ty.clone();
+    fn record_of(&self, uri: &str, ty: &Type) -> Option<Arc<Type>> {
+        let mut ty = Arc::new(ty.clone());
         for _ in 0..ALIAS_DEPTH {
-            match ty {
-                Type::Record(record) => return Some(record),
-                Type::Union(alias) => ty = self.alias_body(uri, &alias)?,
+            match &*ty {
+                Type::Record(_) => return Some(ty),
+                Type::Union(alias) => ty = self.alias_body(uri, alias)?,
                 _ => return None,
             }
         }
@@ -1608,20 +1743,44 @@ impl TypeChecker {
     }
 
     /// The type that the alias `alias` stands for, with its arguments in
-    /// place of its type variables
-    fn alias_body(&self, uri: &str, alias: &UnionType) -> Option<Type> {
+    /// place of its type variables. The body that its declaration writes is
+    /// read once: an alias of translations can have thousands of fields,
+    /// and each of their uses asks for it.
+    fn alias_body(&self, uri: &str, alias: &UnionType) -> Option<Arc<Type>> {
         let (declaring, declaration) = self.declaration_of(uri, alias, TypeKind::Alias)?;
-        let body = self.parse_type(
-            declaring,
-            declaration.child_by_field_name("typeExpression")?,
-        )?;
-        let source = &self.file(declaring)?.source;
-        let parameters = type_parameters(declaration, "typeVariable", source);
-        let values = parameters
-            .into_iter()
+        let known = lock(&self.aliases)
+            .get(declaring)
+            .and_then(|declared| declared.get(&declaration.id()))
+            .cloned();
+        let declared = match known {
+            Some(declared) => declared,
+            None => {
+                let body = self.parse_type(
+                    declaring,
+                    declaration.child_by_field_name("typeExpression")?,
+                )?;
+                let source = &self.file(declaring)?.source;
+                let declared = Arc::new(DeclaredAlias {
+                    body: Arc::new(body),
+                    parameters: type_parameters(declaration, "typeVariable", source),
+                });
+                lock(&self.aliases)
+                    .entry(declaring.to_string())
+                    .or_default()
+                    .insert(declaration.id(), declared.clone());
+                declared
+            }
+        };
+        if declared.parameters.is_empty() {
+            return Some(declared.body.clone());
+        }
+        let values = declared
+            .parameters
+            .iter()
+            .cloned()
             .zip(alias.params.iter().cloned())
             .collect();
-        Some(substitute(&body, &values))
+        Some(Arc::new(substitute(&declared.body, &values)))
     }
 
     /// The file and the declaration of the type that `ty` names
@@ -1925,11 +2084,11 @@ fn declared_variants(module: &str, file: &IndexedFile) -> HashMap<String, UnionT
     variants
 }
 
-/// The custom type `name` of the core's module of that name, which every
-/// module imports
-fn core_union(name: &str, parameters: &[&str]) -> UnionType {
+/// The custom type `name` of the core's module `module`, which every module
+/// imports
+fn core_union(module: &str, name: &str, parameters: &[&str]) -> UnionType {
     UnionType {
-        module: name.to_string(),
+        module: module.to_string(),
         name: name.to_string(),
         params: parameters
             .iter()
@@ -2282,7 +2441,7 @@ pong record =
     }
 
     /// Modules of packages, as their sources declare them
-    const PACKAGES: [(&str, &str); 4] = [
+    const PACKAGES: [(&str, &str); 5] = [
         (
             "Basics",
             "module Basics exposing ((++), (==), (|>), apR, append, eq)\n\n\ninfix left  0 (|>) = apR\ninfix non   4 (==) = eq\ninfix right 5 (++) = append\n\n\napR : a -> (a -> b) -> b\napR x f =\n    f x\n\n\neq : a -> a -> Bool\neq a b =\n    True\n\n\nappend : appendable -> appendable -> appendable\nappend a b =\n    a\n",
@@ -2299,7 +2458,27 @@ pong record =
             "Tuple",
             "module Tuple exposing (pair)\n\n\npair : a -> b -> ( a, b )\npair a b =\n    ( a, b )\n",
         ),
+        (
+            "List",
+            "module List exposing ((::), cons)\n\n\ninfix right 5 (::) = cons\n\n\ncons : a -> List a -> List a\ncons x xs =\n    xs\n",
+        ),
     ];
+
+    /// The fake packages, written to a directory of the test `test`, which
+    /// the test removes
+    fn packages(test: &str) -> (std::path::PathBuf, HashMap<String, std::path::PathBuf>) {
+        let directory = std::env::temp_dir().join(format!("elm-lsp-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let modules = PACKAGES
+            .iter()
+            .map(|(module, source)| {
+                let path = directory.join(format!("{module}.elm"));
+                std::fs::write(&path, source).unwrap();
+                (module.to_string(), path)
+            })
+            .collect();
+        (directory, modules)
+    }
 
     const PIPES: &str = r#"module Pipes exposing (..)
 
@@ -2600,6 +2779,115 @@ tallest sizes default =
 "#;
 
     #[test]
+    fn test_the_variants_of_the_core_have_their_types_without_its_sources() {
+        let source = "module Flags exposing (..)\n\n\nflags =\n    [ False, True ]\n";
+        let mut checker = TypeChecker::new();
+        checker.index_file("file:///Flags.elm", source);
+        let owner = |variant: &str| {
+            checker
+                .owner_of_variant("file:///Flags.elm", None, variant)
+                .map(|union| format!("{}.{} {}", union.module, union.name, union.params.len()))
+        };
+        assert_eq!(owner("False"), Some("Basics.Bool 0".to_string()));
+        assert_eq!(owner("True"), Some("Basics.Bool 0".to_string()));
+        assert_eq!(owner("Nothing"), Some("Maybe.Maybe 1".to_string()));
+        assert_eq!(owner("Err"), Some("Result.Result 2".to_string()));
+    }
+
+    #[test]
+    fn test_a_record_within_what_a_function_gives_is_of_the_type_its_place_asks() {
+        const LOG: &str = r#"module Log exposing (..)
+
+
+type alias Entry =
+    { kind : String
+    , at : Int
+    }
+
+
+type alias Note =
+    { kind : String
+    , at : Int
+    }
+
+
+type alias Journal =
+    { kind : Int
+    , entries : List Entry
+    }
+
+
+logged : String -> Journal -> Journal
+logged kind journal =
+    { journal | entries = { kind = kind, at = 0 } :: journal.entries }
+
+
+started : String -> Journal
+started kind =
+    if String.isEmpty kind then
+        ({ kind = 0, entries = [] })
+
+    else
+        { kind = 1, entries = [ { kind = kind, at = 1 } ] }
+
+
+appended : String -> Journal -> List Entry
+appended kind journal =
+    journal.entries ++ [ { kind = kind, at = 2 } ]
+
+
+noted : String -> List Entry
+noted kind =
+    let
+        make at =
+            { kind = kind, at = at }
+    in
+    [ make 3 ]
+"#;
+        let (directory, modules) = packages("results");
+        let mut checker = TypeChecker::new();
+        checker.index_file("file:///Log.elm", LOG);
+        checker.know_packages(&modules);
+        let alias_of = |written: &str| {
+            let at = LOG.find(written).unwrap() + 2;
+            let tree = checker.get_tree("file:///Log.elm").unwrap();
+            let name = tree.root_node().descendant_for_byte_range(at, at).unwrap();
+            checker
+                .find_field_definition("file:///Log.elm", name, LOG)
+                .and_then(|definition| definition.type_alias_name)
+        };
+        let journal = Some("Journal".to_string());
+        assert_eq!(alias_of("{ kind = 0"), journal, "what a branch gives");
+        assert_eq!(
+            alias_of("{ kind = 1"),
+            journal,
+            "what the last branch gives"
+        );
+        let entry = Some("Entry".to_string());
+        assert_eq!(
+            alias_of("{ kind = kind, at = 0"),
+            entry,
+            "a record within an update that the function gives, that `::` puts before entries"
+        );
+        assert_ne!(
+            alias_of("{ kind = kind, at = 1"),
+            journal,
+            "a record within a record that the function gives"
+        );
+        assert_eq!(
+            alias_of("{ kind = kind, at = 2"),
+            entry,
+            "a record in a list that `++` puts after entries"
+        );
+        assert_eq!(
+            alias_of("{ kind = kind, at = at"),
+            entry,
+            "a record that a function without an annotation gives where its uses ask for an entry"
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn test_an_extensible_record_is_the_alias_that_the_uses_of_its_function_give() {
         const PEOPLE: &str = "module People exposing (..)\n\n\ntype alias Person =\n    { name : String\n    , role : Int\n    , age : Int\n    }\n\n\ntype alias Guest =\n    { name : String\n    , role : Int\n    }\n";
         const ROLES: &str = r#"module Roles exposing (describe, isAdmin, isElder, isOwner, roleOf)
@@ -2727,17 +3015,7 @@ elder person =
 
     #[test]
     fn test_a_field_is_told_through_the_annotations_of_packages_and_pipelines() {
-        let directory =
-            std::env::temp_dir().join(format!("elm-lsp-packages-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let modules: HashMap<String, std::path::PathBuf> = PACKAGES
-            .iter()
-            .map(|(module, source)| {
-                let path = directory.join(format!("{module}.elm"));
-                std::fs::write(&path, source).unwrap();
-                (module.to_string(), path)
-            })
-            .collect();
+        let (directory, modules) = packages("packages");
         let mut checker = TypeChecker::new();
         checker.index_file("file:///Shapes.elm", SHAPES);
         let files = [
