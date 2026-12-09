@@ -133,7 +133,7 @@ export function languageServerBuilt() {
  * Cargo.toml and Cargo.lock do not count. Cargo builds again when a source is
  * newer than the binary, and goes by what the manifest and the lock file say
  * and not by when they were written. A checkout of another branch and back
- * writes them again, and scripts/setup.sh then leaves the binary as it was.
+ * writes them again, and scripts/setup.mjs then leaves the binary as it was.
  * `unknown` takes the place of `newer` where the sources cannot be told:
  * "unbuilt" where the binary is missing, "unlisted" where its dependency file
  * is, and "gone" where none of the files that it names is there any more, as

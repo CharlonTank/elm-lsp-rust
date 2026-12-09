@@ -1,5 +1,5 @@
 /**
- * scripts/setup.sh, run against a scratch installation with stand-ins for
+ * scripts/setup.mjs, run against a scratch installation with stand-ins for
  * cargo and npm that only record how they were called.
  * Run with: node --test tests/*.test.mjs
  */
@@ -37,10 +37,12 @@ function installation(t) {
 
   const setup = (env = {}) =>
     new Promise((resolve) => {
-      execFile(join(root, "scripts/setup.sh"), { env: { PATH: `${bin}:/usr/bin:/bin`, ...env } }, (error) => {
+      const script = join(root, "scripts/setup.mjs");
+      execFile(process.execPath, [script], { env: { PATH: `${bin}:/usr/bin:/bin`, ...env } }, (error, _stdout, stderr) => {
         const log = existsSync(calls) ? readFileSync(calls, "utf-8").trim().split("\n") : [];
         rmSync(calls, { force: true });
-        resolve({ code: error ? error.code : 0, calls: log });
+        // What the setup wrote to stderr, where it wrote anything
+        resolve({ code: error ? error.code : 0, calls: log, ...(stderr && { stderr }) });
       });
     });
   const touch = (file) => utimesSync(join(root, file), BUILT_AT + 10, BUILT_AT + 10);
@@ -90,4 +92,16 @@ test("a failed build fails the setup", async (t) => {
   assert.equal(result.code, 101);
   // npm is not reached once the build has failed
   assert.deepEqual(result.calls, [`cargo build --release --locked in ${root}`]);
+});
+
+test("a tool that is not on PATH is named, and stops the setup", async (t) => {
+  const { root, setup } = installation(t);
+  rmSync(join(root, BINARY));
+  rmSync(join(root, "mcp-wrapper/node_modules"), { recursive: true });
+
+  // A PATH where neither cargo nor npm is
+  const result = await setup({ PATH: tempDir(t) });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^cargo build --release --locked could not be started: it is not on PATH\.$/m);
+  assert.doesNotMatch(result.stderr, /npm/);
 });

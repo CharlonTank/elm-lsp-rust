@@ -224,7 +224,7 @@ test("doctor fails when the language server is not built", async (t) => {
 
   const { code, stdout } = await runNode(cli, ["doctor"]);
   assert.equal(code, 1);
-  assert.match(stdout, /^fail\s+language server\s+.*elm_lsp is missing\. Run scripts\/setup\.sh to build it\.$/m);
+  assert.match(stdout, /^fail\s+language server\s+.*elm_lsp is missing\. Run node scripts\/setup\.mjs to build it\.$/m);
 });
 
 test("doctor fails when the language server is older than the wrapper", async (t) => {
@@ -242,7 +242,7 @@ test("doctor fails when the language server is older than the wrapper", async (t
     installLanguageServerStandIn(binary, server);
     const { code, stdout } = await runNode(cli, ["doctor"]);
     assert.equal(code, 1);
-    assert.match(stdout, /^fail\s+language server\s+.*elm_lsp is older than this wrapper\. Run scripts\/setup\.sh to rebuild it\.$/m);
+    assert.match(stdout, /^fail\s+language server\s+.*elm_lsp is older than this wrapper\. Run node scripts\/setup\.mjs to rebuild it\.$/m);
   }
 });
 
@@ -254,7 +254,7 @@ test("a tool says in one line why the language server did not start", async (t) 
   assert.deepEqual(missing, {
     code: 1,
     stdout: "",
-    stderr: `Rust LSP binary not found at ${binary}. Run scripts/setup.sh to build it.\n`,
+    stderr: `Rust LSP binary not found at ${binary}. Run node scripts/setup.mjs to build it.\n`,
   });
 
   // A file that is there but cannot be executed
@@ -279,13 +279,13 @@ test("a tool says in one line why the language server did not start", async (t) 
   assert.deepEqual(older, {
     code: 1,
     stdout: "",
-    stderr: `${binary} is older than this wrapper. Run scripts/setup.sh to rebuild it.\n`,
+    stderr: `${binary} is older than this wrapper. Run node scripts/setup.mjs to rebuild it.\n`,
   });
 
   // And one from before the command that a move asks with, once it has found its function. What else a
   // server has to say about that command is passed on as it is.
   const complaints = [
-    ["Unknown command: elm.unreadRanges", `${binary} is older than this wrapper. Run scripts/setup.sh to rebuild it.`],
+    ["Unknown command: elm.unreadRanges", `${binary} is older than this wrapper. Run node scripts/setup.mjs to rebuild it.`],
     ["The file is not open", "The file is not open"],
   ];
   for (const [complaint, said] of complaints) {

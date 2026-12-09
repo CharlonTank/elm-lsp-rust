@@ -17,7 +17,7 @@ const __dirname = dirname(__filename);
 export const RUST_LSP_PATH = join(__dirname, "..", "target", "release", "elm_lsp");
 
 // What a call says when the binary lacks a command that this wrapper sends
-const OLDER_BINARY = `${RUST_LSP_PATH} is older than this wrapper. Run scripts/setup.sh to rebuild it.`;
+const OLDER_BINARY = `${RUST_LSP_PATH} is older than this wrapper. Run node scripts/setup.mjs to rebuild it.`;
 
 // How long a request waits for the server's answer
 export const REQUEST_TIMEOUT_MS = 30000;
@@ -76,7 +76,7 @@ export class ElmLspClient {
   start() {
     this.started = new Promise((resolve, reject) => {
       if (!existsSync(RUST_LSP_PATH)) {
-        reject(new ToolError(`Rust LSP binary not found at ${RUST_LSP_PATH}. Run scripts/setup.sh to build it.`));
+        reject(new ToolError(`Rust LSP binary not found at ${RUST_LSP_PATH}. Run node scripts/setup.mjs to build it.`));
         return;
       }
 

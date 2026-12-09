@@ -36,7 +36,7 @@ function checkNode() {
 // The binary exists, answers the LSP handshake and knows what this wrapper asks of it.
 async function checkLanguageServer() {
   if (!existsSync(RUST_LSP_PATH)) {
-    return ["fail", `${RUST_LSP_PATH} is missing. Run scripts/setup.sh to build it.`];
+    return ["fail", `${RUST_LSP_PATH} is missing. Run node scripts/setup.mjs to build it.`];
   }
   // An empty directory, so that the check says nothing about the project the doctor is run in
   const emptyProject = mkdtempSync(join(tmpdir(), "elm-lsp-doctor-"));

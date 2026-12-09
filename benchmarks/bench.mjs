@@ -286,14 +286,14 @@ function unfitServer() {
   const known = "The lsp arm needs a language server whose sources are known, and";
   switch (build.unknown) {
     case "unbuilt":
-      return `The lsp arm needs the language server, and ${RUST_LSP_PATH} is missing. Run scripts/setup.sh to build it.`;
+      return `The lsp arm needs the language server, and ${RUST_LSP_PATH} is missing. Run node scripts/setup.mjs to build it.`;
     case "unlisted":
-      return `${known} ${RUST_LSP_PATH}.d, the list of the files it was built from, is missing. Build it with scripts/setup.sh, which writes that list.`;
+      return `${known} ${RUST_LSP_PATH}.d, the list of the files it was built from, is missing. Build it with node scripts/setup.mjs, which writes that list.`;
     case "gone":
-      return `${known} none of the files that ${RUST_LSP_PATH}.d names as its sources is there any more, as after the checkout was moved. Build it again with scripts/setup.sh, which writes that list anew.`;
+      return `${known} none of the files that ${RUST_LSP_PATH}.d names as its sources is there any more, as after the checkout was moved. Build it again with node scripts/setup.mjs, which writes that list anew.`;
   }
   if (build.newer === null) return null;
-  return `The lsp arm needs a language server built from its sources as they are, and ${RUST_LSP_PATH} is older than ${build.newer}. Run scripts/setup.sh to build it again.`;
+  return `The lsp arm needs a language server built from its sources as they are, and ${RUST_LSP_PATH} is older than ${build.newer}. Run node scripts/setup.mjs to build it again.`;
 }
 
 // What every session of an output directory must have in common to be compared, as the operator named it

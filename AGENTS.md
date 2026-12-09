@@ -24,6 +24,7 @@ cargo build --release --locked
 node tests/run_tests.mjs && node tests/test_meetdown_comprehensive.mjs  # tools and language server
 node --test tests/*.test.mjs                                            # MCP server, CLI, harness config, benchmark
 node mcp-wrapper/cli.mjs config --markdown > docs/harnesses.md          # after editing harnesses.mjs
+node scripts/install-hooks.mjs                                          # optional: every suite runs before each commit
 ```
 
 The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or newer. The meetdown suite also needs `lamdera`. The benchmark's tests need `git` and a `ps` that lists the machine's processes.

@@ -383,7 +383,7 @@ async function main() {
   // Check if Rust LSP binary exists
   if (!existsSync(RUST_LSP_PATH)) {
     console.error(`Rust LSP binary not found at ${RUST_LSP_PATH}`);
-    console.error("Run scripts/setup.sh to build it");
+    console.error("Run node scripts/setup.mjs to build it");
     process.exit(1);
   }
 

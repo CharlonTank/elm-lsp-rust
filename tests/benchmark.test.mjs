@@ -3847,7 +3847,7 @@ test("run checks its numbers and the language server before it starts a session"
   rmSync(binary);
   const unbuilt = await run(bench, []);
   assert.equal(unbuilt.code, 1);
-  assert.match(unbuilt.stderr, /^The lsp arm needs the language server, and .*elm_lsp is missing\. Run scripts\/setup\.sh to build it\./);
+  assert.match(unbuilt.stderr, /^The lsp arm needs the language server, and .*elm_lsp is missing\. Run node scripts\/setup\.mjs to build it\./);
 
   // Built, and then a source was edited. The report would name the sources beside a binary of older ones.
   const ago = (hours) => new Date(Date.now() - hours * 3600 * 1000);
@@ -3863,7 +3863,7 @@ test("run checks its numbers and the language server before it starts a session"
   write("src/main.rs", 0);
   // The stand-in agent is missing, so a valid server cannot start a paid session.
   const pastServer = /Could not start .*missing-agent/;
-  const stale = (file) => new RegExp(`^The lsp arm needs a language server built from its sources as they are, and .*elm_lsp is older than ${file}\\. Run scripts/setup\\.sh to build it again\\.`);
+  const stale = (file) => new RegExp(`^The lsp arm needs a language server built from its sources as they are, and .*elm_lsp is older than ${file}\\. Run node scripts/setup\\.mjs to build it again\\.`);
   const edited = await run(bench, []);
   assert.equal(edited.code, 1);
   assert.match(edited.stderr, stale("src/main\\.rs"));
@@ -3888,11 +3888,11 @@ test("run checks its numbers and the language server before it starts a session"
   rmSync(`${binary}.d`);
   const unlisted = await run(bench, []);
   assert.equal(unlisted.code, 1);
-  assert.match(unlisted.stderr, /^The lsp arm needs a language server whose sources are known, and .*elm_lsp\.d, the list of the files it was built from, is missing\. Build it with scripts\/setup\.sh, which writes that list\./);
+  assert.match(unlisted.stderr, /^The lsp arm needs a language server whose sources are known, and .*elm_lsp\.d, the list of the files it was built from, is missing\. Build it with node scripts\/setup\.mjs, which writes that list\./);
   writeFileSync(`${binary}.d`, list.replaceAll(root, join(root, "moved")));
   const gone = await run(bench, []);
   assert.equal(gone.code, 1);
-  assert.match(gone.stderr, /^The lsp arm needs a language server whose sources are known, and none of the files that .*elm_lsp\.d names as its sources is there any more, as after the checkout was moved\. Build it again with scripts\/setup\.sh/);
+  assert.match(gone.stderr, /^The lsp arm needs a language server whose sources are known, and none of the files that .*elm_lsp\.d names as its sources is there any more, as after the checkout was moved\. Build it again with node scripts\/setup\.mjs/);
   assert.match((await run(bench, ["--arms", "baseline"])).stderr, pastServer);
 
   // A binary built after its sources that exits at once. The wrapper would start it at a session's first tool call.
@@ -4046,7 +4046,7 @@ test("a run stops before a session of the lsp arm, and after one, once the langu
     // they were, and the binary is older than one of them.
     [
       (root) => `const later = new Date(Date.now() + 3600 * 1000); fs.utimesSync(${JSON.stringify(join(root, "src/main.rs"))}, later, later)`,
-      /^The lsp arm needs a language server built from its sources as they are, and .*elm_lsp is older than src\/main\.rs\. Run scripts\/setup\.sh to build it again\.$/m,
+      /^The lsp arm needs a language server built from its sources as they are, and .*elm_lsp is older than src\/main\.rs\. Run node scripts\/setup\.mjs to build it again\.$/m,
     ],
   ];
   // A copy of this checkout, planned, and a run of two sessions of each of `arms` on one task with a stand-in that makes

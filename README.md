@@ -11,7 +11,7 @@ It is a stdio MCP server, so a harness with an MCP client can register it. [docs
 ```bash
 git clone https://github.com/CharlonTank/elm-lsp-rust
 cd elm-lsp-rust
-scripts/setup.sh                            # builds the language server (needs cargo and Node.js 18+)
+node scripts/setup.mjs                      # builds the language server (needs cargo and Node.js 18+)
 node mcp-wrapper/cli.mjs doctor             # checks the installation
 node mcp-wrapper/cli.mjs config             # lists the harnesses
 node mcp-wrapper/cli.mjs config <harness>   # prints where your harness keeps its MCP servers and the entry to add
@@ -61,14 +61,14 @@ Then restart Claude Code.
 │  .claude-plugin/plugin.json ─► Plugin metadata                  │
 │  src/                       ─► Rust LSP server                  │
 │  mcp-wrapper/               ─► MCP server (bridges MCP↔LSP)     │
-│  scripts/setup.sh           ─► Builds Rust binary on install    │
+│  scripts/setup.mjs          ─► Builds Rust binary on install    │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 When you install via the marketplace:
 1. Claude Code fetches plugin metadata from `elm-lsp-plugin/marketplace.json`
 2. The marketplace points to this repository (`elm-lsp-rust`)
-3. Claude Code clones this repo and runs `scripts/setup.sh` to build the Rust binary
+3. Claude Code clones this repo and runs `node scripts/setup.mjs` to build the Rust binary
 4. The MCP wrapper (`mcp-wrapper/index.mjs`) becomes available as the MCP server `elr`, whose tools Claude Code names `mcp__plugin_elm-lsp-rust_elr__elm_definition` and so on
 
 The plugin starts the server with `--elm-projects-only`, so its tools appear only in sessions opened in an Elm project.
@@ -204,7 +204,7 @@ cargo build --release --locked
 Run one MCP server yourself and point multiple sessions to it.
 
 ```bash
-/path/to/elm-lsp-rust/scripts/setup.sh
+node /path/to/elm-lsp-rust/scripts/setup.mjs
 node /path/to/elm-lsp-rust/mcp-wrapper/index.mjs --http --host 127.0.0.1 --port 3333
 ```
 
@@ -251,7 +251,9 @@ elm-lsp-rust/
 │   └── harnesses.mjs     # Registration for each harness
 ├── docs/                 # Harness configuration, agent install guide
 ├── scripts/
-│   └── setup.sh          # Builds the language server
+│   ├── setup.mjs         # Builds the language server
+│   ├── install-hooks.mjs # Makes pre-commit.mjs the git pre-commit hook
+│   └── pre-commit.mjs    # Runs every suite before a commit
 ├── skills/               # Agent skill
 ├── benchmarks/           # Agent refactorings with the server and without it
 └── tests/                # Test suites
