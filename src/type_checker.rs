@@ -4,8 +4,9 @@
 //! a given AST node refers to. Critical for accurate field renaming.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use tower_lsp::lsp_types::Url;
 use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
@@ -122,7 +123,7 @@ impl DeclarableNames {
             custom_types: after(TypeKind::Custom.keyword()),
             variants: words_after(
                 source
-                    .match_indices(|c: char| c == '=' || c == '|')
+                    .match_indices(['=', '|'])
                     .map(|(at, _)| at + 1)
                     .collect(),
             ),
@@ -230,6 +231,14 @@ impl IndexedFile {
     }
 }
 
+/// The first parameter of a function type
+fn unfold_first_param(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Function(function) => function.params.first().cloned(),
+        _ => None,
+    }
+}
+
 /// Type checker that resolves definitions using type inference
 pub struct TypeChecker {
     /// The indexed files by URI
@@ -241,6 +250,36 @@ pub struct TypeChecker {
     /// The records that the project declares, read the first time a question
     /// that tells a record by its fields needs them, until a file changes
     records: Mutex<Option<Arc<DeclaredRecords>>>,
+    /// The modules of the project's packages, by name, read the first time
+    /// a question needs one of their annotations
+    packages: HashMap<String, PackageModule>,
+    /// The name of the package module of each file
+    package_files: HashMap<String, String>,
+    /// The answers to the questions about the expressions of each file, the
+    /// type of an expression and the type that its place asks of it, until a
+    /// file changes. The uses of a field are in a few functions, whose
+    /// expressions each of them asks about again.
+    answers: Mutex<HashMap<String, expression_types::Answers>>,
+}
+
+/// A module of one of the project's packages: its file, which is read only
+/// for the types of its values
+struct PackageModule {
+    uri: String,
+    path: PathBuf,
+    file: OnceLock<Option<IndexedFile>>,
+}
+
+impl PackageModule {
+    fn file(&self) -> Option<&IndexedFile> {
+        self.file
+            .get_or_init(|| {
+                std::fs::read_to_string(&self.path)
+                    .ok()
+                    .map(|source| IndexedFile::new(&source))
+            })
+            .as_ref()
+    }
 }
 
 /// A name that the project may declare, as `TypeChecker::declared` keeps it
@@ -260,7 +299,43 @@ impl TypeChecker {
             files: HashMap::new(),
             declared: Mutex::new(HashMap::new()),
             records: Mutex::new(None),
+            packages: HashMap::new(),
+            package_files: HashMap::new(),
+            answers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Make the modules of the project's packages known, by the file of
+    /// each, so that the types of their values follow from their annotations
+    pub fn know_packages(&mut self, modules: &HashMap<String, PathBuf>) {
+        self.packages = modules
+            .iter()
+            .filter_map(|(module, path)| {
+                let uri = Url::from_file_path(path).ok()?.to_string();
+                let file = OnceLock::new();
+                Some((
+                    module.clone(),
+                    PackageModule {
+                        uri,
+                        path: path.clone(),
+                        file,
+                    },
+                ))
+            })
+            .collect();
+        self.package_files = self
+            .packages
+            .iter()
+            .map(|(module, package)| (package.uri.clone(), module.clone()))
+            .collect();
+    }
+
+    /// The file at `uri`: one of the project, or a module of a package
+    fn file(&self, uri: &str) -> Option<&IndexedFile> {
+        self.files.get(uri).or_else(|| {
+            let module = self.package_files.get(uri)?;
+            self.packages.get(module)?.file()
+        })
     }
 
     /// Index a file for type checking
@@ -269,8 +344,13 @@ impl TypeChecker {
         self.forget_declarers();
     }
 
-    /// What `declared` and `records` keep no longer holds once a file changes
+    /// What `declared`, `records` and `answers` keep no longer holds once a
+    /// file changes
     fn forget_declarers(&mut self) {
+        self.answers
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         self.declared
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -332,10 +412,12 @@ impl TypeChecker {
         self.declared(Lookup::Variant(name.to_string()))
     }
 
-    /// The file of the module called `name`, where one file alone is
+    /// The file of the module called `name`, where one file alone is: of
+    /// the project, or else of a package
     fn file_of_module(&self, name: &str) -> Option<&str> {
         match self.declared(Lookup::Module(name.to_string())).as_slice() {
             [(_, uri)] => self.files.get_key_value(uri).map(|(uri, _)| uri.as_str()),
+            [] => self.packages.get(name).map(|package| package.uri.as_str()),
             _ => None,
         }
     }
@@ -346,13 +428,19 @@ impl TypeChecker {
     fn declared_in(&self, module: &str, name: &str, kind: TypeKind) -> Option<(&str, Node<'_>)> {
         let declarers = self.declarers(kind, name);
         let uri = match declarers.as_slice() {
-            [(_, only)] if module.is_empty() => only,
-            _ => {
-                &declarers
-                    .iter()
-                    .find(|(declaring, _)| declaring == module)?
-                    .1
-            }
+            [(_, only)] if module.is_empty() => Some(only),
+            _ => declarers
+                .iter()
+                .find(|(declaring, _)| declaring == module)
+                .map(|(_, uri)| uri),
+        };
+        let Some(uri) = uri else {
+            // A module of a package, which no module of the project replaces
+            let package = self.packages.get(module)?;
+            return Some((
+                package.uri.as_str(),
+                package.file()?.type_declaration(kind, name)?,
+            ));
         };
         let (uri, file) = self.files.get_key_value(uri)?;
         Some((uri.as_str(), file.type_declaration(kind, name)?))
@@ -543,26 +631,6 @@ impl TypeChecker {
                     // If type-based resolution failed and target is a simple variable,
                     // try to collect all field accesses on that variable in the scope
                     if result.is_none() && target.kind() == "value_expr" {
-                        // First, try to resolve the type from pattern binding (e.g., `(Group a)`)
-                        if let Some(decl) = Self::find_containing_value_declaration(target) {
-                            if let Some(pattern_type) = self.try_resolve_from_pattern_binding(
-                                target_text,
-                                decl,
-                                uri,
-                                source,
-                            ) {
-                                // Found a constructor pattern - use the constructor's record fields
-                                if let Some(def) = self.find_field_in_custom_type(
-                                    &pattern_type,
-                                    field_name,
-                                    uri,
-                                    target_alias,
-                                ) {
-                                    return Some(def);
-                                }
-                            }
-                        }
-
                         if let Some(scope) = self.find_enclosing_scope(parent) {
                             let all_fields =
                                 self.collect_field_accesses_on_variable(target_text, scope, source);
@@ -576,44 +644,6 @@ impl TypeChecker {
                                     Self::filter_by_target_alias(result, target_alias)
                                 {
                                     return Some(def);
-                                }
-                            }
-                        }
-                    }
-
-                    // Handle chained field access (e.g., model.form.name)
-                    // If target is itself a field_access_expr, recursively resolve it
-                    if result.is_none() && target.kind() == "field_access_expr" {
-                        // Get the field name from the target (e.g., "form" from "model.form")
-                        if let Some(target_field) = target.child_by_field_name("field") {
-                            let target_field_name =
-                                target_field.utf8_text(source.as_bytes()).unwrap_or("");
-                            // Recursively resolve the target field_access_expr to get its type
-                            // We don't filter by target here - we want the actual type
-                            if let Some(target_def) =
-                                self.find_field_definition(uri, target_field, source)
-                            {
-                                // Get the field's type from the target type
-                                if let Some(ref type_alias_name) = target_def.type_alias_name {
-                                    // Look up the type alias and find the field's type
-                                    if let Some(field_type) = self.get_field_type_from_type_alias(
-                                        type_alias_name,
-                                        &target_def.module_name,
-                                        target_field_name,
-                                        uri,
-                                    ) {
-                                        // Now look for our field in that type
-                                        if let Some(def) = self
-                                            .find_field_in_type_alias_or_custom_type(
-                                                &field_type,
-                                                field_name,
-                                                uri,
-                                                target_alias,
-                                            )
-                                        {
-                                            return Some(def);
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -666,46 +696,6 @@ impl TypeChecker {
                             }
                         }
 
-                        // Try pattern binding resolution (e.g., `(Group a)` -> a is Group)
-                        if let Some(decl) = Self::find_containing_value_declaration(record_expr) {
-                            if let Some(pattern_type) =
-                                self.try_resolve_from_pattern_binding(base_text, decl, uri, source)
-                            {
-                                // Found a constructor pattern - use the constructor's record fields
-                                // Try to find the field in this custom type
-                                // If we have a target and the pattern type is NOT the target,
-                                // we should NOT fall through to structural matching
-                                if let Some(def) = self.find_field_in_custom_type(
-                                    &pattern_type,
-                                    field_name,
-                                    uri,
-                                    target_alias,
-                                ) {
-                                    return Some(def);
-                                }
-                                // If we found a pattern type but couldn't find the field matching our target,
-                                // it means this field belongs to a different type. Don't fall through to structural matching.
-                                if target_alias.is_some() {
-                                    return None;
-                                }
-                            }
-                        }
-
-                        // Try lambda parameter type resolution (e.g., Cache.map (\a -> { a | name = ... }) cache)
-                        if let Some(lambda_type) =
-                            self.try_resolve_lambda_param_type(base_text, record_expr, uri, source)
-                        {
-                            // Found a type from lambda context - look for the field in that type
-                            if let Some(def) = self.find_field_in_type_alias_by_name(
-                                &lambda_type,
-                                field_name,
-                                uri,
-                                target_alias,
-                            ) {
-                                return Some(def);
-                            }
-                        }
-
                         // If type-based resolution failed, try scope-based field collection
                         // (similar to field_access_expr case)
                         if let Some(scope) = self.find_enclosing_scope(parent) {
@@ -721,85 +711,45 @@ impl TypeChecker {
                                 }
                             }
 
-                            // For structural matching, require at least 2 fields normally
-                            // BUT for single-field with a target, use stricter candidate counting
-                            let min_fields = if target_alias.is_some() { 1 } else { 2 };
-                            if combined_fields.len() >= min_fields {
-                                if combined_fields.len() == 1 && target_alias.is_some() {
-                                    // For single-field with target: count all candidates first
-                                    // Only accept if target is a candidate AND there are few alternatives
-                                    let (target_matches, other_count) = self
-                                        .count_field_candidates(field_name, target_alias.unwrap());
-
-                                    // A single field tells the record only where no other
-                                    // alias has a field of that name
-                                    let should_accept = target_matches && other_count == 0;
-
-                                    if should_accept {
-                                        // Return definition for the target type
-                                        return self.find_field_in_type_alias_by_name(
-                                            &target_alias.unwrap().name,
-                                            field_name,
-                                            uri,
-                                            target_alias,
-                                        );
-                                    }
-                                } else {
-                                    // For 2+ fields: find the ACTUAL type first (not filtered by target)
-                                    // then verify it matches the target
-                                    let result = self.find_type_alias_by_fields(
-                                        &combined_fields,
-                                        field_name,
-                                        false,
-                                    );
-                                    if let Some(def) =
-                                        Self::filter_by_target_alias(result, target_alias)
-                                    {
-                                        return Some(def);
-                                    }
+                            // Two fields at least, which one alias alone has
+                            if combined_fields.len() >= 2 {
+                                let result = self.find_type_alias_by_fields(
+                                    &combined_fields,
+                                    field_name,
+                                    false,
+                                );
+                                if let Some(def) =
+                                    Self::filter_by_target_alias(result, target_alias)
+                                {
+                                    return Some(def);
                                 }
                             }
                         }
                     }
 
-                    // Try to get cached type from inference
-                    let record_type = self.get_type(uri, record_expr.id());
-                    tracing::debug!(
-                        "find_field_definition(field): cached type = {:?}",
-                        record_type
-                    );
-                    if let Some(record_type) = record_type {
-                        // Only return if we found a definition - otherwise fall through to structural matching
-                        if let Some(def) = self.field_definition_from_type_impl(
-                            &record_type,
-                            field_name,
-                            uri,
-                            target_alias,
-                        ) {
-                            return Some(def);
+                    // A record written out with exactly the fields of one alias
+                    // is that alias's, and otherwise what its place asks for
+                    if base_opt.is_none() {
+                        let record_fields = self.collect_record_expr_fields(record_expr, source);
+                        if record_fields.len() >= 2 {
+                            if let Some(alias) =
+                                self.find_type_alias_by_fields(&record_fields, field_name, true)
+                            {
+                                return Self::filter_by_target_alias(Some(alias), target_alias);
+                            }
+                        }
+                        if let Some(decided) = self
+                            .expected_type(uri, record_expr, source)
+                            .and_then(|ty| self.field_of_type(uri, &ty, field_name))
+                        {
+                            return decided;
                         }
                     }
 
-                    // Fallback: structural matching - collect fields from record_expr and match against type aliases
-                    let record_fields = self.collect_record_expr_fields(record_expr, source);
-                    tracing::debug!(
-                        "find_field_definition(field): collected fields = {:?}",
-                        record_fields
-                    );
-                    // Require at least 2 fields to avoid false positives (many types share common field names)
-                    if record_fields.len() >= 2 {
-                        // For structural matching, find the ACTUAL type first (without target filter)
-                        // then verify it matches the target
-                        let result =
-                            self.find_type_alias_by_fields(&record_fields, field_name, true);
-                        tracing::debug!(
-                            "find_field_definition(field): structural match result = {:?}",
-                            result.as_ref().map(|d| &d.type_alias_name)
-                        );
-                        if let Some(def) = Self::filter_by_target_alias(result, target_alias) {
-                            return Some(def);
-                        }
-                    }
+                    // What the inference worked out of the record
+                    return self.get_type(uri, record_expr.id()).and_then(|ty| {
+                        self.field_definition_from_type_impl(&ty, field_name, uri, target_alias)
+                    });
                 }
                 None
             }
@@ -836,10 +786,12 @@ impl TypeChecker {
                 }
                 None
             }
+            // An accessor, `.width`, takes any record with the field: the
+            // record that its place asks for it to take tells which
             "field_accessor_function_expr" => {
-                // Polymorphic accessor - can't determine specific type alias
-                // Return None to indicate this is polymorphic
-                None
+                let asked = self.expected_type(uri, parent, source)?;
+                let record = unfold_first_param(&asked)?;
+                self.field_of_type(uri, &record, field_name).flatten()
             }
             _ => None,
         }
@@ -955,515 +907,6 @@ impl TypeChecker {
         None
     }
 
-    /// Try to resolve the type of a variable by looking at how it's bound in patterns.
-    /// For example, if we see `(Group a)` pattern, and we're looking for `a`, return "Group".
-    fn try_resolve_from_pattern_binding(
-        &self,
-        var_name: &str,
-        value_decl: Node,
-        _uri: &str,
-        source: &str,
-    ) -> Option<String> {
-        // Find the function clause pattern (left side of function definition)
-        // value_declaration has a function_declaration_left child
-        let func_decl_left = value_decl.child_by_field_name("functionDeclarationLeft")?;
-
-        // Look for patterns in the function arguments
-        let mut cursor = func_decl_left.walk();
-        for child in func_decl_left.children(&mut cursor) {
-            if child.kind() == "pattern" || child.kind() == "parenthesized_expr" {
-                if let Some(constructor_name) =
-                    self.find_var_in_union_pattern(child, var_name, source)
-                {
-                    return Some(constructor_name);
-                }
-            }
-        }
-        None
-    }
-
-    /// Recursively search for a variable in a union pattern and return the constructor name
-    fn find_var_in_union_pattern(
-        &self,
-        node: Node,
-        var_name: &str,
-        source: &str,
-    ) -> Option<String> {
-        match node.kind() {
-            "union_pattern" => {
-                // Get the constructor name (first child, usually upper_case_qid)
-                let mut constructor_name: Option<String> = None;
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if child.kind() == "upper_case_qid" {
-                        constructor_name = child
-                            .utf8_text(source.as_bytes())
-                            .ok()
-                            .map(|s| s.to_string());
-                    }
-                    // Check if the variable is in this pattern's arguments
-                    if child.kind() == "pattern" || child.kind() == "lower_pattern" {
-                        let text = child.utf8_text(source.as_bytes()).unwrap_or("");
-                        if text == var_name {
-                            return constructor_name;
-                        }
-                        // Also recurse into nested patterns
-                        if let Some(result) =
-                            self.find_var_in_union_pattern(child, var_name, source)
-                        {
-                            return Some(result);
-                        }
-                    }
-                }
-            }
-            "pattern" | "parenthesized_expr" => {
-                // Recurse into children
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    if let Some(result) = self.find_var_in_union_pattern(child, var_name, source) {
-                        return Some(result);
-                    }
-                }
-            }
-            "lower_pattern" => {
-                // This is a simple variable binding - check if it matches
-                // But we only care if it's inside a union_pattern, which is handled above
-            }
-            _ => {}
-        }
-        None
-    }
-
-    /// Find a field definition in a custom type by constructor name
-    fn find_field_in_custom_type(
-        &self,
-        constructor_name: &str,
-        field_name: &str,
-        _current_uri: &str,
-        target_alias: Option<&TargetTypeAlias>,
-    ) -> Option<FieldDefinition> {
-        // Search all indexed files for custom types with this constructor
-        for (uri, file) in &self.files {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-            let root = tree.root_node();
-
-            let mut cursor = root.walk();
-            for child in root.children(&mut cursor) {
-                if child.kind() == "type_declaration" {
-                    let type_name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-
-                    if type_name.is_none() {
-                        continue;
-                    }
-                    let type_name = type_name.unwrap();
-
-                    // Check each variant
-                    let mut vc = child.walk();
-                    for variant in child.children(&mut vc) {
-                        if variant.kind() == "union_variant" {
-                            // Get variant/constructor name
-                            if let Some(variant_name_node) = variant.child_by_field_name("name") {
-                                let variant_name =
-                                    variant_name_node.utf8_text(source.as_bytes()).unwrap_or("");
-                                if variant_name == constructor_name {
-                                    // Found the constructor - now look for the record field
-                                    if let Some(record_type) =
-                                        self.find_record_in_union_variant(variant)
-                                    {
-                                        let mut fc = record_type.walk();
-                                        for field_child in record_type.children(&mut fc) {
-                                            if field_child.kind() == "field_type" {
-                                                if let Some(name_node) =
-                                                    field_child.child_by_field_name("name")
-                                                {
-                                                    if let Ok(name) =
-                                                        name_node.utf8_text(source.as_bytes())
-                                                    {
-                                                        if name == field_name {
-                                                            // Check target filter if specified
-                                                            if let Some(target) = target_alias {
-                                                                let module_name = self
-                                                                    .get_module_name(uri, source);
-                                                                if type_name != target.name
-                                                                    || module_name != target.module
-                                                                {
-                                                                    continue;
-                                                                }
-                                                            }
-                                                            return Some(FieldDefinition {
-                                                                name: field_name.to_string(),
-                                                                node_id: name_node.id(),
-                                                                type_alias_name: Some(
-                                                                    type_name.to_string(),
-                                                                ),
-                                                                type_alias_node_id: Some(
-                                                                    child.id(),
-                                                                ),
-                                                                module_name: self
-                                                                    .get_module_name(uri, source),
-                                                                uri: uri.to_string(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Try to resolve the type of a lambda parameter by looking at the function call context.
-    /// For example: `Cache.map (\a -> { a | name = name }) model.cachedUsers`
-    /// where `cachedUsers : SeqDict (Id UserId) (Cache FrontendUser)`.
-    /// The lambda parameter `a` should be typed as `FrontendUser`.
-    fn try_resolve_lambda_param_type(
-        &self,
-        var_name: &str,
-        node: Node,
-        uri: &str,
-        source: &str,
-    ) -> Option<String> {
-        // Find the containing lambda (anonymous_function_expr)
-        let lambda = Self::find_containing_node_of_kind(node, "anonymous_function_expr")?;
-
-        // Check if var_name is a parameter of this lambda
-        // Lambda structure: anonymous_function_expr -> pattern* -> arrow -> expr
-        let mut param_index = None;
-        let mut param_count = 0;
-        {
-            let mut cursor = lambda.walk();
-            for child in lambda.children(&mut cursor) {
-                if child.kind() == "pattern" {
-                    let param_text = child.utf8_text(source.as_bytes()).unwrap_or("");
-                    if param_text == var_name {
-                        param_index = Some(param_count);
-                    }
-                    param_count += 1;
-                }
-            }
-        }
-
-        let param_index = param_index?;
-
-        // Find the containing function_call_expr
-        let inner_func_call = Self::find_containing_node_of_kind(lambda, "function_call_expr")?;
-
-        // Check if the function call is wrapped in parentheses and applied to more arguments
-        // e.g., (Cache.map (\a -> ...)) model.cachedUsers
-        // In this case, the lambda is in the inner call, but we need to look at the outer call
-        // to find model.cachedUsers
-        let (func_call, look_at_outer) = {
-            // Check if parent of func_call is parenthesized_expr
-            if let Some(parent) = inner_func_call.parent() {
-                if parent.kind() == "parenthesized_expr" {
-                    // Check if grandparent is function_call_expr
-                    if let Some(grandparent) = parent.parent() {
-                        if grandparent.kind() == "function_call_expr" {
-                            (grandparent, true)
-                        } else {
-                            (inner_func_call, false)
-                        }
-                    } else {
-                        (inner_func_call, false)
-                    }
-                } else {
-                    (inner_func_call, false)
-                }
-            } else {
-                (inner_func_call, false)
-            }
-        };
-
-        // Find the function being called and the lambda's position in the arguments
-        let mut func_name: Option<String> = None;
-        let mut _lambda_arg_index = 0;
-        let mut other_args: Vec<Node> = Vec::new();
-
-        {
-            let mut cursor = func_call.walk();
-            let mut saw_func = false;
-            let mut arg_idx = 0;
-            for child in func_call.children(&mut cursor) {
-                if !saw_func {
-                    // First meaningful child is the function
-                    if child.kind() == "value_expr"
-                        || child.kind() == "value_qid"
-                        || child.kind() == "field_access_expr"
-                        || child.kind() == "upper_case_qid"
-                    {
-                        func_name =
-                            Some(child.utf8_text(source.as_bytes()).unwrap_or("").to_string());
-                        saw_func = true;
-                    } else if child.kind() == "parenthesized_expr" && look_at_outer {
-                        // When looking at outer call, the parenthesized inner call IS the function
-                        // Extract the function name from inside
-                        if let Some(inner_call) =
-                            Self::find_child_of_kind(child, "function_call_expr")
-                        {
-                            if let Some(inner_func) = inner_call.child(0) {
-                                func_name = Some(
-                                    inner_func
-                                        .utf8_text(source.as_bytes())
-                                        .unwrap_or("")
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        saw_func = true;
-                    }
-                } else {
-                    // Subsequent children are arguments
-                    // Skip the lambda itself (identified by ancestry, not direct id comparison)
-                    let contains_lambda = Self::node_contains_node(child, lambda);
-                    if contains_lambda {
-                        _lambda_arg_index = arg_idx;
-                    } else if child.kind() != "(" && child.kind() != ")" && child.kind() != "," {
-                        other_args.push(child);
-                    }
-                    arg_idx += 1;
-                }
-            }
-        }
-
-        // Try to infer from specific known function patterns
-        if let Some(ref fname) = func_name {
-            // For Cache.map (\a -> ...) cache, the lambda param type is the inner type of Cache
-            // For List.map (\a -> ...) list, the lambda param type is the element type
-            // For Dict.map (\k v -> ...) dict, param 0 is key type, param 1 is value type
-
-            // Get the type of the collection argument (usually the last one)
-            for arg in &other_args {
-                let arg_type = self.infer_type_of_node(uri, *arg, source);
-
-                if let Some(ref arg_ty) = arg_type {
-                    // Extract the inner type from common collection patterns
-                    if let Some(inner_type) =
-                        self.extract_element_type_for_map(fname, arg_ty, param_index)
-                    {
-                        return Some(inner_type);
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    /// Extract the element type for common map-like function patterns.
-    /// For `Cache.map` with `Cache a` argument, returns the type `a`.
-    /// For `List.map` with `List a` argument, returns the type `a`.
-    fn extract_element_type_for_map(
-        &self,
-        func_name: &str,
-        arg_type: &Type,
-        param_index: usize,
-    ) -> Option<String> {
-        // Handle qualified names like Cache.map, List.map, SeqDict.map, etc.
-        let func_parts: Vec<&str> = func_name.split('.').collect();
-        let simple_name = func_parts.last().unwrap_or(&func_name);
-
-        // Check for map-like functions where first lambda param is the element type
-        if *simple_name == "map"
-            || *simple_name == "filterMap"
-            || *simple_name == "foldl"
-            || *simple_name == "foldr"
-            || *simple_name == "filter"
-            || *simple_name == "any"
-            || *simple_name == "all"
-            || *simple_name == "member"
-        {
-            // For these functions, extract element type from the collection
-            return self.extract_inner_type_from_collection(arg_type, param_index);
-        }
-
-        None
-    }
-
-    /// Extract inner type from a collection type like Cache a, List a, SeqDict k v, etc.
-    fn extract_inner_type_from_collection(&self, ty: &Type, param_index: usize) -> Option<String> {
-        match ty {
-            Type::Union(union_type) => {
-                let name = &union_type.name;
-                let args = &union_type.params;
-
-                // For Cache a, List a, Maybe a: return the inner type (first arg)
-                // For SeqDict k v, Dict k v: return value type (second arg) for index 0,
-                //   or key type (first arg) for index 0 in Dict.keys-like scenarios
-
-                // Check for Cache specifically - it wraps another type
-                if name == "Cache" && !args.is_empty() {
-                    // Cache contains another type, extract from it
-                    return self.extract_inner_type_from_collection(&args[0], param_index);
-                }
-
-                // Check for SeqDict, Dict - they have key-value pairs
-                if (name == "SeqDict" || name == "Dict") && args.len() >= 2 {
-                    // For map over SeqDict/Dict values, we want the value type (second arg)
-                    // param_index 0 usually means the value in most map scenarios
-                    return self.extract_inner_type_from_collection(&args[1], param_index);
-                }
-
-                // For simple containers like List, Array, Maybe, Set - use first arg
-                if !args.is_empty() {
-                    // The inner type could be a Named type itself
-                    return Some(self.type_to_simple_name(&args[0]));
-                }
-
-                None
-            }
-            Type::Record(_) => {
-                // For record types, not a collection
-                None
-            }
-            Type::MutableRecord(_) => None,
-            _ => None,
-        }
-    }
-
-    /// Convert a Type to a simple name string (just the type name without module prefix)
-    fn type_to_simple_name(&self, ty: &Type) -> String {
-        match ty {
-            Type::Union(union_type) => union_type.name.clone(),
-            Type::Var(type_var) => type_var.name.clone(),
-            Type::Function(_) => "Function".to_string(),
-            Type::Record(_) => "Record".to_string(),
-            Type::MutableRecord(_) => "MutableRecord".to_string(),
-            Type::Unit(_) => "()".to_string(),
-            Type::Tuple(tuple_type) => format!("Tuple{}", tuple_type.types.len()),
-            Type::InProgressBinding => "InProgress".to_string(),
-            Type::Unknown => "Unknown".to_string(),
-        }
-    }
-
-    /// Find a containing node of a specific kind
-    fn find_containing_node_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-        let mut current = Some(node);
-        while let Some(n) = current {
-            if n.kind() == kind {
-                return Some(n);
-            }
-            current = n.parent();
-        }
-        None
-    }
-
-    /// Find a field definition in a type alias by the type alias name.
-    /// This searches all indexed files for a type alias with the given name
-    /// and returns the field definition if found.
-    fn find_field_in_type_alias_by_name(
-        &self,
-        type_name: &str,
-        field_name: &str,
-        _current_uri: &str,
-        target_alias: Option<&TargetTypeAlias>,
-    ) -> Option<FieldDefinition> {
-        // Search all indexed files for type aliases with this name
-        for (uri, file) in &self.files {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-            let root = tree.root_node();
-            let module_name = self.get_module_name(uri, source);
-
-            let mut cursor = root.walk();
-            for child in root.children(&mut cursor) {
-                if child.kind() == "type_alias_declaration" {
-                    let decl_name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-
-                    if decl_name == Some(type_name) {
-                        // Check target filter
-                        if let Some(target) = target_alias {
-                            if type_name != target.name || module_name != target.module {
-                                continue;
-                            }
-                        }
-
-                        // Found the type alias - look for the field
-                        if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                            // Find the record_type within the type expression
-                            let record_node = if type_expr.kind() == "record_type" {
-                                Some(type_expr)
-                            } else {
-                                Self::find_child_of_kind(type_expr, "record_type")
-                            };
-
-                            if let Some(record) = record_node {
-                                let mut fc = record.walk();
-                                for field_child in record.children(&mut fc) {
-                                    if field_child.kind() == "field_type" {
-                                        if let Some(name_node) =
-                                            field_child.child_by_field_name("name")
-                                        {
-                                            if let Ok(name) = name_node.utf8_text(source.as_bytes())
-                                            {
-                                                if name == field_name {
-                                                    return Some(FieldDefinition {
-                                                        name: field_name.to_string(),
-                                                        node_id: name_node.id(),
-                                                        type_alias_name: Some(
-                                                            type_name.to_string(),
-                                                        ),
-                                                        type_alias_node_id: Some(child.id()),
-                                                        module_name: module_name.clone(),
-                                                        uri: uri.to_string(),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find a child node of a specific kind (non-recursive single level search)
-    fn find_child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if child.kind() == kind {
-                return Some(child);
-            }
-            // Also check one level deep
-            let mut c2 = child.walk();
-            for grandchild in child.children(&mut c2) {
-                if grandchild.kind() == kind {
-                    return Some(grandchild);
-                }
-            }
-        }
-        None
-    }
-
-    /// Check if a node contains another node (by id)
-    fn node_contains_node(parent: Node, target: Node) -> bool {
-        if parent.id() == target.id() {
-            return true;
-        }
-        let mut cursor = parent.walk();
-        for child in parent.children(&mut cursor) {
-            if Self::node_contains_node(child, target) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Filter a field definition result by target alias.
     /// Returns Some if no target specified, or if the definition matches the target.
     fn filter_by_target_alias(
@@ -1483,265 +926,6 @@ impl TypeChecker {
     fn matches_target_alias(def: &FieldDefinition, target: &TargetTypeAlias) -> bool {
         def.type_alias_name.as_deref() == Some(target.name.as_str())
             && def.module_name == target.module
-    }
-
-    /// Get the type of a field in a type alias (as a type name string)
-    /// E.g., for Model type with field `form : Form`, returns "Form"
-    fn get_field_type_from_type_alias(
-        &self,
-        type_alias_name: &str,
-        module_name: &str,
-        field_name: &str,
-        _current_uri: &str,
-    ) -> Option<String> {
-        // Search for the type alias or custom type
-        for (uri, file) in &self.files {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-            let root = tree.root_node();
-            let file_module = self.get_module_name(uri, source);
-
-            // Check if module matches
-            if file_module != module_name {
-                continue;
-            }
-
-            let mut cursor = root.walk();
-            for child in root.children(&mut cursor) {
-                if child.kind() == "type_alias_declaration" {
-                    let name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                    if name == Some(type_alias_name) {
-                        // Found the type alias - look for the field
-                        if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                            return self.find_field_type_in_record(type_expr, field_name, source);
-                        }
-                    }
-                } else if child.kind() == "type_declaration" {
-                    let name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                    if name == Some(type_alias_name) {
-                        // Custom type - look in each variant's record
-                        let mut vc = child.walk();
-                        for variant in child.children(&mut vc) {
-                            if variant.kind() == "union_variant" {
-                                if let Some(record_type) =
-                                    self.find_record_in_union_variant(variant)
-                                {
-                                    if let Some(field_type) = self.find_field_type_in_record(
-                                        record_type,
-                                        field_name,
-                                        source,
-                                    ) {
-                                        return Some(field_type);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find field type in a record type expression
-    fn find_field_type_in_record(
-        &self,
-        record: tree_sitter::Node,
-        field_name: &str,
-        source: &str,
-    ) -> Option<String> {
-        // Look for record_type or the record itself
-        #[allow(clippy::question_mark)]
-        let record_type = if record.kind() == "record_type" {
-            record
-        } else {
-            // Descend to find record_type (can't use ? due to cursor borrow lifetime)
-            let mut cursor = record.walk();
-            let result = record
-                .children(&mut cursor)
-                .find(|c| c.kind() == "record_type");
-            match result {
-                Some(r) => r,
-                None => return None,
-            }
-        };
-
-        let mut cursor = record_type.walk();
-        for child in record_type.children(&mut cursor) {
-            if child.kind() == "field_type" {
-                let name = child
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                if name == Some(field_name) {
-                    // Found the field - get its type expression
-                    if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                        // Get the first type reference (could be a type name or upper_case_qid)
-                        let mut tc = type_expr.walk();
-                        for type_child in type_expr.children(&mut tc) {
-                            if type_child.kind() == "type_ref" {
-                                if let Some(qid) = type_child.child_by_field_name("name") {
-                                    // Get the last part of the qualified name
-                                    let mut qc = qid.walk();
-                                    #[allow(clippy::double_ended_iterator_last)]
-                                    if let Some(last) = qid.children(&mut qc).last() {
-                                        return last
-                                            .utf8_text(source.as_bytes())
-                                            .ok()
-                                            .map(|s| s.to_string());
-                                    }
-                                }
-                            } else if type_child.kind() == "upper_case_qid" {
-                                let mut qc = type_child.walk();
-                                #[allow(clippy::double_ended_iterator_last)]
-                                if let Some(last) = type_child.children(&mut qc).last() {
-                                    return last
-                                        .utf8_text(source.as_bytes())
-                                        .ok()
-                                        .map(|s| s.to_string());
-                                }
-                            }
-                        }
-                        // Fallback - get the whole text
-                        return type_expr
-                            .utf8_text(source.as_bytes())
-                            .ok()
-                            .map(|s| s.to_string());
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find a field in a type alias or custom type by type name
-    fn find_field_in_type_alias_or_custom_type(
-        &self,
-        type_name: &str,
-        field_name: &str,
-        _current_uri: &str,
-        target_alias: Option<&TargetTypeAlias>,
-    ) -> Option<FieldDefinition> {
-        // Search all indexed files
-        for (uri, file) in &self.files {
-            let Some(tree) = file.tree() else { continue };
-            let source = file.source.as_str();
-            let root = tree.root_node();
-            let module_name = self.get_module_name(uri, source);
-
-            let mut cursor = root.walk();
-            for child in root.children(&mut cursor) {
-                if child.kind() == "type_alias_declaration" {
-                    let name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                    if name == Some(type_name) {
-                        // Check target filter
-                        if let Some(target) = target_alias {
-                            if type_name != target.name || module_name != target.module {
-                                continue;
-                            }
-                        }
-                        // Found the type alias - look for the field
-                        if let Some(type_expr) = child.child_by_field_name("typeExpression") {
-                            if let Some(def) = self.find_field_in_record_type_simple(
-                                type_expr,
-                                field_name,
-                                source,
-                                uri,
-                                type_name,
-                                &module_name,
-                            ) {
-                                return Some(def);
-                            }
-                        }
-                    }
-                } else if child.kind() == "type_declaration" {
-                    let name = child
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                    if name == Some(type_name) {
-                        // Check target filter
-                        if let Some(target) = target_alias {
-                            if type_name != target.name || module_name != target.module {
-                                continue;
-                            }
-                        }
-                        // Custom type - look in variant's record
-                        let mut vc = child.walk();
-                        for variant in child.children(&mut vc) {
-                            if variant.kind() == "union_variant" {
-                                if let Some(record_type) =
-                                    self.find_record_in_union_variant(variant)
-                                {
-                                    if let Some(def) = self.find_field_in_record_type_simple(
-                                        record_type,
-                                        field_name,
-                                        source,
-                                        uri,
-                                        type_name,
-                                        &module_name,
-                                    ) {
-                                        return Some(def);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Find a field definition in a record_type node (simple version without node id)
-    fn find_field_in_record_type_simple(
-        &self,
-        record_type: tree_sitter::Node,
-        field_name: &str,
-        source: &str,
-        uri: &str,
-        type_name: &str,
-        module_name: &str,
-    ) -> Option<FieldDefinition> {
-        // First find the actual record_type node (can't use ? due to cursor borrow lifetime)
-        #[allow(clippy::question_mark)]
-        let record = if record_type.kind() == "record_type" {
-            record_type
-        } else {
-            // Descend to find record_type
-            let mut cursor = record_type.walk();
-            let result = record_type
-                .children(&mut cursor)
-                .find(|c| c.kind() == "record_type");
-            match result {
-                Some(r) => r,
-                None => return None,
-            }
-        };
-
-        let mut cursor = record.walk();
-        for child in record.children(&mut cursor) {
-            if child.kind() == "field_type" {
-                if let Some(name_node) = child.child_by_field_name("name") {
-                    let name = name_node.utf8_text(source.as_bytes()).ok()?;
-                    if name == field_name {
-                        return Some(FieldDefinition {
-                            name: field_name.to_string(),
-                            node_id: name_node.id(),
-                            type_alias_name: Some(type_name.to_string()),
-                            type_alias_node_id: None,
-                            module_name: module_name.to_string(),
-                            uri: uri.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// The definition of the field `field_name` of a value of type `ty`, as
@@ -1806,7 +990,7 @@ impl TypeChecker {
         if let [only] = declaring.as_slice() {
             return Some(only.clone());
         }
-        let file = self.files.get(uri)?;
+        let file = self.file(uri)?;
         let mut through_all = module_header::imports(file.tree()?, &file.source)
             .into_iter()
             .filter(|import| matches!(import.exposing, ExposingInfo::All))
@@ -1829,7 +1013,7 @@ impl TypeChecker {
             declaration.child_by_field_name("typeExpression")?,
             field_name,
             uri,
-            &self.files.get(uri)?.source,
+            &self.file(uri)?.source,
             type_name,
             declaration.id(),
         )
@@ -1891,7 +1075,7 @@ impl TypeChecker {
         source: &str,
     ) -> Vec<String> {
         let mut fields = Vec::new();
-        self.collect_field_accesses_recursive(variable_name, scope, source, &mut fields, 0);
+        self.collect_field_accesses_recursive(variable_name, scope, source, &mut fields);
         fields
     }
 
@@ -1901,7 +1085,6 @@ impl TypeChecker {
         node: Node,
         source: &str,
         fields: &mut Vec<String>,
-        depth: usize,
     ) {
         // Check for field_access_expr (like `user.name`)
         if node.kind() == "field_access_expr" {
@@ -1946,7 +1129,7 @@ impl TypeChecker {
         // Recurse into children
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            self.collect_field_accesses_recursive(variable_name, child, source, fields, depth + 1);
+            self.collect_field_accesses_recursive(variable_name, child, source, fields);
         }
     }
 
@@ -1979,12 +1162,12 @@ impl TypeChecker {
 
     /// Get the cached tree for a file
     pub fn get_tree(&self, uri: &str) -> Option<&Tree> {
-        self.files.get(uri).and_then(IndexedFile::tree)
+        self.file(uri).and_then(IndexedFile::tree)
     }
 
     /// Get the cached source for a file
     pub fn get_source(&self, uri: &str) -> Option<&str> {
-        self.files.get(uri).map(|file| file.source.as_str())
+        self.file(uri).map(|file| file.source.as_str())
     }
 
     /// Clear cached data for a file

@@ -493,6 +493,7 @@ impl Workspace {
 
         // Index external packages for go-to-definition support
         self.index_external_packages()?;
+        self.type_checker.know_packages(&self.external_modules);
 
         Ok(())
     }
