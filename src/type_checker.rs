@@ -13,8 +13,9 @@ use crate::binder::{bind_tree, SymbolLinks};
 use crate::inference::{infer_file, InferenceResult, InferenceScope, TypeModules};
 use crate::module_header::{self, ExposingInfo};
 use crate::parser::parse_elm;
-use crate::types::Type;
+use crate::types::{Type, UnionType};
 use declared_records::DeclaredRecords;
+use expression_types::InfixDeclaration;
 
 mod declared_records;
 mod expression_types;
@@ -83,6 +84,10 @@ struct IndexedFile {
     type_modules: OnceLock<Option<TypeModules>>,
     inference: OnceLock<Option<InferenceResult>>,
     declarable: OnceLock<DeclarableNames>,
+    /// The custom type of each variant that the file declares
+    variants: OnceLock<HashMap<String, UnionType>>,
+    /// The operators that the file declares with `infix`
+    infixes: OnceLock<HashMap<String, InfixDeclaration>>,
 }
 
 /// The names under which a file's text may declare a type or a variant: the
@@ -147,6 +152,8 @@ impl IndexedFile {
             type_modules: OnceLock::new(),
             inference: OnceLock::new(),
             declarable: OnceLock::new(),
+            variants: OnceLock::new(),
+            infixes: OnceLock::new(),
         }
     }
 
@@ -189,35 +196,6 @@ impl IndexedFile {
         self.declarable().variants.contains(name)
     }
 
-    /// The custom types of the file that have a variant called `name`
-    fn custom_types_with_variant(&self, name: &str) -> Vec<String> {
-        let Some(tree) = self.tree() else {
-            return Vec::new();
-        };
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        let owners = root
-            .children(&mut cursor)
-            .filter(|child| child.kind() == TypeKind::Custom.declaration())
-            .filter(|declaration| {
-                let mut cursor = declaration.walk();
-                let has = declaration
-                    .children_by_field_name("unionVariant", &mut cursor)
-                    .any(|variant| {
-                        variant
-                            .child_by_field_name("name")
-                            .is_some_and(|variant_name| {
-                                &self.source[variant_name.byte_range()] == name
-                            })
-                    });
-                has
-            })
-            .filter_map(|declaration| declaration.child_by_field_name("name"))
-            .map(|type_name| self.source[type_name.byte_range()].to_string())
-            .collect();
-        owners
-    }
-
     fn type_modules(&self) -> Option<&TypeModules> {
         self.type_modules
             .get_or_init(|| self.tree().map(|tree| TypeModules::of(tree, &self.source)))
@@ -243,13 +221,17 @@ fn unfold_first_param(ty: &Type) -> Option<Type> {
 pub struct TypeChecker {
     /// The indexed files by URI
     files: HashMap<String, IndexedFile>,
-    /// What the project declares under a name, worked out the first time a
-    /// question needs it, until a file changes. A field rename asks for the
-    /// same few names at each of its uses.
-    declared: Mutex<HashMap<Lookup, Vec<(String, String)>>>,
+    /// The module and the file of each type of a kind that the project
+    /// declares under a name, worked out the first time a question needs it,
+    /// until a file changes. A field rename asks for the same few names at
+    /// each of its uses.
+    declared: Mutex<Declarers>,
     /// The records that the project declares, read the first time a question
     /// that tells a record by its fields needs them, until a file changes
     records: Mutex<Option<Arc<DeclaredRecords>>>,
+    /// The files of each module of the project, by its name, read the first
+    /// time a question looks for a module, until a file changes
+    modules: Mutex<Option<Arc<ModuleFiles>>>,
     /// The modules of the project's packages, by name, read the first time
     /// a question needs one of their annotations
     packages: HashMap<String, PackageModule>,
@@ -261,6 +243,12 @@ pub struct TypeChecker {
     /// expressions each of them asks about again.
     answers: Mutex<HashMap<String, expression_types::Answers>>,
 }
+
+/// The module and the file of each type of a kind and a name
+type Declarers = HashMap<(TypeKind, String), Vec<(String, String)>>;
+
+/// The files of each module, by its name
+type ModuleFiles = HashMap<String, Vec<String>>;
 
 /// A module of one of the project's packages: its file, which is read only
 /// for the types of its values
@@ -282,23 +270,13 @@ impl PackageModule {
     }
 }
 
-/// A name that the project may declare, as `TypeChecker::declared` keeps it
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Lookup {
-    /// A type of that kind: the module and the file of each
-    Type(TypeKind, String),
-    /// A variant: the module and the custom type of each
-    Variant(String),
-    /// A module: its name and its file
-    Module(String),
-}
-
 impl TypeChecker {
     pub fn new() -> Self {
         Self {
             files: HashMap::new(),
             declared: Mutex::new(HashMap::new()),
             records: Mutex::new(None),
+            modules: Mutex::new(None),
             packages: HashMap::new(),
             package_files: HashMap::new(),
             answers: Mutex::new(HashMap::new()),
@@ -359,67 +337,63 @@ impl TypeChecker {
             .records
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .modules
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    /// What the project declares under the name of `lookup`
-    fn declared(&self, lookup: Lookup) -> Vec<(String, String)> {
+    /// The module and the file of each type called `name` of that kind
+    fn declarers(&self, kind: TypeKind, name: &str) -> Vec<(String, String)> {
         let lock = || {
             self.declared
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         };
+        let lookup = (kind, name.to_string());
         if let Some(found) = lock().get(&lookup) {
             return found.clone();
         }
-        let module_of = |uri: &str, file: &IndexedFile| self.get_module_name(uri, &file.source);
-        let found: Vec<(String, String)> = match &lookup {
-            Lookup::Type(kind, name) => self
-                .files
-                .iter()
-                .filter(|(_, file)| file.type_declaration(*kind, name).is_some())
-                .map(|(uri, file)| (module_of(uri, file), uri.clone()))
-                .collect(),
-            Lookup::Variant(name) => self
-                .files
-                .iter()
-                .filter(|(_, file)| file.may_declare_variant(name))
-                .flat_map(|(uri, file)| {
-                    let module = module_of(uri, file);
-                    file.custom_types_with_variant(name)
-                        .into_iter()
-                        .map(move |owner| (module.clone(), owner))
-                })
-                .collect(),
-            Lookup::Module(name) => self
-                .files
-                .iter()
-                .filter(|(_, file)| file.source.contains(name.as_str()))
-                .map(|(uri, file)| (module_of(uri, file), uri.clone()))
-                .filter(|(module, _)| module == name)
-                .collect(),
-        };
+        let found: Vec<(String, String)> = self
+            .files
+            .iter()
+            .filter(|(_, file)| file.type_declaration(kind, name).is_some())
+            .map(|(uri, file)| (self.get_module_name(uri, &file.source), uri.clone()))
+            .collect();
         lock().insert(lookup, found.clone());
         found
-    }
-
-    /// The module and the file of each type called `name` of that kind
-    fn declarers(&self, kind: TypeKind, name: &str) -> Vec<(String, String)> {
-        self.declared(Lookup::Type(kind, name.to_string()))
-    }
-
-    /// The module and the custom type of each variant called `name`
-    fn variant_owners(&self, name: &str) -> Vec<(String, String)> {
-        self.declared(Lookup::Variant(name.to_string()))
     }
 
     /// The file of the module called `name`, where one file alone is: of
     /// the project, or else of a package
     fn file_of_module(&self, name: &str) -> Option<&str> {
-        match self.declared(Lookup::Module(name.to_string())).as_slice() {
-            [(_, uri)] => self.files.get_key_value(uri).map(|(uri, _)| uri.as_str()),
-            [] => self.packages.get(name).map(|package| package.uri.as_str()),
+        match self.module_files().get(name).map(Vec::as_slice) {
+            Some([uri]) => self.files.get_key_value(uri).map(|(uri, _)| uri.as_str()),
+            None => self.packages.get(name).map(|package| package.uri.as_str()),
             _ => None,
         }
+    }
+
+    /// The files of each module of the project, by its name, read from the
+    /// texts of all of them the first time a question looks for a module,
+    /// until a file changes. A file that imports many modules looks for each
+    /// of them.
+    fn module_files(&self) -> Arc<ModuleFiles> {
+        let mut kept = self
+            .modules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        kept.get_or_insert_with(|| {
+            let mut index = ModuleFiles::new();
+            for (uri, file) in &self.files {
+                index
+                    .entry(self.get_module_name(uri, &file.source))
+                    .or_default()
+                    .push(uri.clone());
+            }
+            Arc::new(index)
+        })
+        .clone()
     }
 
     /// The file and the declaration of the type called `name` of that kind
@@ -835,6 +809,11 @@ impl TypeChecker {
 
     /// Get module name from the file
     fn get_module_name(&self, uri: &str, source: &str) -> String {
+        // The text tells it without a parse, for each file that a lookup of
+        // a module goes through
+        if let Some(name) = module_header::module_name_in_text(source) {
+            return name.to_string();
+        }
         if let Some(name) = self
             .get_tree(uri)
             .and_then(|tree| module_header::module_name(tree, source))
@@ -991,12 +970,14 @@ impl TypeChecker {
             return Some(only.clone());
         }
         let file = self.file(uri)?;
-        let mut through_all = module_header::imports(file.tree()?, &file.source)
-            .into_iter()
+        let mut through_all = file
+            .type_modules()?
+            .imports()
+            .iter()
             .filter(|import| matches!(import.exposing, ExposingInfo::All))
             .filter(|import| declaring.contains(&import.module_name));
         match (through_all.next(), through_all.next()) {
-            (Some(import), None) => Some(import.module_name),
+            (Some(import), None) => Some(import.module_name.clone()),
             _ => None,
         }
     }

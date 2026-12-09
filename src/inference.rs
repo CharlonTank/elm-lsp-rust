@@ -78,6 +78,16 @@ impl TypeModules {
         module.to_string()
     }
 
+    /// The name of the module
+    pub fn own_module(&self) -> &str {
+        &self.own_module
+    }
+
+    /// The imports of the module, in the order it writes them
+    pub fn imports(&self) -> &[ImportInfo] {
+        &self.imports
+    }
+
     /// The modules that the qualifier `qualifier` names, as `List.map` may be
     /// the List module's or, with `import List.Extra as List`, that one's:
     /// the imports under that alias or that name, then the default import of
