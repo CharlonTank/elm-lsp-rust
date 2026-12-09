@@ -23,6 +23,7 @@ const CMD_RENAME_FUNCTION: &str = "elm.renameFunction";
 const CMD_NOTIFY_FILE_RENAMED: &str = "elm.notifyFileRenamed";
 const CMD_GENERATE_ERD: &str = "elm.generateErd";
 const CMD_PREPARE_REMOVE_FIELD: &str = "elm.prepareRemoveField";
+const CMD_FIELD_RECORDS_LEFT_BEHIND: &str = "elm.fieldRecordsLeftBehind";
 const CMD_REMOVE_FIELD: &str = "elm.removeField";
 const CMD_PREPARE_ADD_VARIANT: &str = "elm.prepareAddVariant";
 const CMD_ADD_VARIANT: &str = "elm.addVariant";
@@ -773,6 +774,7 @@ impl LanguageServer for ElmLanguageServer {
                         CMD_MOVE_FILE.to_string(),
                         CMD_GENERATE_ERD.to_string(),
                         CMD_PREPARE_REMOVE_FIELD.to_string(),
+                        CMD_FIELD_RECORDS_LEFT_BEHIND.to_string(),
                         CMD_REMOVE_FIELD.to_string(),
                         CMD_PREPARE_ADD_VARIANT.to_string(),
                         CMD_ADD_VARIANT.to_string(),
@@ -2573,6 +2575,46 @@ impl LanguageServer for ElmLanguageServer {
                         "error": e
                     }))),
                 }
+            }
+            CMD_FIELD_RECORDS_LEFT_BEHIND => {
+                // Expected arguments: [uri, line, character], the position of
+                // a field that is about to change
+                if params.arguments.len() != 3 {
+                    return Ok(Some(serde_json::json!({
+                        "success": false,
+                        "error": "Expected 3 arguments: uri, line, character"
+                    })));
+                }
+                let uri_str: String = serde_json::from_value(params.arguments[0].clone())
+                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+                let line: u32 = serde_json::from_value(params.arguments[1].clone())
+                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+                let character: u32 = serde_json::from_value(params.arguments[2].clone())
+                    .map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+                let uri = Url::parse(&uri_str).map_err(|e| {
+                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
+                })?;
+                let position = Position { line, character };
+                let found = self.documents.get(&uri).and_then(|doc| {
+                    let ws = self.workspace.read().ok()?;
+                    let workspace = ws.as_ref()?;
+                    let field = workspace.get_field_at_position(&uri, position, &doc.text)?;
+                    Some((
+                        field.definition.type_alias_name.clone(),
+                        workspace.records_left_behind(&field.definition),
+                    ))
+                });
+                Ok(Some(match found {
+                    Some((alias, records)) => serde_json::json!({
+                        "success": true,
+                        "typeName": alias,
+                        "records": records
+                    }),
+                    None => serde_json::json!({
+                        "success": false,
+                        "error": format!("No field found at line {}", line + 1)
+                    }),
+                }))
             }
             CMD_PREPARE_REMOVE_FIELD => {
                 // Expected arguments: [uri, line, character]

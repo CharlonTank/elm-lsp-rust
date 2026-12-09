@@ -125,7 +125,7 @@ newName: "newFunctionName"
 ```
 
 #### elm_rename_field
-Rename a record field across all files (type-aware). The variable that a record pattern such as `{ width }` binds is renamed with its uses. The rename is refused where the record has a field of the new name, or where a pattern's variable would take a name already in use there.
+Rename a record field across all files (type-aware). The variable that a record pattern such as `{ width }` binds is renamed with its uses. The rename is refused where the record has a field of the new name, or where a pattern's variable would take a name already in use there. The result names the extensible records `{ a | … }` that it left as they were, as their function is given records of the alias and of another type: compile, then decide for each.
 ```
 file_path: "/path/to/File.elm"
 line: 28

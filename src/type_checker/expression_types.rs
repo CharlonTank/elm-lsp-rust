@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-use super::{FieldDefinition, IndexedFile, TypeChecker, TypeKind};
+use super::{FieldDefinition, IndexedFile, TargetTypeAlias, TypeChecker, TypeKind};
 use crate::inference::InferenceScope;
 use crate::module_header::{self, ExposingInfo};
 use crate::pattern_scope::{self, binding_pattern, binds, declared_name, parameters};
@@ -1150,8 +1150,48 @@ impl TypeChecker {
         record: Node,
         source: &str,
     ) -> Option<Type> {
-        // The type of the parameter that holds the record, between the arrows
-        // of the annotation, of which only the first one is called a part
+        let held = self.parameter_holding(uri, record, source)?;
+        let refined = self.parameter_type(uri, held.declaration, held.index, source, STEPS)?;
+        Self::settled(&held.annotated, &refined, &held.fields).cloned()
+    }
+
+    /// Whether a use of the function whose annotation writes the record type
+    /// `record` in a parameter gives a record of the alias `target` there
+    pub fn record_given_alias(
+        &self,
+        uri: &str,
+        record: Node,
+        source: &str,
+        target: &TargetTypeAlias,
+    ) -> bool {
+        let Some(held) = self.parameter_holding(uri, record, source) else {
+            return false;
+        };
+        let uses = self.uses_of_function(uri, held.declaration, source);
+        uses.into_iter().flatten().any(|(at, function)| {
+            let given = self.file(at).and_then(|file| {
+                self.parameter_given(at, function, held.index, &file.source, STEPS)
+            });
+            given.is_some_and(|given| {
+                let given = self.with_records_settled(&given);
+                matches!(
+                    Self::settled(&held.annotated, &given, &held.fields),
+                    Some(Type::Union(alias))
+                        if alias.name == target.name && alias.module == target.module
+                )
+            })
+        })
+    }
+
+    /// The parameter of the annotated function whose type holds the record
+    /// type `record`, between the arrows of the annotation, of which only
+    /// the first one is called a part. None for what the function gives.
+    fn parameter_holding<'t>(
+        &self,
+        uri: &str,
+        record: Node<'t>,
+        source: &'t str,
+    ) -> Option<HeldRecord<'t>> {
         let mut part = record;
         let arrows = loop {
             let parent = part.parent()?;
@@ -1181,14 +1221,18 @@ impl TypeChecker {
         let Type::Function(function) = self.annotated_type(uri, annotation)? else {
             return None;
         };
-        let refined = self.parameter_type(uri, declaration, index, source, STEPS)?;
         let mut cursor = record.walk();
-        let fields: Vec<&str> = record
+        let fields = record
             .children_by_field_name("fieldType", &mut cursor)
             .filter_map(|field| field.child_by_field_name("name"))
             .map(|name| &source[name.byte_range()])
             .collect();
-        Self::settled(function.params.get(index)?, &refined, &fields).cloned()
+        Some(HeldRecord {
+            declaration,
+            index,
+            annotated: function.params.get(index)?.clone(),
+            fields,
+        })
     }
 
     /// The type of the parameter `index` of a function, from the uses that
@@ -1258,31 +1302,8 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        let name = declared_name(declaration, source)?;
-        // A function of a `let` is used in the `let`, and one of the module
-        // in the module, which must not expose it
-        let scope = declaration.parent()?;
-        let elsewhere = match scope.kind() {
-            "let_in_expr" => Vec::new(),
-            "file" => {
-                let tree = self.file(uri)?.tree()?;
-                if module_header::exposing(tree, source).exposes_value(name) {
-                    self.uses_elsewhere(uri, name)
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => return None,
-        };
-        // Within its own body the function has one type, which a call there
-        // gives as well as it is given
-        let within = declaration.byte_range();
-        let here = pattern_scope::variable_uses(scope, name, source)
-            .into_iter()
-            .filter(|function| !within.contains(&function.start_byte()))
-            .map(|function| (uri, function));
         let mut found: Option<Type> = None;
-        for (at, function) in here.chain(elsewhere) {
+        for (at, function) in self.uses_of_function(uri, declaration, source)? {
             let at_source = &self.file(at)?.source;
             let given = self.parameter_given(at, function, index, at_source, steps)?;
             if matches!(given, Type::Var(_)) {
@@ -1301,6 +1322,38 @@ impl TypeChecker {
             });
         }
         found
+    }
+
+    /// The uses of the function that `declaration` declares, each as its file
+    /// and its name there: in its `let`, or in its module and in the modules
+    /// that import it where its module exposes it. Not those in its own
+    /// body, where the function has the one type that it is given.
+    fn uses_of_function<'s>(
+        &'s self,
+        uri: &'s str,
+        declaration: Node<'s>,
+        source: &'s str,
+    ) -> Option<Vec<(&'s str, Node<'s>)>> {
+        let name = declared_name(declaration, source)?;
+        let scope = declaration.parent()?;
+        let elsewhere = match scope.kind() {
+            "let_in_expr" => Vec::new(),
+            "file" => {
+                let tree = self.file(uri)?.tree()?;
+                if module_header::exposing(tree, source).exposes_value(name) {
+                    self.uses_elsewhere(uri, name)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => return None,
+        };
+        let within = declaration.byte_range();
+        let here = pattern_scope::variable_uses(scope, name, source)
+            .into_iter()
+            .filter(|function| !within.contains(&function.start_byte()))
+            .map(|function| (uri, function));
+        Some(here.chain(elsewhere).collect())
     }
 
     /// The type that a use of a function gives its parameter `index`: the
@@ -1777,6 +1830,18 @@ struct Infix {
     /// Whether `a op b op c` is `(a op b) op c`
     left: bool,
     function: Type,
+}
+
+/// The parameter of an annotated function whose type holds a record type
+/// that the annotation writes
+struct HeldRecord<'t> {
+    /// The declaration of the function
+    declaration: Node<'t>,
+    index: usize,
+    /// The parameter's type, as the annotation writes it
+    annotated: Type,
+    /// The fields of the record
+    fields: Vec<&'t str>,
 }
 
 /// What the `infix` declaration of an operator says: how it binds, and the

@@ -19,6 +19,18 @@ pub struct FieldInfo {
     pub definition: FieldDefinition,
 }
 
+/// An extensible record, `{ a | … }`, that a change of one of its fields
+/// leaves as it is
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecordLeftBehind {
+    pub uri: String,
+    /// The line of the field, counted from 0
+    pub line: u32,
+    /// The function, port or alias whose annotation writes the record
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_in: Option<String>,
+}
+
 /// Result of a move function operation
 #[derive(Debug)]
 pub struct MoveResult {
