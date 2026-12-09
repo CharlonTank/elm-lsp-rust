@@ -5,6 +5,7 @@ pub mod document;
 pub mod inference;
 pub mod module_header;
 pub mod parser;
+pub mod pattern_scope;
 pub mod server;
 pub mod type_checker;
 pub mod types;

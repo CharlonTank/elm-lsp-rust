@@ -301,7 +301,7 @@ impl<'a> InferenceScope<'a> {
         }
     }
 
-    fn parse_type_node(&self, node: Node) -> Type {
+    pub(crate) fn parse_type_node(&self, node: Node) -> Type {
         match node.kind() {
             "type_ref" => {
                 // Get the type name

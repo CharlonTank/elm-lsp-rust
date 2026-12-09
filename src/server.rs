@@ -1402,17 +1402,49 @@ impl LanguageServer for ElmLanguageServer {
                             new_name
                         );
 
+                        if new_name != field_info.name
+                            && workspace
+                                .record_fields(&field_info.definition)
+                                .contains(&new_name)
+                        {
+                            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                                "Cannot rename field {} to {}: {} has a field {} already",
+                                field_info.name,
+                                new_name,
+                                field_info
+                                    .definition
+                                    .type_alias_name
+                                    .as_deref()
+                                    .unwrap_or("its record"),
+                                new_name
+                            )));
+                        }
+
                         // Find all field references using type inference
                         let refs = workspace
                             .find_field_references(&field_info.name, &field_info.definition);
 
+                        // A record pattern binds a variable of the field's name, which
+                        // could clash with a name that is taken where it binds it
+                        let clashes = workspace.record_patterns_taking(&refs, &new_name);
+                        if !clashes.is_empty() {
+                            return Err(tower_lsp::jsonrpc::Error::invalid_params(format!(
+                                "Cannot rename field {} to {}: these record patterns would bind \
+                                 a variable {}, a name that is taken where they bind it: {}. \
+                                 Rename that name first, or take the record apart otherwise there",
+                                field_info.name,
+                                new_name,
+                                new_name,
+                                clashes.join(", ")
+                            )));
+                        }
+
                         let mut changes: std::collections::HashMap<Url, Vec<TextEdit>> =
                             std::collections::HashMap::new();
 
+                        // The references hold the uses of the variable that a record pattern
+                        // binds as well
                         for r in refs {
-                            // Note: For record pattern fields like `{ email }`, the bound variable
-                            // usages in the function scope are automatically included by
-                            // find_field_references via find_variable_usages_in_scope.
                             changes.entry(r.uri).or_default().push(TextEdit {
                                 range: r.range,
                                 new_text: new_name.clone(),
@@ -2580,30 +2612,8 @@ impl LanguageServer for ElmLanguageServer {
                     let can_remove = all_fields.len() > 1;
 
                     // Group usages by type
-                    let definition_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::Definition)
-                        .count();
-                    let field_access_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::FieldAccess)
-                        .count();
-                    let field_accessor_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::FieldAccessor)
-                        .count();
-                    let record_pattern_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordPattern)
-                        .count();
-                    let record_literal_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordLiteral)
-                        .count();
-                    let record_update_count = usages
-                        .iter()
-                        .filter(|u| u.usage_type == crate::workspace::FieldUsageType::RecordUpdate)
-                        .count();
+                    use crate::workspace::FieldUsageType as Use;
+                    let count = |kind: Use| usages.iter().filter(|u| u.usage_type == kind).count();
 
                     Ok(Some(serde_json::json!({
                         "success": true,
@@ -2613,12 +2623,13 @@ impl LanguageServer for ElmLanguageServer {
                         "otherFields": other_fields,
                         "canRemove": can_remove,
                         "usages": usages,
-                        "definitionCount": definition_count,
-                        "fieldAccessCount": field_access_count,
-                        "fieldAccessorCount": field_accessor_count,
-                        "recordPatternCount": record_pattern_count,
-                        "recordLiteralCount": record_literal_count,
-                        "recordUpdateCount": record_update_count,
+                        "definitionCount": count(Use::Definition),
+                        "fieldAccessCount": count(Use::FieldAccess),
+                        "fieldAccessorCount": count(Use::FieldAccessor),
+                        "recordPatternCount": count(Use::RecordPattern),
+                        "patternVariableCount": count(Use::PatternVariable),
+                        "recordLiteralCount": count(Use::RecordLiteral),
+                        "recordUpdateCount": count(Use::RecordUpdate),
                         "totalUsages": usages.len()
                     })))
                 } else {

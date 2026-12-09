@@ -1550,7 +1550,7 @@ test("a renamed field follows its record's type through an alias, an exposing li
 // A field rename goes by the type of the record, and leaves the uses whose type it does not work
 // out: in a chain, in a pattern that is no argument of a function, and on what such a pattern
 // binds. Until it reads those types, this fails.
-test.todo("a renamed field is renamed wherever its record is taken apart", async (t) => {
+test("a renamed field is renamed wherever its record is taken apart", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Sizes.elm");
   const lines = [
@@ -1571,6 +1571,122 @@ test.todo("a renamed field is renamed wherever its record is taken apart", async
   const renamed = await callTool(client, "elm_rename_field", { file_path: file, line: 4, character: 6, old_name: "width", newName: "breadth" });
   assert.equal(renamed.isError, false, renamed.text);
   assert.equal(readFileSync(file, "utf-8"), lines.join("\n").replaceAll("width", "breadth"));
+});
+
+test("a renamed field is followed through the patterns, lambdas and lets of another module", async (t) => {
+  const project = copyFixture(t);
+  const shapes = join(project, "src/Shapes.elm");
+  const uses = join(project, "src/Uses.elm");
+  const shapeLines = [
+    ...["module Shapes exposing (Box, Shape(..), Size)", "", ""],
+    ...["type alias Size =", "    { width : Float", "    , height : Float", "    }", "", ""],
+    ...["type alias Box =", "    { size : Size", "    , label : String", "    }", "", ""],
+    ...["type Shape", "    = Square Size", "    | Framed Box", "    | Dot", ""],
+  ];
+  const useLines = [
+    ...["module Uses exposing (area, fold, framed, grown, head)", "", "import Dict exposing (Dict)", "import Shapes exposing (..)", "", ""],
+    ...["head : List ( String, Maybe Size ) -> Float", "head pairs =", "    case pairs of", "        ( _, Just { width } ) :: _ ->", "            width", "", "        _ ->", "            0", "", ""],
+    ...["framed : Shape -> Float", "framed shape =", "    case shape of", "        Framed { size } ->", "            size.width", ""],
+    ...["        (Square inner) as whole ->", "            inner.width", "", "        Dot ->", "            0", "", ""],
+    ...["fold : Dict String Size -> List Float", "fold sizes =", "    sizes", "        |> Dict.foldl (\\_ size total -> size.width :: total) []", "", ""],
+    ...["grown : List Box -> List Box", "grown boxes =", "    List.map (\\box -> { box | size = { width = box.size.width * 2, height = box.size.height } }) boxes", "", ""],
+    ...["area : Box -> Float", "area box =", "    let", "        size =", "            box.size", "    in", "    size.width * size.height", ""],
+  ];
+  writeFileSync(shapes, shapeLines.join("\n"));
+  writeFileSync(uses, useLines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: shapes, line: 4, character: 6, old_name: "width", newName: "breadth" });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.equal(readFileSync(shapes, "utf-8"), shapeLines.join("\n").replace("width", "breadth"));
+  assert.equal(readFileSync(uses, "utf-8"), useLines.join("\n").replaceAll("width", "breadth"));
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: uses }), { text: "No errors or warnings", isError: false });
+});
+
+test("a field rename leaves all as it was where a pattern's variable would take a name in use", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Scales.elm");
+  const lines = [
+    ...["module Scales exposing (Size, scale, wide)", "", ""],
+    ...["type alias Size =", "    { width : Float", "    , height : Float", "    }", "", ""],
+    ...["wide : Maybe Size -> Float", "wide maybe =", "    case maybe of", "        Just { width } ->", "            width * scale", "", "        Nothing ->", "            0", "", ""],
+    ...["scale : Float", "scale =", "    2", ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: file, line: 4, character: 6, old_name: "width", newName: "scale" });
+  assert.deepEqual(renamed, {
+    text: `Cannot rename field width to scale: these record patterns would bind a variable scale, a name that is taken where they bind it: ${file}:13. Rename that name first, or take the record apart otherwise there`,
+    isError: true,
+  });
+  assert.equal(readFileSync(file, "utf-8"), lines.join("\n"));
+
+  const onto = await callTool(client, "elm_rename_field", { file_path: file, line: 4, character: 6, old_name: "width", newName: "height" });
+  assert.deepEqual(onto, { text: "Cannot rename field width to height: Size has a field height already", isError: true });
+  assert.equal(readFileSync(file, "utf-8"), lines.join("\n"));
+});
+
+test("a removed field's variable becomes Debug.todo where a record pattern bound it", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Sizes.elm");
+  const lines = [
+    ...["module Sizes exposing (Size, grow, wide)", "", ""],
+    ...["type alias Size =", "    { width : Float", "    , height : Float", "    }", "", ""],
+    ...["wide : Maybe Size -> Float", "wide maybe =", "    case maybe of", "        Just { width, height } ->", "            width * height", "", "        Nothing ->", "            0", "", ""],
+    // A literal of a value with a pipe in it is no update
+    ...["grow : Size -> Size", "grow ({ width } as size) =", "    { size | height = width |> (*) 2 }", ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const removed = await callTool(client, "elm_remove_field", { file_path: file, line: 4, character: 6, field_name: "width" });
+  assert.equal(removed.isError, false, removed.text);
+  const todo = '(Debug.todo "FIXME: Field Removal: width")';
+  assert.equal(
+    readFileSync(file, "utf-8"),
+    lines
+      .join("\n")
+      .replace("    { width : Float\n    , height : Float", "    { height : Float")
+      .replace("Just { width, height } ->\n            width *", `Just { height } ->\n            ${todo} *`)
+      .replace("grow ({ width } as size)", "grow (_ as size)")
+      .replace("height = width |>", `height = ${todo} |>`),
+  );
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("an extensible record of the alias's fields follows a rename, and becomes its variable without its only field", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Stamps.elm");
+  const lines = [
+    ...["module Stamps exposing (Stamp, stamp)", "", ""],
+    ...["type alias Stamp =", "    { bornAt : Int", "    , label : String", "    }", "", ""],
+    // age has no annotation, and stamp alone calls it
+    ...["age : { a | bornAt : Int } -> Int", "age record =", "    record.bornAt", "", ""],
+    ...["older value =", "    value.bornAt + 1", "", ""],
+    ...["stamp : Stamp -> Int", "stamp value =", "    age value + older value", ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+  const text = () => readFileSync(file, "utf-8");
+
+  const renamed = await callTool(client, "elm_rename_field", { file_path: file, line: 4, character: 6, old_name: "bornAt", newName: "createdAt" });
+  assert.equal(renamed.isError, false, renamed.text);
+  assert.equal(text(), lines.join("\n").replaceAll("bornAt", "createdAt"));
+
+  const removed = await callTool(client, "elm_remove_field", { file_path: file, line: 4, character: 6, field_name: "createdAt" });
+  assert.equal(removed.isError, false, removed.text);
+  const todo = '(Debug.todo "FIXME: Field Removal: createdAt")';
+  assert.equal(
+    text(),
+    lines
+      .join("\n")
+      .replace("    { bornAt : Int\n    , label : String", "    { label : String")
+      .replace("age : { a | bornAt : Int } -> Int", "age : a -> Int")
+      .replace("record.bornAt", todo)
+      .replace("value.bornAt", todo),
+  );
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
 });
 
 test("a field is not taken for one of another alias where the record's type is unknown", async (t) => {

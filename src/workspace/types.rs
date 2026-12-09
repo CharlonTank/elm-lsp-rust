@@ -284,6 +284,8 @@ pub enum FieldUsageType {
     FieldAccessor,
     /// Field in record pattern: { name }
     RecordPattern,
+    /// A use of the variable that a record pattern binds: { name } -> name
+    PatternVariable,
     /// Field in record update: { user | name = x }
     RecordUpdate,
 }
