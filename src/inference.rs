@@ -62,11 +62,7 @@ impl TypeModules {
     /// does not tell.
     pub fn module_of(&self, qualifier: Option<&str>, name: &str) -> String {
         let module = match qualifier {
-            Some(qualifier) => self
-                .imports
-                .iter()
-                .find(|import| import.alias.as_deref() == Some(qualifier))
-                .map_or(qualifier, |import| import.module_name.as_str()),
+            Some(qualifier) => self.modules_named(qualifier)[0],
             None if self.own_types.contains(name) => self.own_module.as_str(),
             None => self
                 .imports
@@ -75,9 +71,71 @@ impl TypeModules {
                     matches!(import.exposing, module_header::ExposingInfo::Explicit(_))
                         && import.exposing.exposes_type(name)
                 })
-                .map_or("", |import| import.module_name.as_str()),
+                .map(|import| import.module_name.as_str())
+                .or_else(|| default_type(name))
+                .unwrap_or(""),
         };
         module.to_string()
+    }
+
+    /// The modules that the qualifier `qualifier` names, as `List.map` may be
+    /// the List module's or, with `import List.Extra as List`, that one's:
+    /// the imports under that alias or that name, then the default import of
+    /// that name. The qualifier itself where none does.
+    pub fn modules_named<'s>(&'s self, qualifier: &'s str) -> Vec<&'s str> {
+        let mut modules: Vec<&str> = Vec::new();
+        let imported = self.imports.iter().filter(|import| match &import.alias {
+            Some(alias) => alias == qualifier,
+            None => import.module_name == qualifier,
+        });
+        for module in imported
+            .map(|import| import.module_name.as_str())
+            .chain(default_module(qualifier))
+        {
+            if !modules.contains(&module) {
+                modules.push(module);
+            }
+        }
+        if modules.is_empty() {
+            modules.push(qualifier);
+        }
+        modules
+    }
+}
+
+/// The module that every Elm module imports under the name `name` without
+/// writing it: `import List`, and `import Platform.Cmd as Cmd`
+fn default_module(name: &str) -> Option<&'static str> {
+    match name {
+        "Cmd" => Some("Platform.Cmd"),
+        "Sub" => Some("Platform.Sub"),
+        "Basics" => Some("Basics"),
+        "List" => Some("List"),
+        "Maybe" => Some("Maybe"),
+        "Result" => Some("Result"),
+        "String" => Some("String"),
+        "Char" => Some("Char"),
+        "Tuple" => Some("Tuple"),
+        "Debug" => Some("Debug"),
+        "Platform" => Some("Platform"),
+        _ => None,
+    }
+}
+
+/// The module of a type that every Elm module imports by name without
+/// writing it, as `import Result exposing (Result(..))`
+pub(crate) fn default_type(name: &str) -> Option<&'static str> {
+    match name {
+        "Int" | "Float" | "Bool" | "Order" | "Never" => Some("Basics"),
+        "List" => Some("List"),
+        "Maybe" => Some("Maybe"),
+        "Result" => Some("Result"),
+        "String" => Some("String"),
+        "Char" => Some("Char"),
+        "Program" => Some("Platform"),
+        "Cmd" => Some("Platform.Cmd"),
+        "Sub" => Some("Platform.Sub"),
+        _ => None,
     }
 }
 

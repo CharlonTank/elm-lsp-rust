@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{FieldDefinition, TargetTypeAlias, TypeChecker};
+use super::{FieldDefinition, TypeChecker};
 
 /// A record that a type alias is, or that a variant of a custom type holds
 #[derive(Debug)]
@@ -36,11 +36,6 @@ impl DeclaredRecord {
             module_name: self.module.clone(),
             uri: self.uri.clone(),
         })
-    }
-
-    /// Whether it is the type that `target` names
-    fn is(&self, target: &TargetTypeAlias) -> bool {
-        self.type_name == target.name && self.module == target.module
     }
 }
 
@@ -146,20 +141,6 @@ impl TypeChecker {
             }
         }
         found
-    }
-
-    /// Whether the type `target` has a field `field`, and how many other
-    /// aliases and custom types have one
-    pub(super) fn count_field_candidates(
-        &self,
-        field: &str,
-        target: &TargetTypeAlias,
-    ) -> (bool, usize) {
-        let records = self.declared_records();
-        let (target_has, others): (Vec<_>, Vec<_>) = records
-            .first_of_each(field, |_| true)
-            .partition(|record| record.is(target));
-        (!target_has.is_empty(), others.len())
     }
 
     /// The type alias, or the custom type around a record, that holds all the

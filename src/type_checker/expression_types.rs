@@ -10,7 +10,7 @@
 //! Where something on the way is not known, it gives nothing rather than a
 //! guess.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -46,6 +46,38 @@ thread_local! {
     /// The parameters of functions without annotations whose calls are
     /// being read, the function's file, where it starts and which parameter
     static READING_CALLS: RefCell<HashSet<(String, usize, usize)>> = RefCell::new(HashSet::new());
+    /// Whether the question being answered ran out of steps or met a
+    /// question that was still being answered, so that its answer holds
+    /// only where it was asked
+    static CUT_SHORT: Cell<bool> = const { Cell::new(false) };
+    /// The questions being answered, which a question that they ask comes
+    /// back to where an expression's type is told by itself
+    static ASKING: RefCell<HashSet<(Question, usize)>> = RefCell::new(HashSet::new());
+}
+
+/// An answer to a question about an expression, which holds everywhere, or
+/// `within` as many steps as it was found in
+#[derive(Clone)]
+pub(super) struct Answer {
+    found: Option<Type>,
+    within: Option<usize>,
+}
+
+/// The answers about the expressions of a file, by question and expression
+pub(super) type Answers = HashMap<(Question, usize), Answer>;
+
+/// The questions about an expression whose answers are kept
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Question {
+    /// The type of the expression
+    Type,
+    /// The type that the place of the expression asks of it
+    Asked,
+}
+
+fn cut_short() -> Option<Type> {
+    CUT_SHORT.with(|cut| cut.set(true));
+    None
 }
 
 /// The steps from an expression to the variables, patterns and expressions
@@ -74,7 +106,66 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        let steps = steps.checked_sub(1)?;
+        let Some(steps) = steps.checked_sub(1) else {
+            return cut_short();
+        };
+        self.remembered(Question::Type, uri, expression, steps, || {
+            self.type_of_expression_once(uri, expression, source, steps)
+        })
+    }
+
+    /// The answer to `question` about `expression`, as it was found before
+    /// or as `answer` finds it in `steps`. An answer that ran out of steps,
+    /// or met a question still being answered, holds for a question asked
+    /// with as many steps or fewer; another one holds everywhere.
+    fn remembered(
+        &self,
+        question: Question,
+        uri: &str,
+        expression: Node,
+        steps: usize,
+        answer: impl FnOnce() -> Option<Type>,
+    ) -> Option<Type> {
+        let key = (question, expression.id());
+        let answers = || {
+            self.answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if let Some(known) = answers().get(uri).and_then(|known| known.get(&key)) {
+            match known.within {
+                None => return known.found.clone(),
+                Some(within) if steps <= within => {
+                    CUT_SHORT.with(|cut| cut.set(true));
+                    return known.found.clone();
+                }
+                Some(_) => {}
+            }
+        }
+        if !ASKING.with(|asking| asking.borrow_mut().insert(key)) {
+            return cut_short();
+        }
+        let outer = CUT_SHORT.with(|cut| cut.replace(false));
+        let found = answer();
+        let cut = CUT_SHORT.with(|cut| cut.replace(outer || cut.get()));
+        ASKING.with(|asking| asking.borrow_mut().remove(&key));
+        answers().entry(uri.to_string()).or_default().insert(
+            key,
+            Answer {
+                found: found.clone(),
+                within: cut.then_some(steps),
+            },
+        );
+        found
+    }
+
+    fn type_of_expression_once(
+        &self,
+        uri: &str,
+        expression: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
         match expression.kind() {
             "parenthesized_expr" => {
                 self.type_of_expression_within(uri, expression.named_child(0)?, source, steps)
@@ -89,31 +180,110 @@ impl TypeChecker {
                     None if starts_lowercase(name) => {
                         self.type_of_variable(uri, name, expression, source, steps)
                     }
-                    _ => None,
+                    _ => self.type_of_constructor(uri, name),
                 }
             }
-            // A function given all its arguments gives what its annotation
-            // returns, and given fewer, a function of the others
+            // A function given all its arguments gives what it returns, and
+            // given fewer, a function of the others, with the type variables
+            // that the arguments it is given tell
             "function_call_expr" => {
                 let target = expression.child_by_field_name("target")?;
-                let Type::Function(function) =
-                    self.type_of_expression_within(uri, target, source, steps)?
-                else {
-                    return None;
-                };
+                let function = self.type_of_expression_within(uri, target, source, steps)?;
                 let mut cursor = expression.walk();
-                let given = expression
+                let given: Vec<Option<Type>> = expression
                     .children_by_field_name("arg", &mut cursor)
-                    .count();
-                match given.cmp(&function.params.len()) {
-                    std::cmp::Ordering::Equal => Some(*function.ret),
-                    std::cmp::Ordering::Less => Some(Type::function(
-                        function.params[given..].to_vec(),
-                        *function.ret,
-                    )),
-                    std::cmp::Ordering::Greater => None,
-                }
+                    .map(|argument| self.type_of_expression_within(uri, argument, source, steps))
+                    .collect();
+                apply(&function, &given)
             }
+            "bin_op_expr" => self.type_of_pipeline(uri, expression, source, steps),
+            "tuple_expr" => {
+                let mut cursor = expression.walk();
+                let types = expression
+                    .children_by_field_name("expr", &mut cursor)
+                    .map(|part| {
+                        self.type_of_expression_within(uri, part, source, steps)
+                            .unwrap_or_else(Type::fresh_var)
+                    })
+                    .collect();
+                Some(Type::Tuple(TupleType { types, alias: None }))
+            }
+            "list_expr" => {
+                let mut cursor = expression.walk();
+                let elements: Vec<Node> = expression
+                    .children_by_field_name("exprList", &mut cursor)
+                    .collect();
+                let element = self.first_known(uri, &elements, source, steps);
+                Some(Type::list(element.unwrap_or_else(Type::fresh_var)))
+            }
+            // The branches of a `case` or an `if` give values of one type
+            "case_of_expr" => {
+                let mut cursor = expression.walk();
+                let values: Vec<Node> = expression
+                    .children_by_field_name("branch", &mut cursor)
+                    .filter_map(|branch| branch.child_by_field_name("expr"))
+                    .collect();
+                self.first_known(uri, &values, source, steps)
+            }
+            "if_else_expr" => {
+                let mut cursor = expression.walk();
+                let parts: Vec<Node> = expression
+                    .children_by_field_name("exprList", &mut cursor)
+                    .collect();
+                // A condition, then its value, and the value of the last `else`
+                let values: Vec<Node> = parts
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .chain(parts.last())
+                    .copied()
+                    .collect();
+                self.first_known(uri, &values, source, steps)
+            }
+            "let_in_expr" => {
+                let body = expression.child_by_field_name("body")?;
+                self.type_of_expression_within(uri, body, source, steps)
+            }
+            // An accessor takes the record that its place gives it
+            "field_accessor_function_expr" => {
+                let asked = self.expected_type_within(uri, expression, source, steps)?;
+                let record = unfold(&asked).0.into_iter().next()?;
+                let ty = self.field_type(uri, &record, accessed_field(expression, source)?)?;
+                Some(Type::function(vec![record], ty))
+            }
+            // What a lambda gives, whose parameters its place tells
+            "anonymous_function_expr" => {
+                let body = expression.child_by_field_name("expr")?;
+                let ret = self.type_of_expression_within(uri, body, source, steps)?;
+                let mut cursor = expression.walk();
+                let params = expression
+                    .children_by_field_name("param", &mut cursor)
+                    .map(|_| Type::fresh_var())
+                    .collect();
+                Some(Type::function(params, ret))
+            }
+            // An update has the type of the record it updates, and a record
+            // that is written out has the fields it gives
+            "record_expr" => match expression.child_by_field_name("baseRecord") {
+                Some(base) => self.type_of_expression_within(uri, base, source, steps),
+                None => {
+                    let mut cursor = expression.walk();
+                    let fields = expression
+                        .children_by_field_name("field", &mut cursor)
+                        .filter_map(|field| {
+                            let name = field.child_by_field_name("name")?;
+                            let value = field
+                                .child_by_field_name("expression")
+                                .and_then(|value| {
+                                    self.type_of_expression_within(uri, value, source, steps)
+                                })
+                                .unwrap_or_else(Type::fresh_var);
+                            Some((source[name.byte_range()].to_string(), value))
+                        })
+                        .collect();
+                    Some(Type::record(fields))
+                }
+            },
             "field_access_expr" => {
                 let target = expression.child_by_field_name("target")?;
                 let record = self.type_of_expression_within(uri, target, source, steps)?;
@@ -126,6 +296,297 @@ impl TypeChecker {
             }
             _ => None,
         }
+    }
+
+    /// The type of `expressions`, which all have one type: the branches of
+    /// a `case`, the elements of a list. The first one that the types of its
+    /// parts tell, as `Just size` after `Nothing`, or else the first one known.
+    fn first_known(
+        &self,
+        uri: &str,
+        expressions: &[Node],
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let mut partly = None;
+        for expression in expressions {
+            match self.type_of_expression_within(uri, *expression, source, steps) {
+                Some(ty) if !has_variables(&ty) => return Some(ty),
+                Some(ty) if partly.is_none() && !matches!(ty, Type::Var(_)) => partly = Some(ty),
+                _ => {}
+            }
+        }
+        partly
+    }
+
+    /// The type of a pipeline whose operators are all `|>`, `input |> f |> g`,
+    /// or all `<|`, `g <| f <| input`: what the last function gives
+    fn type_of_pipeline(
+        &self,
+        uri: &str,
+        pipeline: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let operands = Self::chain(pipeline, source, "|>", "<|")?;
+        self.type_of_piped(uri, &operands, source, steps)
+    }
+
+    /// The type of the value that `operands` give, the first one to the
+    /// function that follows, and so on
+    fn type_of_piped(
+        &self,
+        uri: &str,
+        operands: &[Node],
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let (input, functions) = operands.split_first()?;
+        let input = self.type_of_expression_within(uri, *input, source, steps)?;
+        functions.iter().try_fold(input, |value, function| {
+            self.applied(uri, *function, value, source, steps)
+        })
+    }
+
+    /// The type of what `function` gives a value of type `value`: the field's
+    /// type for an accessor, `.width`, which takes any record with the field
+    fn applied(
+        &self,
+        uri: &str,
+        function: Node,
+        value: Type,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let function = unparenthesized(function);
+        if function.kind() == "field_accessor_function_expr" {
+            return self.field_type(uri, &value, accessed_field(function, source)?);
+        }
+        let function = self.type_of_expression_within(uri, function, source, steps)?;
+        apply(&function, &[Some(value)])
+    }
+
+    /// The operands of the chain of `bin_op_expr` in the order in which they
+    /// are applied, where all its operators are `forward` or all `backward`:
+    /// `a |> f |> g` or `g <| f <| a`, `f >> g` or `g << f`
+    fn chain<'a>(
+        chain: Node<'a>,
+        source: &str,
+        forward: &str,
+        backward: &str,
+    ) -> Option<Vec<Node<'a>>> {
+        let mut cursor = chain.walk();
+        let parts: Vec<Node> = chain.children_by_field_name("part", &mut cursor).collect();
+        let mut operands: Vec<Node> = parts.iter().step_by(2).copied().collect();
+        let operators: Vec<&str> = parts
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|operator| &source[operator.byte_range()])
+            .collect();
+        if operators.is_empty() {
+            return None;
+        }
+        if operators.iter().all(|operator| *operator == backward) {
+            operands.reverse();
+        } else if !operators.iter().all(|operator| *operator == forward) {
+            return None;
+        }
+        Some(operands)
+    }
+
+    /// The type that the place of `expression` asks of it, where its context
+    /// tells: as an argument of a function whose type is known, with the type
+    /// variables that the other arguments and what is asked of the call give;
+    /// as a function that a pipeline gives a value; as a function of a
+    /// composition that is asked for a function of a known type
+    pub(super) fn expected_type(&self, uri: &str, expression: Node, source: &str) -> Option<Type> {
+        self.expected_type_within(uri, expression, source, STEPS)
+    }
+
+    fn expected_type_within(
+        &self,
+        uri: &str,
+        expression: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let Some(steps) = steps.checked_sub(1) else {
+            return cut_short();
+        };
+        self.remembered(Question::Asked, uri, expression, steps, || {
+            self.expected_type_once(uri, expression, source, steps)
+        })
+    }
+
+    fn expected_type_once(
+        &self,
+        uri: &str,
+        expression: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let mut place = expression;
+        while place.parent()?.kind() == "parenthesized_expr" {
+            place = place.parent()?;
+        }
+        let context = place.parent()?;
+        match context.kind() {
+            "function_call_expr" => {
+                let mut cursor = context.walk();
+                let arguments: Vec<Node> =
+                    context.children_by_field_name("arg", &mut cursor).collect();
+                let position = arguments.iter().position(|argument| *argument == place)?;
+                let target = context.child_by_field_name("target")?;
+                let (params, ret) =
+                    unfold(&self.type_of_expression_within(uri, target, source, steps)?);
+                let mut values = HashMap::new();
+                for (param, argument) in params.iter().zip(&arguments) {
+                    if *argument != place {
+                        if let Some(given) =
+                            self.type_of_expression_within(uri, *argument, source, steps)
+                        {
+                            bind(param, &given, &mut values);
+                        }
+                    }
+                }
+                // A pipeline gives the call one more argument
+                let mut taken = arguments.len();
+                if let Some(input) = self.piped_value(uri, context, source, steps) {
+                    if let Some(param) = params.get(taken) {
+                        bind(param, &input, &mut values);
+                    }
+                    taken += 1;
+                }
+                if taken <= params.len() {
+                    if let Some(asked) = self.expected_type_within(uri, context, source, steps) {
+                        bind(&folded(&params[taken..], &ret), &asked, &mut values);
+                    }
+                }
+                Some(substitute(params.get(position)?, &values))
+            }
+            "bin_op_expr" => {
+                // A function of a pipeline takes what comes before it
+                if let Some(input) = self.piped_value(uri, place, source, steps) {
+                    return Some(Type::function(vec![input], Type::fresh_var()));
+                }
+                // A function of a composition takes what the one before it
+                // gives, and the first one what the composition is asked to take
+                let functions = Self::chain(context, source, ">>", "<<")?;
+                let position = functions.iter().position(|function| *function == place)?;
+                let asked = self.expected_type_within(uri, context, source, steps)?;
+                let (asked_params, _) = unfold(&asked);
+                let input = functions[..position]
+                    .iter()
+                    .try_fold(asked_params.first()?.clone(), |value, function| {
+                        self.applied(uri, *function, value, source, steps)
+                    })?;
+                Some(Type::function(vec![input], Type::fresh_var()))
+            }
+            // The value of a field: that field of the record asked for, or
+            // of the record that an update updates
+            "field" if context.child_by_field_name("expression") == Some(place) => {
+                let name = context.child_by_field_name("name")?;
+                let record_expr = context.parent()?;
+                if let Some(base) = record_expr.child_by_field_name("baseRecord") {
+                    let record = self.type_of_expression_within(uri, base, source, steps)?;
+                    return self.field_type(uri, &record, &source[name.byte_range()]);
+                }
+                let asked = self.expected_type_within(uri, record_expr, source, steps)?;
+                let asked = self.record_of(uri, &asked)?;
+                let wanted = asked.fields.get(&source[name.byte_range()])?;
+                if !has_variables(wanted) {
+                    return Some(wanted.clone());
+                }
+                // The other fields tell the type variables that this one shares
+                let mut values = HashMap::new();
+                let mut cursor = record_expr.walk();
+                for other in record_expr.children_by_field_name("field", &mut cursor) {
+                    let Some(field) = other
+                        .child_by_field_name("name")
+                        .and_then(|other_name| asked.fields.get(&source[other_name.byte_range()]))
+                        .filter(|field| other != context && has_variables(field))
+                    else {
+                        continue;
+                    };
+                    if let Some(given) = other
+                        .child_by_field_name("expression")
+                        .and_then(|value| self.type_of_expression_within(uri, value, source, steps))
+                    {
+                        bind(field, &given, &mut values);
+                    }
+                }
+                Some(substitute(wanted, &values))
+            }
+            "list_expr" => match self.expected_type_within(uri, context, source, steps)? {
+                Type::Union(list) if list.name == "List" && list.params.len() == 1 => {
+                    list.params.into_iter().next()
+                }
+                _ => None,
+            },
+            "tuple_expr" => {
+                let mut cursor = context.walk();
+                let position = context
+                    .children_by_field_name("expr", &mut cursor)
+                    .position(|part| part == place)?;
+                match self.expected_type_within(uri, context, source, steps)? {
+                    Type::Tuple(tuple) => tuple.types.into_iter().nth(position),
+                    _ => None,
+                }
+            }
+            // What a `let`, a branch or an `if` gives is what it is asked
+            "let_in_expr" if context.child_by_field_name("body") == Some(place) => {
+                self.expected_type_within(uri, context, source, steps)
+            }
+            "case_of_branch" if context.child_by_field_name("expr") == Some(place) => {
+                self.expected_type_within(uri, context.parent()?, source, steps)
+            }
+            "if_else_expr" => {
+                let mut cursor = context.walk();
+                let parts: Vec<Node> = context
+                    .children_by_field_name("exprList", &mut cursor)
+                    .collect();
+                let position = parts.iter().position(|part| *part == place)?;
+                // A condition, then its value, and the value of the last `else`
+                if position % 2 == 0 && position + 1 < parts.len() {
+                    return None;
+                }
+                self.expected_type_within(uri, context, source, steps)
+            }
+            // The body of a lambda or of a function gives what is left of
+            // its type after its parameters
+            "anonymous_function_expr" if context.child_by_field_name("expr") == Some(place) => {
+                let mut cursor = context.walk();
+                let taken = context.children_by_field_name("param", &mut cursor).count();
+                let asked = self.expected_type_within(uri, context, source, steps)?;
+                let (params, ret) = unfold(&asked);
+                Some(folded(params.get(taken..)?, &ret))
+            }
+            "value_declaration" if context.child_by_field_name("body") == Some(place) => {
+                let annotated = self.annotated_type(uri, annotation_of(context)?)?;
+                let taken = context
+                    .child_by_field_name("functionDeclarationLeft")
+                    .map_or(0, |left| parameters(left).len());
+                let (params, ret) = unfold(&annotated);
+                Some(folded(params.get(taken..)?, &ret))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of the value that a pipeline gives `operand`, the function
+    /// after `|>` or before `<|`
+    fn piped_value(&self, uri: &str, operand: Node, source: &str, steps: usize) -> Option<Type> {
+        let mut place = operand;
+        while place.parent()?.kind() == "parenthesized_expr" {
+            place = place.parent()?;
+        }
+        let operands = Self::chain(place.parent()?, source, "|>", "<|")?;
+        let position = operands.iter().position(|part| *part == place)?;
+        if position == 0 {
+            return None;
+        }
+        self.type_of_piped(uri, &operands[..position], source, steps)
     }
 
     /// The definition of the field `field` of a record of type `ty`, where
@@ -143,11 +604,14 @@ impl TypeChecker {
         for _ in 0..ALIAS_DEPTH {
             let Type::Union(named) = &current else {
                 return match &current {
-                    Type::Record(record)
-                        if record.base_type.is_some() && record.fields.contains_key(field) =>
-                    {
+                    Type::Record(record) if record.fields.contains_key(field) => {
                         let fields: Vec<String> = record.fields.keys().cloned().collect();
-                        Some(self.field_of_extensible(&fields, field))
+                        Some(match record.base_type {
+                            Some(_) => self.field_of_extensible(&fields, field),
+                            // A record that a type writes out is an alias's
+                            // record only where it has the alias's fields
+                            None => self.find_type_alias_by_fields(&fields, field, true),
+                        })
                     }
                     _ => None,
                 };
@@ -259,15 +723,21 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
+        // Each use of the value has type variables of its own, which do not
+        // stand for those of another value's type that have the same names
         if let Some(annotation) = annotation_of(declaration) {
-            return self.annotated_type(uri, annotation);
+            return Some(instantiated(&self.annotated_type(uri, annotation)?));
         }
         let left = declaration.child_by_field_name("functionDeclarationLeft")?;
-        if !parameters(left).is_empty() {
-            return None;
-        }
         let body = declaration.child_by_field_name("body")?;
-        self.type_of_expression_within(uri, body, source, steps)
+        let ret = self.type_of_expression_within(uri, body, source, steps)?;
+        // A function without an annotation gives what its body gives, from
+        // parameters whose types its body tells where its uses do
+        let taken = parameters(left).len();
+        Some(instantiated(&folded(
+            &(0..taken).map(|_| Type::fresh_var()).collect::<Vec<_>>(),
+            &ret,
+        )))
     }
 
     /// The type of the value `name` of another module, which the file at
@@ -280,25 +750,33 @@ impl TypeChecker {
         name: &str,
         steps: usize,
     ) -> Option<Type> {
-        let file = self.files.get(uri)?;
-        let module = match qualifier {
-            Some(qualifier) => file.type_modules()?.module_of(Some(qualifier), ""),
-            None => {
-                module_header::imports(file.tree()?, &file.source)
-                    .into_iter()
-                    // An import that exposes everything may or may not hold it
-                    .find(|import| {
-                        matches!(import.exposing, ExposingInfo::Explicit(_))
-                            && import.exposing.exposes_value(name)
-                    })?
-                    .module_name
-            }
+        let file = self.file(uri)?;
+        let modules: Vec<String> = match qualifier {
+            Some(qualifier) => file
+                .type_modules()?
+                .modules_named(qualifier)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            // An import that exposes everything may or may not hold it, but
+            // Basics, which every module imports so, declares what it does
+            None => vec![module_header::imports(file.tree()?, &file.source)
+                .into_iter()
+                .find(|import| {
+                    matches!(import.exposing, ExposingInfo::Explicit(_))
+                        && import.exposing.exposes_value(name)
+                })
+                .map_or_else(|| "Basics".to_string(), |import| import.module_name)],
         };
-        let declaring = self.file_of_module(&module)?;
-        let declaring_file = self.files.get(declaring)?;
-        let root = declaring_file.tree()?.root_node();
-        let declaration = top_level(root, name, &declaring_file.source)?;
-        self.type_of_declared_value(declaring, declaration, &declaring_file.source, steps)
+        // The one of those modules that declares it
+        let (declaring, declaration) = modules.iter().find_map(|module| {
+            let declaring = self.file_of_module(module)?;
+            let declaring_file = self.file(declaring)?;
+            let root = declaring_file.tree()?.root_node();
+            Some((declaring, top_level(root, name, &declaring_file.source)?))
+        })?;
+        let source = &self.file(declaring)?.source;
+        self.type_of_declared_value(declaring, declaration, source, steps)
     }
 
     /// The type of the `wanted` part of the pattern `root`, which a `case`
@@ -360,17 +838,14 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        if declaration.parent()?.kind() != "file" {
-            return None;
-        }
         // Functions that call each other would be followed round and round
         let parameter = (uri.to_string(), declaration.start_byte(), index);
         if !READING_CALLS.with(|reading| reading.borrow_mut().insert(parameter.clone())) {
-            return None;
+            return cut_short();
         }
         let found = self.type_given_by_calls(uri, declaration, index, source, steps);
         READING_CALLS.with(|reading| reading.borrow_mut().remove(&parameter));
-        found.map(Type::Union)
+        found
     }
 
     /// The one type that the calls of `declaration`'s function give as its
@@ -382,42 +857,79 @@ impl TypeChecker {
         index: usize,
         source: &str,
         steps: usize,
-    ) -> Option<UnionType> {
+    ) -> Option<Type> {
         let name = declared_name(declaration, source)?;
-        let tree = self.files.get(uri)?.tree()?;
-        if module_header::exposing(tree, source).exposes_value(name) {
-            return None;
+        // A function of a `let` is used in the `let`, and one of the module
+        // in the module, which must not expose it
+        let scope = declaration.parent()?;
+        match scope.kind() {
+            "let_in_expr" => {}
+            "file" => {
+                let tree = self.file(uri)?.tree()?;
+                if module_header::exposing(tree, source).exposes_value(name) {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         // Within its own body the function has one type, which a call there
         // gives as well as it is given
         let within = declaration.byte_range();
-        let mut found: Option<UnionType> = None;
-        for function in pattern_scope::variable_uses(tree.root_node(), name, source) {
+        let mut found: Option<Type> = None;
+        for function in pattern_scope::variable_uses(scope, name, source) {
             if within.contains(&function.start_byte()) {
                 continue;
             }
-            let call = function
-                .parent()
-                .filter(|call| call.kind() == "function_call_expr")
-                .filter(|call| call.child_by_field_name("target") == Some(function))?;
-            let mut cursor = call.walk();
-            let argument = call.children_by_field_name("arg", &mut cursor).nth(index)?;
-            let Type::Union(given) =
-                self.type_of_expression_within(uri, argument, source, steps)?
-            else {
-                return None;
-            };
-            let same = |earlier: &UnionType| {
-                (&earlier.module, &earlier.name, &earlier.params)
-                    == (&given.module, &given.name, &given.params)
+            let given = self.parameter_given(uri, function, index, source, steps)?;
+            // Two uses tell one type where they give one custom type or
+            // alias, whose name says it; a record written out has fields of
+            // types that may not be known
+            let same = |earlier: &Type| match (earlier, &given) {
+                (Type::Union(earlier), Type::Union(given)) => {
+                    (&earlier.module, &earlier.name, &earlier.params)
+                        == (&given.module, &given.name, &given.params)
+                }
+                _ => false,
             };
             match &found {
+                _ if matches!(given, Type::Var(_)) => return None,
                 Some(earlier) if !same(earlier) => return None,
                 Some(_) => {}
                 None => found = Some(given),
             }
         }
         found
+    }
+
+    /// The type that a use of a function gives its parameter `index`: the
+    /// argument of a call, or else what the place of the function, or of the
+    /// call that gives it fewer arguments, asks of it
+    fn parameter_given(
+        &self,
+        uri: &str,
+        function: Node,
+        index: usize,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let call = function.parent().filter(|call| {
+            call.kind() == "function_call_expr"
+                && call.child_by_field_name("target") == Some(function)
+        });
+        let (place, taken) = match call {
+            Some(call) => {
+                let mut cursor = call.walk();
+                let arguments: Vec<Node> =
+                    call.children_by_field_name("arg", &mut cursor).collect();
+                if let Some(argument) = arguments.get(index) {
+                    return self.type_of_expression_within(uri, *argument, source, steps);
+                }
+                (call, arguments.len())
+            }
+            None => (function, 0),
+        };
+        let asked = self.expected_type_within(uri, place, source, steps)?;
+        unfold(&asked).0.into_iter().nth(index - taken)
     }
 
     /// The type of the `wanted` part of `pattern`, a pattern of type `ty`
@@ -526,7 +1038,7 @@ impl TypeChecker {
             return Some(vec![union.params.get(index)?.clone()]);
         }
         let (declaring, declaration) = self.declaration_of(uri, &union, TypeKind::Custom)?;
-        let source = &self.files.get(declaring)?.source;
+        let source = &self.file(declaring)?.source;
         let variant = variant_named(declaration, name, source)?;
         let parameters = type_parameters(declaration, "typeName", source);
         let values = parameters
@@ -543,6 +1055,38 @@ impl TypeChecker {
     }
 
     /// The types of the arguments of a variant, as its module writes them
+    /// The type of the variant `constructor` as a value: the function of its
+    /// arguments that gives its custom type, or that type itself where it
+    /// takes none. A variant of the core's Maybe or Result, or of the one
+    /// custom type of the project that has a variant of that name.
+    fn type_of_constructor(&self, uri: &str, constructor: &str) -> Option<Type> {
+        let name = constructor.rsplit('.').next()?;
+        let union = match name {
+            "Just" | "Nothing" => Type::maybe(Type::var("a")),
+            "Ok" | "Err" => Type::union(
+                "Result",
+                "Result",
+                vec![Type::var("error"), Type::var("value")],
+            ),
+            _ => {
+                let owners = self.variant_owners(name);
+                let [(module, owner)] = owners.as_slice() else {
+                    return None;
+                };
+                let (declaring, declaration) = self.declared_in(module, owner, TypeKind::Custom)?;
+                let source = &self.file(declaring)?.source;
+                let parameters = type_parameters(declaration, "typeName", source);
+                Type::union(
+                    module.clone(),
+                    owner.clone(),
+                    parameters.into_iter().map(Type::var).collect(),
+                )
+            }
+        };
+        let arguments = self.constructor_arguments(uri, Some(&union), name)?;
+        Some(folded(&arguments, &union))
+    }
+
     fn variant_arguments(&self, uri: &str, variant: Node) -> Option<Vec<Type>> {
         let mut cursor = variant.walk();
         let parts: Vec<Node> = variant
@@ -557,11 +1101,16 @@ impl TypeChecker {
     /// The type of `field` in a record of type `record`, through the record
     /// aliases that it names
     fn field_type(&self, uri: &str, record: &Type, field: &str) -> Option<Type> {
-        let mut record = record.clone();
+        self.record_of(uri, record)?.fields.get(field).cloned()
+    }
+
+    /// The record that the type `ty` is, through the aliases that name it
+    fn record_of(&self, uri: &str, ty: &Type) -> Option<RecordType> {
+        let mut ty = ty.clone();
         for _ in 0..ALIAS_DEPTH {
-            match record {
-                Type::Record(fields) => return fields.fields.get(field).cloned(),
-                Type::Union(alias) => record = self.alias_body(uri, &alias)?,
+            match ty {
+                Type::Record(record) => return Some(record),
+                Type::Union(alias) => ty = self.alias_body(uri, &alias)?,
                 _ => return None,
             }
         }
@@ -576,7 +1125,7 @@ impl TypeChecker {
             declaring,
             declaration.child_by_field_name("typeExpression")?,
         )?;
-        let source = &self.files.get(declaring)?.source;
+        let source = &self.file(declaring)?.source;
         let parameters = type_parameters(declaration, "typeVariable", source);
         let values = parameters
             .into_iter()
@@ -604,7 +1153,7 @@ impl TypeChecker {
     /// The type that `node` writes in the file at `uri`, with the module of
     /// each type it names where the project tells it
     fn parse_type(&self, uri: &str, node: Node) -> Option<Type> {
-        let file = self.files.get(uri)?;
+        let file = self.file(uri)?;
         let scope = InferenceScope::new(
             &file.source,
             uri.to_string(),
@@ -638,44 +1187,127 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        let mut argument = lambda;
-        while argument.parent()?.kind() == "parenthesized_expr" {
-            argument = argument.parent()?;
+        let asked = self.expected_type_within(uri, lambda, source, steps);
+        match asked.map(|asked| unfold(&asked).0) {
+            Some(params) if params.len() > index && !matches!(params[index], Type::Var(_)) => {
+                params.into_iter().nth(index)
+            }
+            _ => None,
         }
-        let call = argument
-            .parent()
-            .filter(|parent| parent.kind() == "function_call_expr")?;
-        let mut cursor = call.walk();
-        let arguments: Vec<Node> = call.children_by_field_name("arg", &mut cursor).collect();
-        if arguments.first()?.id() != argument.id() {
-            return None;
-        }
-        let function = &source[call.child_by_field_name("target")?.byte_range()];
-        let (qualifier, name) = function.rsplit_once('.')?;
-        let (arity, first_element) = element_function(name)?;
-        let collection = if arguments.len() == arity {
-            *arguments.last()?
-        } else if arguments.len() + 1 == arity {
-            piped_into(call, source)?
-        } else {
-            return None;
-        };
-        let Type::Union(collection) =
-            self.type_of_expression_within(uri, collection, source, steps)?
-        else {
-            return None;
-        };
-        let module = self
-            .files
-            .get(uri)?
-            .type_modules()?
-            .module_of(Some(qualifier), "");
-        if module != collection.module {
-            return None;
-        }
-        let elements = collection_elements(&collection)?;
-        elements.get(index.checked_sub(first_element)?).cloned()
     }
+}
+
+/// The type of `function` given arguments of the types `given`, None for
+/// one whose type is not known: what it returns, or a function of the
+/// arguments it still takes, with the type variables that the arguments give
+fn apply(function: &Type, given: &[Option<Type>]) -> Option<Type> {
+    let (params, ret) = unfold(function);
+    if given.len() > params.len() {
+        return None;
+    }
+    let mut values = HashMap::new();
+    for (param, argument) in params.iter().zip(given) {
+        if let Some(argument) = argument {
+            bind(param, argument, &mut values);
+        }
+    }
+    Some(substitute(&folded(&params[given.len()..], &ret), &values))
+}
+
+/// The parameters of a function, its curried results' included, and what it
+/// returns in the end: none and the type itself for another type
+fn unfold(ty: &Type) -> (Vec<Type>, Type) {
+    let mut params = Vec::new();
+    let mut ret = ty;
+    while let Type::Function(function) = ret {
+        params.extend(function.params.iter().cloned());
+        ret = &function.ret;
+    }
+    (params, ret.clone())
+}
+
+/// The function of `params` that returns `ret`, or `ret` itself without any
+fn folded(params: &[Type], ret: &Type) -> Type {
+    if params.is_empty() {
+        ret.clone()
+    } else {
+        Type::function(params.to_vec(), ret.clone())
+    }
+}
+
+/// The values that the type variables of `pattern` take where it stands for
+/// `given`, added to `values`. A variable keeps the first value it is given,
+/// and a part of `given` that is only a variable tells nothing.
+fn bind(pattern: &Type, given: &Type, values: &mut HashMap<String, Type>) {
+    match (pattern, given) {
+        (_, Type::Var(_)) => {}
+        // A value with type variables, as `[]`, gives way to one that has
+        // none, as a list that another argument gives
+        (Type::Var(variable), _) => match values.get(&variable.name) {
+            Some(earlier) if !has_variables(earlier) || has_variables(given) => {}
+            _ => {
+                values.insert(variable.name.clone(), given.clone());
+            }
+        },
+        (Type::Union(pattern), Type::Union(given))
+            if pattern.name == given.name
+                && (pattern.module == given.module
+                    || pattern.module.is_empty()
+                    || given.module.is_empty())
+                && pattern.params.len() == given.params.len() =>
+        {
+            for (pattern, given) in pattern.params.iter().zip(&given.params) {
+                bind(pattern, given, values);
+            }
+        }
+        (Type::Tuple(pattern), Type::Tuple(given)) if pattern.types.len() == given.types.len() => {
+            for (pattern, given) in pattern.types.iter().zip(&given.types) {
+                bind(pattern, given, values);
+            }
+        }
+        (Type::Record(pattern), Type::Record(given)) => {
+            for (name, pattern) in &pattern.fields {
+                if let Some(given) = given.fields.get(name) {
+                    bind(pattern, given, values);
+                }
+            }
+        }
+        (Type::Function(_), Type::Function(_)) => {
+            let (pattern_params, pattern_ret) = unfold(pattern);
+            let (given_params, given_ret) = unfold(given);
+            let shared = pattern_params.len().min(given_params.len());
+            for (pattern, given) in pattern_params.iter().zip(&given_params) {
+                bind(pattern, given, values);
+            }
+            bind(
+                &folded(&pattern_params[shared..], &pattern_ret),
+                &folded(&given_params[shared..], &given_ret),
+                values,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// The field that the accessor `.field` reads
+fn accessed_field<'s>(accessor: Node, source: &'s str) -> Option<&'s str> {
+    let mut cursor = accessor.walk();
+    let field = accessor
+        .children(&mut cursor)
+        .find(|child| child.kind() == "lower_case_identifier")?;
+    Some(&source[field.byte_range()])
+}
+
+/// What parentheses around `expression` hold, or `expression` itself
+fn unparenthesized(expression: Node) -> Node {
+    let mut inner = expression;
+    while inner.kind() == "parenthesized_expr" {
+        match inner.named_child(0) {
+            Some(held) => inner = held,
+            None => break,
+        }
+    }
+    inner
 }
 
 /// Whether a name is one of a value, rather than of a type or a module
@@ -733,48 +1365,28 @@ fn list_element(ty: &Type) -> Option<Type> {
     }
 }
 
-/// A function of the core that takes a function first and a collection last,
-/// with the number of arguments it takes and the parameter of that function
-/// that gets the first element: `indexedMap` gives the index first
-fn element_function(name: &str) -> Option<(usize, usize)> {
-    match name {
-        "map" | "filter" | "filterMap" | "concatMap" | "any" | "all" | "partition" | "sortBy"
-        | "andThen" => Some((2, 0)),
-        "indexedMap" => Some((2, 1)),
-        "foldl" | "foldr" => Some((3, 0)),
+/// `ty` with type variables of its own in place of each of its variables
+fn instantiated(ty: &Type) -> Type {
+    let mut fresh: HashMap<String, Type> = HashMap::new();
+    rewrite(ty, &mut |ty| match ty {
+        Type::Var(variable) => Some(
+            fresh
+                .entry(variable.name.clone())
+                .or_insert_with(Type::fresh_var)
+                .clone(),
+        ),
         _ => None,
-    }
+    })
 }
 
-/// What a collection of the core gives the function that goes through it:
-/// an element, or a key and a value
-fn collection_elements(collection: &UnionType) -> Option<&[Type]> {
-    let count = match (collection.module.as_str(), collection.name.as_str()) {
-        ("List", "List") | ("Array", "Array") | ("Set", "Set") | ("Maybe", "Maybe") => 1,
-        ("Dict", "Dict") | ("SeqDict", "SeqDict") => 2,
-        _ => return None,
-    };
-    collection.params.get(..count)
-}
-
-/// The expression that a pipeline gives to `call`: `input |> call`, at the
-/// head of the pipeline, or `call <| input`
-fn piped_into<'a>(call: Node<'a>, source: &str) -> Option<Node<'a>> {
-    let pipeline = call
-        .parent()
-        .filter(|parent| parent.kind() == "bin_op_expr")?;
-    let mut cursor = pipeline.walk();
-    let parts: Vec<Node> = pipeline
-        .children_by_field_name("part", &mut cursor)
-        .collect();
-    let operator = |part: &Node| &source[part.byte_range()];
-    match parts.as_slice() {
-        [input, pipe, piped, ..] if piped.id() == call.id() && operator(pipe) == "|>" => {
-            Some(*input)
-        }
-        [piped, pipe, input] if piped.id() == call.id() && operator(pipe) == "<|" => Some(*input),
-        _ => None,
-    }
+/// Whether `ty` has a type variable, which a use may tell
+fn has_variables(ty: &Type) -> bool {
+    let mut found = false;
+    rewrite(ty, &mut |ty| {
+        found |= matches!(ty, Type::Var(_));
+        None
+    });
+    found
 }
 
 /// `ty` with its type variables given the values that `values` names
@@ -1016,6 +1628,321 @@ pong record =
         ];
         for (written, alias, what) in cases {
             assert_eq!(alias_of(&checker, written), alias, "{what}");
+        }
+    }
+
+    /// Modules of packages, as their sources declare them
+    const PACKAGES: [(&str, &str); 2] = [
+        (
+            "Maybe",
+            "module Maybe exposing (Maybe(..), andThen, map, withDefault)\n\n\ntype Maybe a\n    = Just a\n    | Nothing\n\n\nmap : (a -> b) -> Maybe a -> Maybe b\nmap f maybe =\n    Nothing\n\n\nandThen : (a -> Maybe b) -> Maybe a -> Maybe b\nandThen f maybe =\n    Nothing\n\n\nwithDefault : a -> Maybe a -> a\nwithDefault default maybe =\n    default\n",
+        ),
+        (
+            "Shelf",
+            "module Shelf exposing (Shelf, empty, first, map, nth)\n\n\ntype Shelf a\n    = Shelf (List a)\n\n\nempty : Shelf a\nempty =\n    Shelf []\n\n\nfirst : Shelf a -> Maybe a\nfirst shelf =\n    Nothing\n\n\nnth : Int -> Shelf a -> Maybe a\nnth index shelf =\n    Nothing\n\n\nmap : (a -> b) -> Shelf a -> Shelf b\nmap f shelf =\n    shelf\n",
+        ),
+    ];
+
+    const PIPES: &str = r#"module Pipes exposing (..)
+
+import Shapes exposing (..)
+import Shelf exposing (Shelf)
+
+
+heights : Shelf Size -> Maybe Float
+heights sizes =
+    sizes |> Shelf.first |> Maybe.map .height
+
+
+wider : Shelf Size -> Maybe Size
+wider sizes =
+    Shelf.nth 0 sizes |> Maybe.andThen (\s -> if s.width > 1 then Just s else Nothing)
+
+
+fallback : Size -> Shelf Size -> Float
+fallback default sizes =
+    (Shelf.first sizes |> Maybe.withDefault default).width
+
+
+emptied : Maybe (Shelf Size) -> Maybe Float
+emptied shelf =
+    Maybe.withDefault Shelf.empty shelf |> Shelf.first |> Maybe.map (\first -> first.height)
+
+
+inner : Shelf Box -> Shelf Float
+inner boxes =
+    boxes |> Shelf.map (.size >> .width)
+
+
+boxed : Box -> Int
+boxed box =
+    box |> (\b -> b.width)
+
+
+widths : Shelf Box -> Maybe Float
+widths boxes =
+    Shelf.map .size boxes |> Shelf.first |> Maybe.map (\s -> s.height)
+
+
+noted : Shelf Size -> Shelf Float
+noted sizes =
+    let
+        rows =
+            Shelf.map (\one -> { measured = one, index = 0 }) sizes
+
+        note row =
+            row.measured.width
+    in
+    Shelf.map note rows
+
+
+built : Shelf Float -> Shelf Float
+built widths =
+    let
+        make width =
+            { width = width, height = 1 }
+
+        doubled made =
+            made.height * 2
+    in
+    Shelf.map make widths |> Shelf.map doubled
+
+
+type alias Labelled =
+    { label : String
+    , width : Float
+    }
+
+
+type alias Tag =
+    { label : String
+    , width : Float
+    }
+
+
+placed : Shelf Labelled -> Shelf Labelled
+placed shelf =
+    Shelf.map (\_ -> { label = "", width = 1 }) shelf
+
+
+type alias Table a =
+    { columns : List (Column a)
+    , rows : List a
+    }
+
+
+table : Table a -> Float
+table given =
+    0
+
+
+tabled : List Box -> Float
+tabled boxes =
+    table { columns = [ { header = "Inner", view = \framed -> framed.size.width } ], rows = boxes }
+
+
+type alias Column a =
+    { header : String
+    , view : a -> Float
+    }
+
+
+columns : List (Column Size)
+columns =
+    [ { header = "Width", view = \measured -> measured.width } ]
+
+
+marked : Size -> Float
+marked size =
+    let
+        wide =
+            { size | height = 2 }
+    in
+    wide.width
+
+
+taller : Shelf Size -> Maybe Float
+taller sizes =
+    let
+        lifted record =
+            record.height + 1
+    in
+    Shelf.first sizes |> Maybe.map lifted
+
+
+paired : Size -> Box -> Float
+paired size box =
+    case ( Just size, box ) of
+        ( Just found, other ) ->
+            found.height + toFloat other.width
+
+        _ ->
+            0
+
+
+chosen : Bool -> Size -> Size -> Float
+chosen wide narrow broad =
+    (if wide then
+        broad
+
+     else
+        narrow
+    ).height
+
+
+picked : Size -> Box -> Float
+picked size box =
+    let
+        ( first, _ ) =
+            case box.width of
+                0 ->
+                    ( size, box )
+
+                _ ->
+                    ( size, box )
+    in
+    first.width
+"#;
+
+    /// A module that names two modules with one qualifier, as Elm lets it
+    const ALIASED: &str = r#"module Aliased exposing (..)
+
+import Shapes exposing (Size)
+import Shelf as Maybe
+
+
+tallest : Maybe.Shelf Size -> Size -> Float
+tallest sizes default =
+    (Maybe.first sizes |> Maybe.withDefault default).height
+"#;
+
+    #[test]
+    fn test_a_field_is_told_through_the_annotations_of_packages_and_pipelines() {
+        let directory =
+            std::env::temp_dir().join(format!("elm-lsp-packages-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let modules: HashMap<String, std::path::PathBuf> = PACKAGES
+            .iter()
+            .map(|(module, source)| {
+                let path = directory.join(format!("{module}.elm"));
+                std::fs::write(&path, source).unwrap();
+                (module.to_string(), path)
+            })
+            .collect();
+        let mut checker = TypeChecker::new();
+        checker.index_file("file:///Shapes.elm", SHAPES);
+        let files = [
+            ("file:///Pipes.elm", PIPES),
+            ("file:///Aliased.elm", ALIASED),
+        ];
+        for (uri, source) in files {
+            checker.index_file(uri, source);
+        }
+        checker.know_packages(&modules);
+        let alias_of = |written: &str| {
+            let (uri, source) = files
+                .into_iter()
+                .find(|(_, source)| source.contains(written))
+                .unwrap();
+            let at = source.find(written).unwrap() + written.len() - 1;
+            let tree = checker.get_tree(uri).unwrap();
+            let name = tree.root_node().descendant_for_byte_range(at, at).unwrap();
+            let definition = checker.find_field_definition(uri, name, source)?;
+            Some((definition.module_name, definition.type_alias_name?))
+        };
+        let cases = [
+            (
+                "Maybe.map .height",
+                size("Size"),
+                "an accessor that a pipeline gives a value",
+            ),
+            (
+                "(\\s -> if s.width",
+                size("Size"),
+                "a lambda that a package's function is given",
+            ),
+            (
+                "withDefault default).width",
+                size("Size"),
+                "what a package's function gives",
+            ),
+            ("(.size", size("Box"), "the first function of a composition"),
+            (
+                ".size >> .width",
+                size("Size"),
+                "a later function of a composition",
+            ),
+            (
+                "(\\b -> b.width",
+                size("Box"),
+                "a lambda that a pipeline gives a value",
+            ),
+            ("wide.width", size("Size"), "an update of a record"),
+            (
+                "record.height",
+                size("Size"),
+                "a function of a let that a package's function is given",
+            ),
+            (
+                "found.height",
+                size("Size"),
+                "a part of a tuple that a case takes apart",
+            ),
+            ("other.width", size("Box"), "another part of that tuple"),
+            ("    ).height", size("Size"), "what an if gives"),
+            (
+                "first.width",
+                size("Size"),
+                "a part of a tuple that the branches of a case give",
+            ),
+            (
+                "-> s.height",
+                size("Size"),
+                "what an accessor that a call is given reads",
+            ),
+            (
+                "row.measured.width",
+                size("Size"),
+                "a record written out that a function of a let is given",
+            ),
+            (
+                "default).height",
+                size("Size"),
+                "a module that a qualifier names among two",
+            ),
+            (
+                "{ label = \"\", width",
+                Some(("Pipes".to_string(), "Labelled".to_string())),
+                "a record written out, of the alias that its place asks among two of its fields",
+            ),
+            (
+                "framed.size",
+                size("Box"),
+                "a lambda of a record whose other fields tell its type",
+            ),
+            (
+                "-> first.height",
+                size("Size"),
+                "a value of a package's type that a value without one gives way to",
+            ),
+            (
+                "made.height",
+                size("Size"),
+                "the record that a function of a let without annotation gives",
+            ),
+            (
+                "-> measured.width",
+                size("Size"),
+                "a lambda of a record that an annotation tells",
+            ),
+        ];
+        let found: Vec<_> = cases
+            .iter()
+            .map(|(written, _, _)| alias_of(written))
+            .collect();
+        std::fs::remove_dir_all(&directory).unwrap();
+        for ((_, alias, what), found) in cases.iter().zip(found) {
+            assert_eq!(&found, alias, "{what}");
         }
     }
 }
