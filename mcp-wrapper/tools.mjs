@@ -183,14 +183,12 @@ async function formatLeftovers(client, name) {
     const r = await client.executeCommand("elm.leftovers", [name]);
     if (!r || r.error || typeof r.codeCount !== "number") return "";
     const parts = [];
-    const fmt = (count, label, examples) => {
-      if (!count) return;
-      const ex = examples?.length ? ` (${examples.join(", ")}${count > examples.length ? ", ..." : ""})` : "";
-      parts.push(`${count} ${label}${ex}`);
-    };
-    fmt(r.codeCount, "other-symbol", r.codeExamples);
-    fmt(r.commentCount, "comment", r.commentExamples);
-    fmt(r.stringCount, "string", r.stringExamples);
+    if (r.codeCount) {
+      const ex = r.codeExamples?.length ? ` (${r.codeExamples.join(", ")}${r.codeCount > r.codeExamples.length ? ", ..." : ""})` : "";
+      parts.push(`${r.codeCount} other-symbol${ex}`);
+    }
+    if (r.commentCount) parts.push(`${r.commentCount} comment (intentionally kept)`);
+    if (r.stringCount) parts.push(`${r.stringCount} string literal (intentionally kept)`);
     return parts.length === 0
       ? `\nRemaining "${name}" in Elm files: 0.`
       : `\nUntouched "${name}" in Elm files: ${parts.join("; ")}.`;

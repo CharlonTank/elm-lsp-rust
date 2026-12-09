@@ -1370,9 +1370,7 @@ pub struct LeftoversReport {
     pub code_count: usize,
     pub code_examples: Vec<String>,
     pub comment_count: usize,
-    pub comment_examples: Vec<String>,
     pub string_count: usize,
-    pub string_examples: Vec<String>,
 }
 
 fn contains_whole_word(text: &str, word: &str) -> bool {
@@ -1406,22 +1404,12 @@ fn collect_leftovers(
         "line_comment" | "block_comment" => {
             if contains_whole_word(&source[node.byte_range()], name) {
                 report.comment_count += 1;
-                if report.comment_examples.len() < 4 {
-                    report
-                        .comment_examples
-                        .push(format!("{}:{}", rel, node.start_position().row + 1));
-                }
             }
             return;
         }
         "string_constant_expr" => {
             if contains_whole_word(&source[node.byte_range()], name) {
                 report.string_count += 1;
-                if report.string_examples.len() < 4 {
-                    report
-                        .string_examples
-                        .push(format!("{}:{}", rel, node.start_position().row + 1));
-                }
             }
             return;
         }

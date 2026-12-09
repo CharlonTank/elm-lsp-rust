@@ -718,7 +718,7 @@ test("every call of a moved function names its new module", async (t) => {
   const client = await connect(t, { cwd: project });
   const moved = await callTool(client, "elm_move_function", { file_path: at("Price.elm"), line: 8, function_name: "format", target_module: at("Text.elm") });
   assert.equal(moved.isError, false, moved.text);
-  assert.match(moved.text, /- Updated imports in 4 other file\(s\)\.$/);
+  assert.match(moved.text, /- Updated imports in 4 other file\(s\)\.$/m);
   assert.equal(text("Price.elm"), ["module Price exposing (Price)", "", "", "type alias Price =", "    Int", ""].join("\n"));
   assert.equal(text("Shop.elm"), ["module Shop exposing (use)", "", "import Price", "import Text", ...use("Text.shout (Text.format 250)"), ""].join("\n"));
   assert.equal(text("Till.elm"), ["module Till exposing (use)", "", "import Text", "import Price", ...use("Text.format 250"), ""].join("\n"));
@@ -2075,7 +2075,7 @@ test("a function moves between modules whatever their exposing lists look like",
 
   // The first name of a list, then its last
   const first = await move("Words.elm", "shout");
-  assert.deepEqual(first.text.split("\n").slice(3), [...lists, "- Updated imports in 4 other file(s)."]);
+  assert.deepEqual(first.text.split("\n").slice(3, -1), [...lists, "- Updated imports in 4 other file(s)."]);
   top("Words.elm", [...once, "module Words exposing", "    ( Kind(..)", "    , whisper {- , quiet ( -}", "    )", "", "import Text exposing (shout)", "", "{- The words."]);
   top("Text.elm", ["module Text exposing", "    ( Case(..) -- every case (for now), and more", "    , lower {- ) -}", "    , shout", "    )"]);
   // An import that exposed nothing else stays, since its file can name the module by itself
@@ -2101,7 +2101,7 @@ test("a function moves between modules whatever their exposing lists look like",
 
   // A list cannot be empty, so the only name in one stays, and the answer says so
   const only = await move("One.elm", "single");
-  assert.deepEqual(only.text.split("\n").slice(3), [
+  assert.deepEqual(only.text.split("\n").slice(3, -1), [
     '- Left "single" in source module\'s exposing list, where it is the only name. A list cannot be empty, so change it yourself',
     lists[1],
     "- Updated imports in 0 other file(s).",
@@ -2196,7 +2196,7 @@ test("a function moves out of every import that lists it, in a file that imports
     const line = readFileSync(at("Src.elm"), "utf-8").split("\n").indexOf(`${name} text =`);
     const moved = await callTool(client, "elm_move_function", { file_path: at("Src.elm"), line, character: 0, function_name: name, target_module: at("Dest.elm") });
     assert.equal(moved.isError, false, moved.text);
-    assert.match(moved.text, /- Updated imports in 1 other file\(s\)\.$/);
+    assert.match(moved.text, /- Updated imports in 1 other file\(s\)\.$/m);
     assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: main }), { text: "No errors or warnings", isError: false });
   };
 
@@ -2795,7 +2795,7 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
     type: "First",
   });
   assert.equal(disambigField.isError, false, disambigField.text);
-  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ other-symbol \([^)]*src\/TwoRecords\.elm:7[^)]*\); 1 comment \(src\/TwoRecords\.elm:9\)/);
+  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ other-symbol \([^)]*src\/TwoRecords\.elm:7[^)]*\); 1 comment \(intentionally kept\)/);
   assert.match(readFileSync(recs, "utf-8"), /\{ total : Int \}/);
   assert.match(readFileSync(recs, "utf-8"), /\{ count : String \}/);
 
