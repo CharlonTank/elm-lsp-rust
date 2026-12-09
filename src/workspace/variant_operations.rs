@@ -1081,12 +1081,15 @@ impl Workspace {
 
         let case_node = case_of_expr?;
 
-        // Verify the usage is actually a direct pattern in this case expression's branches.
-        // This prevents false positives where a variant is used as a value INSIDE a branch body
-        // (e.g., `Maybe.withDefault HomepageRoute` inside `case urlRequest of`)
-        if !self.is_usage_in_case_pattern(&case_node, &point) {
-            return None;
-        }
+        // The case is over the variant's type only where the variant heads a branch's pattern.
+        // A variant used as a value in a branch body (`Maybe.withDefault HomepageRoute` inside
+        // `case urlRequest of`), or as the argument of another variant, does not tell that.
+        let head = Self::branch_head_at(&case_node, &point)?;
+        // A new branch names the variant as the case names the others
+        let head_text = head.utf8_text(content.as_bytes()).ok()?;
+        let qualifier = head_text
+            .rsplit_once('.')
+            .map_or(String::new(), |(module, _)| format!("{}.", module));
 
         // Check if case has a wildcard pattern
         let has_wildcard = self.case_has_wildcard(&case_node, &content);
@@ -1142,6 +1145,7 @@ impl Workspace {
             has_wildcard,
             insert_range,
             indentation,
+            qualifier,
         })
     }
 
@@ -1191,50 +1195,69 @@ impl Workspace {
         false
     }
 
-    /// Check if a usage point is within a direct pattern of a case expression's branches.
-    /// Returns true only if the point is inside the pattern part (before the ->) of a branch,
-    /// not in the body of the branch.
-    fn is_usage_in_case_pattern(
-        &self,
-        case_node: &tree_sitter::Node,
+    /// The variant at `usage_point`, where it heads the pattern of one of the
+    /// branches of `case_node`, as in `NoOp ->`, `Bump n ->` or
+    /// `(NoOp as msg) ->`. Then the case is over the variant's type. A variant
+    /// in the body of a branch, or in its pattern as the argument of another
+    /// variant (`Home Page.Home.NoOp ->`) or in a tuple, does not say that.
+    fn branch_head_at<'t>(
+        case_node: &tree_sitter::Node<'t>,
         usage_point: &tree_sitter::Point,
-    ) -> bool {
+    ) -> Option<tree_sitter::Node<'t>> {
         let mut cursor = case_node.walk();
-        for child in case_node.children(&mut cursor) {
-            if child.kind() == "case_of_branch" {
-                // Find the pattern in this branch
-                let mut branch_cursor = child.walk();
-                for branch_child in child.children(&mut branch_cursor) {
-                    if branch_child.kind() == "pattern" {
-                        let pattern_start = branch_child.start_position();
-                        let pattern_end = branch_child.end_position();
+        let head = case_node
+            .children(&mut cursor)
+            .filter(|child| child.kind() == "case_of_branch")
+            .filter_map(|branch| branch.child_by_field_name("pattern"))
+            .filter_map(Self::pattern_head)
+            .find(|head| {
+                head.start_position() <= *usage_point && *usage_point <= head.end_position()
+            });
+        head
+    }
 
-                        // Check if usage point is within this pattern
-                        let in_pattern = if usage_point.row > pattern_start.row
-                            && usage_point.row < pattern_end.row
-                        {
-                            true
-                        } else if usage_point.row == pattern_start.row
-                            && usage_point.row == pattern_end.row
-                        {
-                            usage_point.column >= pattern_start.column
-                                && usage_point.column <= pattern_end.column
-                        } else if usage_point.row == pattern_start.row {
-                            usage_point.column >= pattern_start.column
-                        } else if usage_point.row == pattern_end.row {
-                            usage_point.column <= pattern_end.column
-                        } else {
-                            false
-                        };
+    /// How many values a variant holds that is declared with `args` after its
+    /// name, as `Int (List String)` holds two
+    fn argument_count(args: &str) -> usize {
+        let source = format!("type T\n    = V {}\n", args);
+        let Some(tree) = crate::parser::parse_elm(&source) else {
+            return 0;
+        };
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        let declaration = root
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "type_declaration");
+        let Some(declaration) = declaration else {
+            return 0;
+        };
+        let mut cursor = declaration.walk();
+        let variant = declaration
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "union_variant");
+        let Some(variant) = variant else {
+            return 0;
+        };
+        let mut cursor = variant.walk();
+        // The first is the variant's name
+        let count = variant
+            .named_children(&mut cursor)
+            .filter(|child| !child.kind().ends_with("comment"))
+            .count();
+        count.saturating_sub(1)
+    }
 
-                        if in_pattern {
-                            return true;
-                        }
-                    }
-                }
+    /// The variant that a pattern takes apart at its top, through parentheses
+    /// and `as`, if it is a variant pattern
+    fn pattern_head(pattern: tree_sitter::Node) -> Option<tree_sitter::Node> {
+        let mut node = pattern;
+        loop {
+            match node.kind() {
+                "pattern" => node = node.child_by_field_name("child")?,
+                "union_pattern" => return node.child_by_field_name("constructor"),
+                _ => return None,
             }
         }
-        false
     }
 
     /// Add a new variant to a custom type and update all case expressions
@@ -1324,6 +1347,9 @@ impl Workspace {
             format!("\n{}| {}", indentation, new_variant_name)
         };
 
+        // A branch takes each value that the variant holds apart with `_`
+        let pattern_arguments = " _".repeat(variant_args.map_or(0, Self::argument_count));
+
         changes.entry(uri.clone()).or_default().push(TextEdit {
             range: Range {
                 start: Position {
@@ -1381,8 +1407,13 @@ impl Workspace {
 
                 // Build the new branch
                 let branch_text = format!(
-                    "\n\n{}{} ->\n{}    {}",
-                    case_info.indentation, new_variant_name, case_info.indentation, branch_body
+                    "\n\n{}{}{}{} ->\n{}    {}",
+                    case_info.indentation,
+                    case_info.qualifier,
+                    new_variant_name,
+                    pattern_arguments,
+                    case_info.indentation,
+                    branch_body
                 );
 
                 changes.entry(case_uri).or_default().push(TextEdit {
@@ -1455,5 +1486,23 @@ impl Workspace {
         };
 
         Ok(super::AddVariantResult::success(&message, changes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Workspace;
+
+    #[test]
+    fn test_argument_count_counts_the_values_of_a_variant() {
+        assert_eq!(Workspace::argument_count(""), 0);
+        assert_eq!(Workspace::argument_count("Int"), 1);
+        assert_eq!(Workspace::argument_count("Int (List String)"), 2);
+        assert_eq!(Workspace::argument_count("Dict.Dict String Int"), 3);
+        assert_eq!(
+            Workspace::argument_count("(Dict.Dict String Int) { by : Float } ( Int, a )"),
+            3
+        );
+        assert_eq!(Workspace::argument_count("Int {- a comment -} String"), 2);
     }
 }

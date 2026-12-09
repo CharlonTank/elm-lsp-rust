@@ -1330,7 +1330,7 @@ test("a renamed variant follows its type through an exposing list, exposing (..)
   assert.equal(text("Page/Settings.elm"), settings);
 });
 
-test.todo("a variant added to a type is no branch by its bare name in a case over another type", async (t) => {
+test("a variant added to a type is no branch by its bare name in a case over another type", async (t) => {
   const { project, home, text } = pagesOf(t);
   const client = await connect(t, { cwd: project });
 
@@ -1339,6 +1339,37 @@ test.todo("a variant added to a type is no branch by its bare name in a case ove
   assert.match(text("Page/Home.elm"), /^        Reset ->$/m);
   // Shell.step matches on the Msg of Shell, which has no Reset. What it lacks is a branch for Home Page.Home.Reset.
   assert.doesNotMatch(text("Shell.elm"), /^        Reset ->$/m);
+});
+
+test("a branch for a variant that holds values takes each of them apart with _", async (t) => {
+  const { project, home, text } = pagesOf(t);
+  const client = await connect(t, { cwd: project });
+
+  const added = await callTool(client, "elm_add_variant", {
+    file_path: home,
+    type_name: "Msg",
+    new_variant_name: "Grow",
+    variant_args: "Int (List String) { by : Float }",
+  });
+  assert.equal(added.isError, false, added.text);
+  assert.match(text("Page/Home.elm"), /^    \| Grow Int \(List String\) \{ by : Float \}$/m);
+  assert.match(text("Page/Home.elm"), /^        Grow _ _ _ ->$/m);
+});
+
+test("a variant added to a type gets a branch where a case takes the type apart, through as, and not in a tuple", async (t) => {
+  const { project, home, text } = pagesOf(t);
+  const users = {
+    "Named.elm": ["module Named exposing (label)", "", "import Page.Home", "", "", "label : Page.Home.Msg -> String", "label msg =", "    case msg of", "        (Page.Home.NoOp as idle) ->", '            "idle"', "", "        Page.Home.Bump ->", '            "bump"', ""],
+    "Paired.elm": ["module Paired exposing (both)", "", "import Page.Home exposing (Msg(..))", "", "", "both : Msg -> Msg -> Bool", "both a b =", "    case ( a, b ) of", "        ( NoOp, NoOp ) ->", "            True", "", "        _ ->", "            False", ""],
+  };
+  for (const [name, lines] of Object.entries(users)) writeFileSync(join(project, "src", name), lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const added = await callTool(client, "elm_add_variant", { file_path: home, type_name: "Msg", new_variant_name: "Reset" });
+  assert.equal(added.isError, false, added.text);
+  assert.match(text("Named.elm"), /^        Page\.Home\.Reset ->$/m);
+  // A tuple of two Msg is no Msg: a bare Reset there would not compile
+  assert.doesNotMatch(text("Paired.elm"), /Reset/);
 });
 
 test("a renamed field leaves the field of that name in another module's record alone", async (t) => {
