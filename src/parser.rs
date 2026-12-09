@@ -7,6 +7,13 @@ fn elm_language() -> Language {
     tree_sitter_elm::LANGUAGE.into()
 }
 
+/// Parse Elm source with a parser of its own, so that any thread can call it
+pub fn parse_elm(source: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&elm_language()).ok()?;
+    parser.parse(source, None)
+}
+
 pub struct ElmParser {
     _parser: Parser,
 }
@@ -21,9 +28,7 @@ impl ElmParser {
     }
 
     pub fn parse(&self, source: &str) -> Option<Tree> {
-        let mut parser = Parser::new();
-        parser.set_language(&elm_language()).ok()?;
-        parser.parse(source, None)
+        parse_elm(source)
     }
 
     pub fn extract_symbols(&self, tree: &Tree, source: &str) -> Vec<ElmSymbol> {

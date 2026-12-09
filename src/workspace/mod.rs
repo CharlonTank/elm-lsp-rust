@@ -3,6 +3,7 @@ use icu_properties::{props::GeneralCategory, CodePointMapData};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
@@ -30,6 +31,11 @@ pub fn depends_on_lamdera(elm_json: &serde_json::Value) -> bool {
             .as_object()
             .is_some_and(|packages| packages.keys().any(|name| name.starts_with("lamdera/")))
     })
+}
+
+/// An LSP position at a tree-sitter point, which counts columns in bytes
+fn position_of(point: tree_sitter::Point) -> Position {
+    Position::new(point.row as u32, point.column as u32)
 }
 
 /// The path without its "." and ".." parts, worked out from the text alone.
@@ -299,6 +305,28 @@ pub struct SymbolReference {
     pub type_context: Option<String>,
 }
 
+/// A reference as the index keeps it. A large project holds millions, so
+/// the ones of a file share its URI, and what every one of them would say
+/// alike, that it is no definition and has no type context, is left out.
+#[derive(Debug, Clone)]
+struct IndexedReference {
+    uri: Arc<Url>,
+    range: Range,
+    kind: Option<BoundSymbolKind>,
+}
+
+impl IndexedReference {
+    fn to_reference(&self) -> SymbolReference {
+        SymbolReference {
+            uri: Url::clone(&self.uri),
+            range: self.range,
+            is_definition: false,
+            kind: self.kind,
+            type_context: None,
+        }
+    }
+}
+
 /// A symbol definition at a specific position
 /// Used by classify_definition_at_position for type-aware reference finding
 #[derive(Debug, Clone)]
@@ -352,7 +380,7 @@ pub struct Workspace {
     pub source_dirs: Vec<PathBuf>,
     pub modules: HashMap<String, ElmModule>,
     pub symbols: HashMap<String, Vec<GlobalSymbol>>,
-    pub references: HashMap<String, Vec<SymbolReference>>,
+    references: HashMap<String, Vec<IndexedReference>>,
     pub parser: ElmParser,
     pub type_checker: TypeChecker,
     pub is_lamdera_project: bool,
@@ -935,15 +963,14 @@ impl Workspace {
 
         self.unreadable.clear();
         self.displaced.clear();
+        // Each file records its references as it is indexed. They depend on
+        // the file's own imports alone, so no file has to wait for another.
         for path in files_to_index {
             if let Err(e) = self.index_file(&path) {
                 tracing::warn!("Failed to index {:?}: {}", path, e);
                 self.mark_unreadable(&path, e.to_string());
             }
         }
-
-        // Build reference index after all files are parsed
-        self.build_reference_index();
 
         Ok(())
     }
@@ -978,7 +1005,7 @@ impl Workspace {
 
             // Index for type checking
             self.type_checker
-                .index_file(uri.as_str(), &content, tree.clone());
+                .index_file(uri.as_str(), &content);
 
             // Index references from this file
             self.find_references_in_tree(&tree, &content, &uri, &module_name, &imports);
@@ -1070,7 +1097,7 @@ impl Workspace {
         }
         self.type_checker.invalidate_file(uri.as_str());
         for refs in self.references.values_mut() {
-            refs.retain(|r| r.uri != *uri);
+            refs.retain(|r| *r.uri != *uri);
         }
         self.references.retain(|_, refs| !refs.is_empty());
     }
@@ -1162,7 +1189,7 @@ impl Workspace {
 
                 // Re-index for type checking
                 self.type_checker
-                    .index_file(uri.as_str(), content, tree.clone());
+                    .index_file(uri.as_str(), content);
 
                 // Re-index references for this file
                 self.find_references_in_tree(&tree, content, uri, &module_name, &imports);
@@ -1378,32 +1405,7 @@ impl Workspace {
             .unwrap_or_else(|| "Unknown".to_string())
     }
 
-    /// Build the reference index by scanning all files for symbol usages
-    fn build_reference_index(&mut self) {
-        // Collect module info first to avoid borrow issues
-        let module_info: Vec<_> = self
-            .modules
-            .iter()
-            .map(|(name, m)| (name.clone(), m.path.clone(), m.imports.clone()))
-            .collect();
-
-        for (module_name, path, imports) in module_info {
-            let content = match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-
-            let uri = match Url::from_file_path(&path) {
-                Ok(u) => u,
-                Err(_) => continue,
-            };
-
-            if let Some(tree) = self.parser.parse(&content) {
-                self.find_references_in_tree(&tree, &content, &uri, &module_name, &imports);
-            }
-        }
-    }
-
+    /// Record the symbol usages of one file in the reference index
     fn find_references_in_tree(
         &mut self,
         tree: &tree_sitter::Tree,
@@ -1412,128 +1414,91 @@ impl Workspace {
         _current_module: &str,
         imports: &[ImportInfo],
     ) {
-        let root = tree.root_node();
-        self.walk_for_references(root, source, uri, imports);
+        let uri = Arc::new(uri.clone());
+        let mut ancestors = Vec::new();
+        self.walk_for_references(tree.root_node(), source, &uri, imports, &mut ancestors);
     }
 
-    fn walk_for_references(
+    /// Record the references in `node` and below it. `ancestors` holds the
+    /// nodes above `node`, the root first. A tree-sitter node keeps no link to
+    /// its parent: `Node::parent` searches down from the root, and asking it
+    /// for every identifier took time in the square of the tree's depth.
+    fn walk_for_references<'t>(
         &mut self,
-        node: tree_sitter::Node,
+        node: tree_sitter::Node<'t>,
         source: &str,
-        uri: &Url,
+        uri: &Arc<Url>,
         imports: &[ImportInfo],
+        ancestors: &mut Vec<tree_sitter::Node<'t>>,
     ) {
         match node.kind() {
             "value_qid" | "upper_case_qid" => {
-                let is_in_import = self.is_module_name_in_import(node);
-
-                if !is_in_import {
+                if !Self::is_module_name_in_import(ancestors) {
                     let text = &source[node.byte_range()];
-                    let kind = self.classify_reference_kind(node, text);
-
-                    if text.contains('.') {
-                        let symbol_name = text.rsplit('.').next().unwrap_or(text);
-                        let symbol_start_col = node.end_position().column - symbol_name.len();
-
-                        let range = Range {
-                            start: Position::new(
-                                node.end_position().row as u32,
-                                symbol_start_col as u32,
-                            ),
-                            end: Position::new(
-                                node.end_position().row as u32,
-                                node.end_position().column as u32,
-                            ),
-                        };
-
-                        let resolved_name = self.resolve_reference(text, imports);
-
-                        self.references
-                            .entry(resolved_name)
-                            .or_default()
-                            .push(SymbolReference {
-                                uri: uri.clone(),
-                                range,
-                                is_definition: false,
-                                kind,
-                                type_context: None,
-                            });
-                    } else {
-                        let range = Range {
-                            start: Position::new(
-                                node.start_position().row as u32,
-                                node.start_position().column as u32,
-                            ),
-                            end: Position::new(
-                                node.end_position().row as u32,
-                                node.end_position().column as u32,
-                            ),
-                        };
-
-                        let resolved_name = self.resolve_reference(text, imports);
-
-                        self.references
-                            .entry(resolved_name)
-                            .or_default()
-                            .push(SymbolReference {
-                                uri: uri.clone(),
-                                range,
-                                is_definition: false,
-                                kind,
-                                type_context: None,
-                            });
-                    }
+                    let kind = Self::classify_reference_kind(node, text, ancestors);
+                    let end = position_of(node.end_position());
+                    // A qualified name refers to its last part
+                    let start = match text.rsplit_once('.') {
+                        Some((_, symbol_name)) => {
+                            Position::new(end.line, end.character - symbol_name.len() as u32)
+                        }
+                        None => position_of(node.start_position()),
+                    };
+                    self.record_reference(text, Range { start, end }, kind, uri, imports);
                 }
             }
             "lower_case_identifier" | "upper_case_identifier" => {
-                let text = &source[node.byte_range()];
-                let in_decl = self.is_in_declaration_context(node);
-
-                if !in_decl {
-                    let kind = self.classify_reference_kind(node, text);
+                if !Self::is_in_declaration_context(node, ancestors) {
+                    let text = &source[node.byte_range()];
+                    let kind = Self::classify_reference_kind(node, text, ancestors);
                     let range = Range {
-                        start: Position::new(
-                            node.start_position().row as u32,
-                            node.start_position().column as u32,
-                        ),
-                        end: Position::new(
-                            node.end_position().row as u32,
-                            node.end_position().column as u32,
-                        ),
+                        start: position_of(node.start_position()),
+                        end: position_of(node.end_position()),
                     };
-
-                    let resolved_name = self.resolve_reference(text, imports);
-
-                    self.references
-                        .entry(resolved_name)
-                        .or_default()
-                        .push(SymbolReference {
-                            uri: uri.clone(),
-                            range,
-                            is_definition: false,
-                            kind,
-                            type_context: None,
-                        });
+                    self.record_reference(text, range, kind, uri, imports);
                 }
             }
             _ => {}
         }
 
+        ancestors.push(node);
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            self.walk_for_references(child, source, uri, imports);
+            self.walk_for_references(child, source, uri, imports, ancestors);
         }
+        ancestors.pop();
     }
 
+    fn record_reference(
+        &mut self,
+        text: &str,
+        range: Range,
+        kind: Option<BoundSymbolKind>,
+        uri: &Arc<Url>,
+        imports: &[ImportInfo],
+    ) {
+        let resolved_name = self.resolve_reference(text, imports);
+        self.references
+            .entry(resolved_name)
+            .or_default()
+            .push(IndexedReference {
+                uri: Arc::clone(uri),
+                range,
+                kind,
+            });
+    }
+
+    /// The kind of symbol that the identifier `node` refers to, read from the
+    /// nearest of its `ancestors`, which run from the root down to its parent.
     fn classify_reference_kind(
-        &self,
         node: tree_sitter::Node,
         text: &str,
+        ancestors: &[tree_sitter::Node],
     ) -> Option<BoundSymbolKind> {
         let is_uppercase = text.chars().next().is_some_and(|c| c.is_uppercase());
 
         let mut current = node;
-        while let Some(parent) = current.parent() {
+        for &parent in ancestors.iter().rev() {
             match parent.kind() {
                 "type_ref" | "type_expression" => {
                     if is_uppercase {
@@ -1596,67 +1561,44 @@ impl Workspace {
         }
     }
 
-    fn is_module_name_in_import(&self, node: tree_sitter::Node) -> bool {
-        // Check if this is a module name directly under import_clause, as_clause, or module_declaration
-        // But NOT if it's in an exposing_list
-        if let Some(parent) = node.parent() {
-            if parent.kind() == "import_clause" {
-                return true;
-            }
-            if parent.kind() == "as_clause" {
-                return true;
-            }
-            if parent.kind() == "module_declaration" {
-                return true;
-            }
-        }
-        false
+    /// A module name directly under an import, its `as` clause or the module
+    /// line, as opposed to a name in their exposing lists
+    fn is_module_name_in_import(ancestors: &[tree_sitter::Node]) -> bool {
+        ancestors.last().is_some_and(|parent| {
+            matches!(parent.kind(), "import_clause" | "as_clause" | "module_declaration")
+        })
     }
 
-    fn is_in_declaration_context(&self, node: tree_sitter::Node) -> bool {
-        let mut current = node.parent();
-        while let Some(parent) = current {
+    /// True when the identifier `node` declares a name or is part of a module
+    /// name, rather than referring to a symbol. `ancestors` run from the root
+    /// down to its parent.
+    fn is_in_declaration_context(node: tree_sitter::Node, ancestors: &[tree_sitter::Node]) -> bool {
+        for (depth, parent) in ancestors.iter().enumerate().rev() {
             match parent.kind() {
                 "function_declaration_left"
                 | "type_declaration"
                 | "type_alias_declaration"
                 | "port_annotation" => return true,
-                // If inside a qualified identifier AND we're the first child (module prefix), skip
-                // But if we're the last child of a qualified identifier, we ARE the symbol reference
+                // In a qualified identifier, the last part is the symbol and
+                // the parts before it name its module. The symbol goes on to
+                // be checked against the nodes above, such as a type declaration.
                 "value_qid" | "upper_case_qid" => {
-                    // Check if we're the last child (the actual symbol) or first child (module prefix)
                     if let Some(last) = parent.child(parent.child_count().saturating_sub(1)) {
-                        if last.id() == node.id() {
-                            // We're the last child (the symbol itself) - NOT a declaration
-                            // But we still need to continue checking parents
-                            // (e.g., for type_declaration that might be above)
-                        } else {
-                            // We're an earlier child (module prefix) - skip
+                        if last.id() != node.id() {
                             return true;
                         }
                     }
                 }
-                // For module declarations and import clauses, skip the module name but allow exposed items
+                // In a module line or an import, the module's name is no
+                // reference, and an item of its exposing list is one
                 "module_declaration" | "import_clause" => {
-                    // Check if we're in an exposing_list - those ARE valid references
-                    let mut check = node.parent();
-                    while let Some(p) = check {
-                        if p.kind() == "exposing_list"
-                            || p.kind() == "exposed_type"
-                            || p.kind() == "exposed_value"
-                        {
-                            return false; // This is an exposed item, not a declaration
-                        }
-                        if p.kind() == "module_declaration" || p.kind() == "import_clause" {
-                            break;
-                        }
-                        check = p.parent();
-                    }
-                    return true; // Module name, skip it
+                    let exposed = ancestors[depth + 1..].iter().any(|p| {
+                        matches!(p.kind(), "exposing_list" | "exposed_type" | "exposed_value")
+                    });
+                    return !exposed;
                 }
                 _ => {}
             }
-            current = parent.parent();
         }
         false
     }
@@ -1720,24 +1662,21 @@ impl Workspace {
 
         // Search by exact match first
         if let Some(refs) = self.references.get(symbol_name) {
-            results.extend(refs.clone());
+            results.extend(refs.iter().map(IndexedReference::to_reference));
         }
 
         // Search by unqualified name
         if let Some(refs) = self.references.get(base_name) {
-            results.extend(refs.clone());
+            results.extend(refs.iter().map(IndexedReference::to_reference));
         }
 
         // Search all qualified variants
+        let qualified_suffix = format!(".{}", base_name);
         for (key, refs) in &self.references {
-            if key.ends_with(&format!(".{}", base_name)) {
+            if key.ends_with(&qualified_suffix) {
                 // If module_name is specified, only include matching modules
-                if let Some(mod_name) = module_name {
-                    if key.starts_with(mod_name) {
-                        results.extend(refs.clone());
-                    }
-                } else {
-                    results.extend(refs.clone());
+                if module_name.is_none_or(|mod_name| key.starts_with(mod_name)) {
+                    results.extend(refs.iter().map(IndexedReference::to_reference));
                 }
             }
         }
@@ -2092,7 +2031,7 @@ impl Workspace {
                     r.uri.as_str(),
                     r.range
                 );
-                results.push(r.clone());
+                results.push(r.to_reference());
             }
         }
 
@@ -2101,12 +2040,12 @@ impl Workspace {
         if let Some(refs) = self.references.get(base_name) {
             for r in refs {
                 // Always include refs from the defining file
-                if &r.uri == defining_uri {
+                if *r.uri == *defining_uri {
                     tracing::debug!(
                         "  Including unqualified ref from definition file: {:?}",
                         r.range
                     );
-                    results.push(r.clone());
+                    results.push(r.to_reference());
                     continue;
                 }
 
@@ -2139,7 +2078,7 @@ impl Workspace {
                                 r.uri.as_str(),
                                 r.range
                             );
-                            results.push(r.clone());
+                            results.push(r.to_reference());
                         } else {
                             tracing::debug!(
                                 "  Excluding unqualified ref from {} (not exposed from {}): {:?}",
@@ -2986,6 +2925,36 @@ mod tests {
             .unwrap()
             .set_modified(a_minute_ago)
             .unwrap();
+    }
+
+    #[test]
+    fn test_each_use_is_indexed_once() {
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(temp_dir.path().join("elm.json"), r#"{ "source-directories": ["src"] }"#).unwrap();
+        fs::write(
+            src_dir.join("Utils.elm"),
+            "module Utils exposing (greet)\n\n\ngreet : String -> String\ngreet name =\n    \"Hello \" ++ name\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("Main.elm"),
+            "module Main exposing (main)\n\nimport Utils exposing (greet)\n\n\nmain : String\nmain =\n    greet (greet \"you\")\n",
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::new(temp_dir.path().to_path_buf());
+        workspace.initialize().unwrap();
+
+        // The two calls on the last line of Main. The name of each is recorded
+        // by its qualified identifier and by the identifier inside it, which
+        // makes four. A second pass over the files used to make eight.
+        let calls = workspace.references["Utils.greet"]
+            .iter()
+            .filter(|r| r.uri.path().ends_with("/Main.elm") && r.range.start.line == 7)
+            .count();
+        assert_eq!(calls, 4);
     }
 
     #[test]

@@ -5,10 +5,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use tree_sitter::{Node, Tree};
 
 use crate::binder::{bind_tree, SymbolLinks};
 use crate::inference::{infer_file, InferenceResult, InferenceScope};
+use crate::parser::parse_elm;
 use crate::types::Type;
 
 /// Result of finding a definition
@@ -38,49 +40,68 @@ pub struct TargetTypeAlias {
     pub module: String,
 }
 
+/// What the type checker keeps of one file: its source. The parse tree, the
+/// symbol links and the types of its expressions are worked out the first
+/// time a question needs them, and kept from then on. Most tools ask about
+/// the file of the call alone, while keeping all of them for every file of a
+/// large project took seconds and gigabytes.
+struct IndexedFile {
+    source: String,
+    tree: OnceLock<Option<Tree>>,
+    symbol_links: OnceLock<Option<SymbolLinks>>,
+    inference: OnceLock<Option<InferenceResult>>,
+}
+
+impl IndexedFile {
+    fn new(source: &str) -> Self {
+        Self {
+            source: source.to_string(),
+            tree: OnceLock::new(),
+            symbol_links: OnceLock::new(),
+            inference: OnceLock::new(),
+        }
+    }
+
+    fn tree(&self) -> Option<&Tree> {
+        self.tree.get_or_init(|| parse_elm(&self.source)).as_ref()
+    }
+
+    fn symbol_links(&self) -> Option<&SymbolLinks> {
+        self.symbol_links
+            .get_or_init(|| self.tree().map(|tree| bind_tree(&self.source, tree)))
+            .as_ref()
+    }
+
+    fn inference(&self, uri: &str) -> Option<&InferenceResult> {
+        self.inference
+            .get_or_init(|| self.tree().map(|tree| infer_file(&self.source, tree, uri)))
+            .as_ref()
+    }
+}
+
 /// Type checker that resolves definitions using type inference
 pub struct TypeChecker {
-    /// Cached inference results per file
-    inference_cache: HashMap<String, InferenceResult>,
-    /// Cached symbol links per file
-    symbol_links_cache: HashMap<String, SymbolLinks>,
-    /// Cached parsed trees per file
-    tree_cache: HashMap<String, Tree>,
-    /// Cached source code per file
-    source_cache: HashMap<String, String>,
+    /// The indexed files by URI
+    files: HashMap<String, IndexedFile>,
 }
 
 impl TypeChecker {
     pub fn new() -> Self {
         Self {
-            inference_cache: HashMap::new(),
-            symbol_links_cache: HashMap::new(),
-            tree_cache: HashMap::new(),
-            source_cache: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 
     /// Index a file for type checking
-    pub fn index_file(&mut self, uri: &str, source: &str, tree: Tree) {
-        // Store source and tree
-        self.source_cache
-            .insert(uri.to_string(), source.to_string());
-        self.tree_cache.insert(uri.to_string(), tree.clone());
-
-        // Bind symbols
-        let symbol_links = bind_tree(source, &tree);
-        self.symbol_links_cache
-            .insert(uri.to_string(), symbol_links);
-
-        // Run type inference
-        let result = infer_file(source, &tree, uri);
-        self.inference_cache.insert(uri.to_string(), result);
+    pub fn index_file(&mut self, uri: &str, source: &str) {
+        self.files.insert(uri.to_string(), IndexedFile::new(source));
     }
 
     /// Get the type of an expression at a given node
     pub fn get_type(&self, uri: &str, node_id: usize) -> Option<Type> {
-        self.inference_cache
+        self.files
             .get(uri)
+            .and_then(|file| file.inference(uri))
             .and_then(|result| result.expression_types.get(&node_id).cloned())
     }
 
@@ -577,7 +598,7 @@ impl TypeChecker {
     /// Get module name from the file
     fn get_module_name(&self, uri: &str, source: &str) -> String {
         // Try to parse from source
-        if let Some(tree) = self.tree_cache.get(uri) {
+        if let Some(tree) = self.get_tree(uri) {
             let mut cursor = tree.root_node().walk();
             for child in tree.root_node().children(&mut cursor) {
                 if child.kind() == "module_declaration" {
@@ -617,7 +638,7 @@ impl TypeChecker {
         }
 
         // Otherwise do local inference
-        let symbol_links = self.symbol_links_cache.get(uri)?;
+        let symbol_links = self.files.get(uri)?.symbol_links()?;
 
         let mut scope = InferenceScope::new(source, uri.to_string(), symbol_links);
 
@@ -743,11 +764,9 @@ impl TypeChecker {
         target_alias: Option<&TargetTypeAlias>,
     ) -> Option<FieldDefinition> {
         // Search all indexed files for custom types with this constructor
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
             let root = tree.root_node();
 
             let mut cursor = root.walk();
@@ -1088,11 +1107,9 @@ impl TypeChecker {
         target_alias: Option<&TargetTypeAlias>,
     ) -> Option<FieldDefinition> {
         // Search all indexed files for type aliases with this name
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
             let root = tree.root_node();
             let module_name = self.get_module_name(uri, source);
 
@@ -1217,11 +1234,9 @@ impl TypeChecker {
         _current_uri: &str,
     ) -> Option<String> {
         // Search for the type alias or custom type
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
             let root = tree.root_node();
             let file_module = self.get_module_name(uri, source);
 
@@ -1350,11 +1365,9 @@ impl TypeChecker {
         target_alias: Option<&TargetTypeAlias>,
     ) -> Option<FieldDefinition> {
         // Search all indexed files
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
             let root = tree.root_node();
             let module_name = self.get_module_name(uri, source);
 
@@ -1549,11 +1562,9 @@ impl TypeChecker {
         field_name: &str,
     ) -> Option<FieldDefinition> {
         // Search through all indexed files
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
 
             // Check if this is the right module
             let file_module = self.get_module_name(uri, source);
@@ -1647,11 +1658,9 @@ impl TypeChecker {
         let mut candidates: Vec<FieldDefinition> = Vec::new();
 
         // Search through all indexed files for type aliases
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
 
             let mut cursor = tree.root_node().walk();
             for child in tree.root_node().children(&mut cursor) {
@@ -1859,32 +1868,29 @@ impl TypeChecker {
 
     /// Get all files that have been indexed
     pub fn indexed_files(&self) -> impl Iterator<Item = &str> {
-        self.source_cache.keys().map(|s| s.as_str())
+        self.files.keys().map(|s| s.as_str())
     }
 
     /// Get the cached tree for a file
     pub fn get_tree(&self, uri: &str) -> Option<&Tree> {
-        self.tree_cache.get(uri)
+        self.files.get(uri).and_then(IndexedFile::tree)
     }
 
     /// Get the cached source for a file
     pub fn get_source(&self, uri: &str) -> Option<&str> {
-        self.source_cache.get(uri).map(|s| s.as_str())
+        self.files.get(uri).map(|file| file.source.as_str())
     }
 
     /// Clear cached data for a file
     pub fn invalidate_file(&mut self, uri: &str) {
-        self.inference_cache.remove(uri);
-        self.symbol_links_cache.remove(uri);
-        self.tree_cache.remove(uri);
-        self.source_cache.remove(uri);
+        self.files.remove(uri);
     }
 
     /// Get all field usages for a given field name
     pub fn find_all_field_usages(&self, uri: &str, field_name: &str) -> Vec<(String, usize)> {
         let mut usages = Vec::new();
 
-        if let Some(result) = self.inference_cache.get(uri) {
+        if let Some(result) = self.files.get(uri).and_then(|file| file.inference(uri)) {
             for ref_info in result.field_references.get(field_name) {
                 usages.push((ref_info.uri.clone(), ref_info.node_id));
             }
@@ -1933,11 +1939,9 @@ impl TypeChecker {
         let mut target_matches = false;
         let mut other_count = 0;
 
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue,
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
 
             let root = tree.root_node();
             let mut cursor = root.walk();
@@ -2064,11 +2068,9 @@ impl TypeChecker {
         let mut candidates: Vec<(FieldDefinition, usize)> = Vec::new();
 
         // Search all indexed files for type aliases
-        for (uri, tree) in &self.tree_cache {
-            let source = match self.source_cache.get(uri) {
-                Some(s) => s,
-                None => continue, // Skip files without cached source
-            };
+        for (uri, file) in &self.files {
+            let Some(tree) = file.tree() else { continue };
+            let source = file.source.as_str();
             let root = tree.root_node();
 
             // Find all type alias declarations and custom types
@@ -2302,12 +2304,11 @@ type alias User =
     , email : String
     }
 "#;
-        let tree = parse(source);
         let mut checker = TypeChecker::new();
-        checker.index_file("test.elm", source, tree.clone());
+        checker.index_file("test.elm", source);
 
-        // Find the "name" field node
-        let root = tree.root_node();
+        // Find the "name" field node in the tree the checker works with
+        let root = checker.get_tree("test.elm").expect("Could not parse").root_node();
         let field = find_field_node(root, source, "name").expect("Could not find name field");
         let def = checker.find_field_definition("test.elm", field, source);
         assert!(def.is_some());
