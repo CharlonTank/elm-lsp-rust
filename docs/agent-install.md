@@ -16,7 +16,7 @@ Run every command from the root of the clone.
 2. Build.
 
    ```sh
-   scripts/setup.sh
+   node scripts/setup.mjs
    ```
 
    It builds the language server with `cargo build --release --locked` and does nothing when the build is current.
