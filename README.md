@@ -91,12 +91,12 @@ Append these to the arguments of `mcp-wrapper/index.mjs` in your harness's confi
 
 | Option | Effect |
 |--------|--------|
-| `--read-only` | Offers only the read-only actions on the `elm` tool (sets `readOnlyHint: true`) |
+| `--read-only` | Offers only the read-only `elm_query` tool (sets `readOnlyHint: true`) |
 | `--project-tools` | Takes the compiler and `elm-format` from a project's `node_modules/.bin` when they are there. Only for projects you trust |
 | `--elm-projects-only` | Exits at once unless the working directory, or a direct child of it, holds an `elm.json`. The harness then lists the server as not connected |
 | `--http`, `--host`, `--port` | Serves over HTTP instead of stdio, see [Shared MCP server](#shared-mcp-server-manual-http). `--host` and `--port` need `--http` |
 
-The MCP server exposes one `elm` tool (`{ action, params }`) instead of 22 separate schemas, cutting upfront context from ~6,100 tokens to ~270 tokens. With `--read-only`, the tool sets `readOnlyHint: true` and refuses write actions; `diagnostics` still runs the compiler, which writes `elm-stuff/` and fetches missing packages. All 22 underlying tools remain available directly through `mcp-wrapper/cli.mjs`.
+The MCP server exposes 6 minimal tools (`elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`, and `elm_query`) instead of 22 verbose schemas, cutting upfront context from ~6,100 tokens to ~730 tokens (-88%). The refactoring tools auto-locate unambiguous declarations when `line`/`char` are omitted. With `--read-only`, only `elm_query` is listed with `readOnlyHint: true` and write actions are refused; `diagnostics` still runs the compiler, which writes `elm-stuff/` and fetches missing packages. All 22 underlying tools remain available directly through `mcp-wrapper/cli.mjs`.
 
 Diagnostics build a Lamdera project with `lamdera` and any other project with `elm`. The compiler and `elm-format` are found on `PATH`. With `--project-tools`, a copy in the project's `node_modules/.bin` wins, so a project gets the versions it pins. That also lets a repository choose the program these tools run, and a harness may call `elm_diagnostics` without asking first. Turn it on only for code you trust.
 
