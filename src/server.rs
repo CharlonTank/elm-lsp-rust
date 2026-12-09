@@ -64,6 +64,8 @@ const CMD_PREPARE_ADD_VARIANT: &str = "elm.prepareAddVariant";
 const CMD_ADD_VARIANT: &str = "elm.addVariant";
 const CMD_SYNC_WITH_DISK: &str = "elm.syncWithDisk";
 const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
+const CMD_LOCATE: &str = "elm.locate";
+const CMD_LEFTOVERS: &str = "elm.leftovers";
 
 #[derive(Default)]
 pub struct ElmLanguageServer {
@@ -1010,6 +1012,35 @@ impl LanguageServer for ElmLanguageServer {
                     }
                     None => json!({ "error": format!("{} is not open", uri) }),
                 }))
+            }
+            CMD_LOCATE => {
+                // Expected arguments: [file_uri, name, kinds, container (optional)]
+                let uri: Url = argument(&params, 0)?;
+                let name: String = argument(&params, 1)?;
+                let kinds: Vec<String> = argument(&params, 2)?;
+                let container: Option<String> = argument(&params, 3)?;
+                let located = self.documents.get(&uri).and_then(|doc| {
+                    let tree = self.parser.parse(&doc.text)?;
+                    Some(self.parser.locate_declarations(
+                        &tree,
+                        &doc.text,
+                        &name,
+                        &kinds,
+                        container.as_deref(),
+                    ))
+                });
+                Ok(Some(match located {
+                    Some(matches) => json!({ "matches": matches }),
+                    None => json!({ "error": format!("{} is not open", uri) }),
+                }))
+            }
+            CMD_LEFTOVERS => {
+                // Expected arguments: [name]
+                let name: String = argument(&params, 0)?;
+                match self.with_workspace(|workspace| Ok(workspace.leftovers(&name))) {
+                    Ok(report) => Ok(Some(json!(report))),
+                    Err(e) => Ok(Some(json!({ "error": e.to_string() }))),
+                }
             }
             _ => Ok(Some(json!({
                 "error": format!("Unknown command: {}", params.command)

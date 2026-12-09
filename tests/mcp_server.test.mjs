@@ -892,8 +892,11 @@ test("the server sends compact startup instructions documenting addressing and t
   const client = await connect(t, { cwd: tempDir(t) });
   const instructions = client.getInstructions();
   assert.ok(instructions);
-  assert.match(instructions, /0-indexed/);
-  assert.match(instructions, /UTF-8/);
+  assert.match(instructions, /elm_rename/);
+  const { tools } = await client.listTools();
+  const query = tools.find((tool) => tool.name === "elm_query");
+  assert.match(query.description, /0-indexed/);
+  assert.match(query.description, /UTF-8/);
   const help = await callTool(client, "elm_query", { action: "help" });
   assert.equal(help.isError, false);
   assert.match(help.text, /0-indexed/);
@@ -2747,10 +2750,10 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   );
   const instructions = client.getInstructions() || "";
   const totalBytes = Buffer.byteLength(json, "utf-8") + Buffer.byteLength(instructions, "utf-8");
-  assert.ok(totalBytes <= 3200, `tools/list + instructions too large: ${totalBytes} bytes`);
+  assert.ok(totalBytes <= 2500, `tools/list + instructions too large: ${totalBytes} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
-  assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
-  assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: true });
+  assert.equal(listed.tools[0].annotations, undefined);
+  assert.deepEqual(listed.tools[5].annotations, { destructiveHint: false });
 
   const helpAll = await callTool(client, "elm_query", { action: "help" });
   assert.equal(helpAll.isError, false);
@@ -2767,12 +2770,34 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   const flat = await callTool(client, "elm_query", { action: "symbols", file: types });
   assert.deepEqual(flat, syms);
 
-  // Direct elm_rename auto-finds declaration without line or char
+  // Direct elm_rename auto-finds declaration without line or char and reports leftover receipt
   const utils = join(project, "src/Utils.elm");
   const renamed = await callTool(client, "elm_rename", { file: utils, old_name: "helper", new_name: "assist" });
   assert.equal(renamed.isError, false, renamed.text);
-  assert.match(renamed.text, /All Elm code references updated/);
+  assert.match(renamed.text, /All Elm references updated/);
+  assert.match(renamed.text, /Remaining "helper" in Elm files: 0\./);
   assert.match(readFileSync(utils, "utf-8"), /^assist name =$/m);
+
+  // Direct elm_rename disambiguates duplicate record fields using `type` without line/char
+  const recs = join(project, "src/TwoRecords.elm");
+  writeFileSync(
+    recs,
+    "module TwoRecords exposing (..)\n\ntype alias First =\n    { count : Int }\n\ntype alias Second =\n    { count : String }\n\n-- count in comment\nreadFirst : First -> Int\nreadFirst f =\n    f.count\n"
+  );
+  const ambigField = await callTool(client, "elm_rename", { file: recs, old_name: "count", new_name: "total", kind: "field" });
+  assert.equal(ambigField.isError, true);
+  assert.match(ambigField.text, /Pass type \("First" or "Second"\)/);
+  const disambigField = await callTool(client, "elm_rename", {
+    file: recs,
+    old_name: "count",
+    new_name: "total",
+    kind: "field",
+    type: "First",
+  });
+  assert.equal(disambigField.isError, false, disambigField.text);
+  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ other-symbol \([^)]*src\/TwoRecords\.elm:7[^)]*\); 1 comment \(src\/TwoRecords\.elm:9\)/);
+  assert.match(readFileSync(recs, "utf-8"), /\{ total : Int \}/);
+  assert.match(readFileSync(recs, "utf-8"), /\{ count : String \}/);
 
   // Direct elm_rename auto-finds type even when line: 0, char: 7 points at `module SameName`
   const same = join(project, "src/SameName.elm");
@@ -2815,7 +2840,7 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   // Direct elm_remove_variant and elm_move_function auto-find without line/char
   const removed = await callTool(client, "elm_remove_variant", { file: statusFile, name: "Active" });
   assert.equal(removed.isError, false, removed.text);
-  assert.match(removed.text, /All Elm files updated/);
+  assert.match(removed.text, /Variant and matching\/redundant branches removed/);
 
   const target = join(project, "src/MovedTarget.elm");
   writeFileSync(target, "module MovedTarget exposing (..)\n");

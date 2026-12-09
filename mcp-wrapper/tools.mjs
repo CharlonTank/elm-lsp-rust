@@ -10,7 +10,7 @@
 
 import { execFile } from "child_process";
 import { mkdir, rename } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join, relative, resolve } from "path";
 import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
@@ -152,14 +152,91 @@ function assertName(kind, name, letterCase) {
   }
 }
 
+const relPath = (workspaceRoot, absPath) => relative(workspaceRoot, absPath) || absPath;
+
 async function applyEdits(changes, client, workspaceRoot) {
   const applied = await applyWorkspaceEdit(changes, client, workspaceRoot);
+  const shown = applied.slice(0, 20).map((a) => `  ${relPath(workspaceRoot, a.path)}: ${a.edits} edits`);
+  if (applied.length > 20) shown.push(`  ... and ${applied.length - 20} more file(s)`);
+
+  const lineEntries = Object.entries(changes || {})
+    .map(([uri, edits]) => {
+      const file = relPath(workspaceRoot, fileURLToPath(uri));
+      const lines = [...new Set(edits.map((e) => e.range.start.line + 1))].sort((a, b) => a - b);
+      return `  ${file}:${lines.slice(0, 8).join(",")}${lines.length > 8 ? ",..." : ""}`;
+    })
+    .sort();
+  if (lineEntries.length > 15) {
+    lineEntries.splice(15, lineEntries.length - 15, `  ... and ${lineEntries.length - 15} more file(s)`);
+  }
+
   return {
     fileCount: applied.length,
     totalEdits: applied.reduce((sum, a) => sum + a.edits, 0),
-    summary: applied.slice(0, 20).map((a) => `  ${a.path}: ${a.edits} edits`).join("\n"),
+    summary: shown.join("\n"),
+    lineSummary: lineEntries.join("\n"),
   };
 }
+
+async function formatLeftovers(client, name) {
+  try {
+    const r = await client.executeCommand("elm.leftovers", [name]);
+    if (!r || r.error || typeof r.codeCount !== "number") return "";
+    const parts = [];
+    const fmt = (count, label, examples) => {
+      if (!count) return;
+      const ex = examples?.length ? ` (${examples.join(", ")}${count > examples.length ? ", ..." : ""})` : "";
+      parts.push(`${count} ${label}${ex}`);
+    };
+    fmt(r.codeCount, "other-symbol", r.codeExamples);
+    fmt(r.commentCount, "comment", r.commentExamples);
+    fmt(r.stringCount, "string", r.stringExamples);
+    return parts.length === 0
+      ? `\nRemaining "${name}" in Elm files: 0.`
+      : `\nUntouched "${name}" in Elm files: ${parts.join("; ")}.`;
+  } catch {
+    return "";
+  }
+}
+
+export async function locateDeclarations(filePath, symbol, kinds, container) {
+  const { client, uri } = await openElmFile(filePath);
+  const res = await client.executeCommand("elm.locate", [uri, symbol, kinds, container ?? null]);
+  if (!res || res.error || !Array.isArray(res.matches)) return null;
+  return res.matches;
+}
+
+// Auto-detect rename when `kind` is omitted in `elm_rename`.
+export const AUTO_RENAME_TOOL = {
+  name: "elm_rename",
+  readOnly: false,
+  input: {
+    file_path: elmFile(),
+    ...position("symbol"),
+    old_name: z.string(),
+    newName: z.string(),
+  },
+  async run({ file_path, line, character, old_name, newName }) {
+    const { client, uri, workspaceRoot } = await openElmFile(file_path);
+    const prepared = await client.prepareRename(uri, line, character);
+    if (!prepared) {
+      // Type annotation lines are matched by elm_rename_function even when prepareRename returns null
+      return tools.find((t) => t.name === "elm_rename_function").run({ file_path, line, character, old_name, newName });
+    }
+    assertExpectedName("symbol", old_name, prepared.placeholder || "", line);
+    const result = await client.rename(uri, line, character, newName);
+    if (!result || !result.changes) {
+      throw new ToolError("No symbol found at this position or rename not possible");
+    }
+    const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+    const leftovers = await formatLeftovers(client, old_name);
+    return (
+      `Renamed "${old_name}" to "${newName}"\n` +
+      `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
+      `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
+    );
+  },
+};
 
 // elm_rename_variant, elm_rename_type and elm_rename_function differ only in
 // the server command and in wording.
@@ -184,10 +261,12 @@ function renameTool({ kind, command, description, fileDescription }) {
       assertExpectedName(kind, old_name, result.oldName, line, result.error);
 
       const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+      const leftovers = await formatLeftovers(client, result.oldName);
       const owner = kind === "variant" ? ` in type ${result.typeName}` : "";
       return (
         `Renamed ${kind} "${result.oldName}" to "${result.newName}"${owner}\n` +
-        `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}`
+        `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
+        `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
       );
     },
   };
@@ -556,7 +635,11 @@ export const tools = [
       }
 
       const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
-      return `Renamed field "${old_name}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):\n${summary}`;
+      const leftovers = await formatLeftovers(client, old_name);
+      return (
+        `Renamed field "${old_name}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):\n${summary}${leftovers}\n` +
+        `All Elm references updated; leave comments, strings, and non-Elm files untouched. Run the compiler to verify.`
+      );
     },
   },
 
@@ -765,8 +848,13 @@ export const tools = [
         );
       }
 
-      const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
-      return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+      const leftovers = await formatLeftovers(client, result.variantName);
+      return (
+        `Successfully: ${result.message}\n` +
+        `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
+        `Variant and matching/redundant branches removed; constructor uses replaced with Debug.todo. Run the compiler to verify.`
+      );
     },
   },
 
@@ -950,8 +1038,13 @@ export const tools = [
         );
       }
 
-      const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
-      return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+      const leftovers = await formatLeftovers(client, result.fieldName);
+      return (
+        `Successfully: ${result.message}\n` +
+        `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}${leftovers}\n` +
+        `Run the compiler to verify.`
+      );
     },
   },
 
@@ -1075,8 +1168,12 @@ export const tools = [
         throw new ToolError(text);
       }
 
-      const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
-      return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      const { fileCount, totalEdits, lineSummary } = await applyEdits(result.changes, client, workspaceRoot);
+      return (
+        `Successfully: ${result.message}\n` +
+        `Applied ${totalEdits} edit(s) in ${fileCount} file(s) (appended last to ${type_name}):\n${lineSummary}\n` +
+        `Run the compiler to verify.`
+      );
     },
   },
 ];
