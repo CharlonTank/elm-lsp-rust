@@ -308,113 +308,80 @@ function parseArguments(argv, env) {
   return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port) };
 }
 
-// Map short canonical params (and legacy aliases) to the exact shape tools.mjs expects.
-function mapToolArgs(toolName, p) {
-  const file_path = p.file_path ?? p.file ?? p.path;
-  const character = p.character ?? p.char ?? p.col;
-  switch (toolName) {
-    case "elm_definition":
-    case "elm_references":
-      return { file_path, line: p.line, character };
-    case "elm_symbols":
-      return { file_path, ...(p.offset !== undefined && { offset: p.offset }), ...(p.limit !== undefined && { limit: p.limit }) };
-    case "elm_format":
-    case "elm_diagnostics":
-      return { file_path };
-    case "elm_code_actions":
-    case "elm_apply_code_action": {
-      const start_line = p.start_line ?? p.line;
-      const start_char = p.start_char ?? character;
-      return {
-        file_path,
-        start_line,
-        start_char,
-        end_line: p.end_line ?? start_line,
-        end_char: p.end_char ?? start_char,
-        ...(toolName === "elm_apply_code_action" && { action_title: p.action_title ?? p.apply ?? p.title }),
-      };
+// Parameter aliases from concise MCP names to the canonical field names in tools.mjs.
+const PARAM_ALIASES = {
+  file_path: ["file_path", "file", "path"],
+  character: ["character", "char", "col"],
+  start_line: ["start_line", "line"],
+  start_char: ["start_char", "character", "char", "col"],
+  action_title: ["action_title", "apply", "title"],
+  old_name: ["old_name", "name"],
+  newName: ["newName", "new_name"],
+  new_name: ["new_name", "newName"],
+  function_name: ["function_name", "name"],
+  target_module: ["target_module", "target"],
+  target_path: ["target_path", "target"],
+  old_path: ["old_path", "file", "file_path"],
+  new_path: ["new_path", "target", "target_path"],
+  type_name: ["type_name", "type", "name"],
+  new_variant_name: ["new_variant_name", "variant", "new_name"],
+  variant_args: ["variant_args", "args"],
+  variant_name: ["variant_name", "name"],
+  field_name: ["field_name", "name"],
+};
+
+// Map short canonical params (and legacy aliases) to the exact keys declared on tool.input.
+function mapToolArgs(tool, p) {
+  const out = {};
+  for (const key of Object.keys(tool.input)) {
+    const sources = PARAM_ALIASES[key] || [key];
+    for (const src of sources) {
+      if (p[src] !== undefined) {
+        out[key] = p[src];
+        break;
+      }
     }
-    case "elm_rename_variant":
-    case "elm_rename_type":
-    case "elm_rename_function":
-    case "elm_rename_field":
-    case "elm_rename":
-      return { file_path, line: p.line, character, old_name: p.old_name ?? p.name, newName: p.newName ?? p.new_name };
-    case "elm_move_function":
-      return {
-        file_path,
-        line: p.line,
-        ...(character !== undefined && { character }),
-        function_name: p.function_name ?? p.name,
-        target_module: p.target_module ?? p.target,
-      };
-    case "elm_rename_file":
-      return { file_path, new_name: p.new_name ?? p.newName };
-    case "elm_move_file":
-      return { file_path, target_path: p.target_path ?? p.target };
-    case "elm_notify_file_changed":
-      return { old_path: p.old_path ?? p.file ?? p.file_path, new_path: p.new_path ?? p.target ?? p.target_path };
-    case "elm_prepare_add_variant":
-    case "elm_add_variant": {
-      const branches = Array.isArray(p.branches) && p.branches.length === 0 ? undefined : p.branches;
-      return {
-        file_path,
-        type_name: p.type_name ?? p.type,
-        new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name,
-        ...(toolName === "elm_add_variant" && (p.variant_args !== undefined || p.args !== undefined)
-          ? { variant_args: p.variant_args ?? p.args }
-          : {}),
-        ...(toolName === "elm_add_variant" && branches !== undefined ? { branches } : {}),
-      };
-    }
-    case "elm_prepare_remove_variant":
-    case "elm_remove_variant": {
-      const variant_name = p.variant_name ?? p.name;
-      return {
-        file_path,
-        line: p.line,
-        character,
-        ...(toolName === "elm_remove_variant" || variant_name !== undefined ? { variant_name } : {}),
-      };
-    }
-    case "elm_prepare_remove_field":
-    case "elm_remove_field": {
-      const field_name = p.field_name ?? p.name;
-      return {
-        file_path,
-        line: p.line,
-        character,
-        ...(toolName === "elm_remove_field" || field_name !== undefined ? { field_name } : {}),
-      };
-    }
-    case "elm_generate_erd":
-      return { file_path, type_name: p.type_name ?? p.type ?? p.name };
-    default:
-      return p;
   }
+  if (tool.name === "elm_code_actions" || tool.name === "elm_apply_code_action") {
+    if (out.end_line === undefined) out.end_line = out.start_line;
+    if (out.end_char === undefined) out.end_char = out.start_char;
+  } else if (tool.name === "elm_add_variant" && Array.isArray(out.branches) && out.branches.length === 0) {
+    delete out.branches;
+  }
+  return out;
 }
 
+const SIMPLE_ACTIONS = new Set([
+  "definition",
+  "references",
+  "symbols",
+  "diagnostics",
+  "format",
+  "move_function",
+  "rename_file",
+  "move_file",
+  "notify_file_changed",
+]);
+const DRY_RUN_ACTIONS = new Set(["add_variant", "remove_variant", "remove_field"]);
+const RENAME_KINDS = new Set(["variant", "type", "function", "field"]);
+
 function resolveToolCall(name, rawArgs) {
+  const isObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs);
   let rawAction;
   let p;
   const directAction = DIRECT_TOOL_ACTIONS.get(name);
   if (directAction) {
-    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-      throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
-    }
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
     rawAction = directAction;
     p = rawArgs;
   } else if (name === "elm_query" || name === "elm") {
-    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-      throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
-    }
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
     const { action, params, ...rest } = rawArgs;
     if (typeof action !== "string" || action.trim() === "") {
       throw new McpError(ErrorCode.InvalidParams, `Missing 'action'. Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
     }
     rawAction = action;
-    const nested = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-    p = { ...rest, ...nested };
+    p = { ...rest, ...(params && typeof params === "object" && !Array.isArray(params) ? params : {}) };
   } else {
     throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found.`);
   }
@@ -423,50 +390,23 @@ function resolveToolCall(name, rawArgs) {
   const alias = ACTION_ALIASES[normalized];
   const action = alias ? alias[0] : normalized;
   if (alias) p = { ...alias[1], ...p };
-
-  if (action === "help") {
-    return { kind: "help", p };
-  }
+  if (action === "help") return { kind: "help", p };
 
   let toolName;
-  switch (action) {
-    case "definition":
-    case "references":
-    case "symbols":
-    case "diagnostics":
-    case "format":
-    case "move_function":
-    case "rename_file":
-    case "move_file":
-    case "notify_file_changed":
-      toolName = `elm_${action}`;
-      break;
-    case "code_actions":
-      toolName = p._requireApply || (p.apply ?? p.action_title ?? p.title) !== undefined ? "elm_apply_code_action" : "elm_code_actions";
-      break;
-    case "rename":
-      if (p.kind === undefined) {
-        toolName = "elm_rename";
-      } else if (["variant", "type", "function", "field"].includes(p.kind)) {
-        toolName = `elm_rename_${p.kind}`;
-      } else {
-        throw new McpError(ErrorCode.InvalidParams, `Invalid rename kind "${p.kind}". Use variant|type|function|field`);
-      }
-      break;
-    case "add_variant":
-      toolName = p.dry_run || p.prepare ? "elm_prepare_add_variant" : "elm_add_variant";
-      break;
-    case "remove_variant":
-      toolName = p.dry_run || p.prepare ? "elm_prepare_remove_variant" : "elm_remove_variant";
-      break;
-    case "remove_field":
-      toolName = p.dry_run || p.prepare ? "elm_prepare_remove_field" : "elm_remove_field";
-      break;
-    case "erd":
-      toolName = "elm_generate_erd";
-      break;
-    default:
-      throw new McpError(ErrorCode.InvalidParams, `Unknown action "${rawAction}". Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
+  if (SIMPLE_ACTIONS.has(action)) {
+    toolName = `elm_${action}`;
+  } else if (DRY_RUN_ACTIONS.has(action)) {
+    toolName = p.dry_run || p.prepare ? `elm_prepare_${action}` : `elm_${action}`;
+  } else if (action === "code_actions") {
+    toolName = p._requireApply || (p.apply ?? p.action_title ?? p.title) !== undefined ? "elm_apply_code_action" : "elm_code_actions";
+  } else if (action === "rename") {
+    if (p.kind === undefined) toolName = "elm_rename";
+    else if (RENAME_KINDS.has(p.kind)) toolName = `elm_rename_${p.kind}`;
+    else throw new McpError(ErrorCode.InvalidParams, `Invalid rename kind "${p.kind}". Use variant|type|function|field`);
+  } else if (action === "erd") {
+    toolName = "elm_generate_erd";
+  } else {
+    throw new McpError(ErrorCode.InvalidParams, `Unknown action "${rawAction}". Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
   }
 
   return { kind: "tool", action: rawAction, tool: TOOLS_BY_NAME.get(toolName), schema: SCHEMAS_BY_NAME.get(toolName), p };
@@ -528,7 +468,7 @@ function createMcpServer({ readOnly }) {
         throw new McpError(ErrorCode.InvalidParams, `Action "${action}" is disabled in --read-only mode`);
       }
 
-      const mapped = mapToolArgs(tool.name, p);
+      const mapped = mapToolArgs(tool, p);
       const locateInfo = LOCATE_INFO[tool.name];
       const symbol = locateInfo ? mapped[locateInfo.param] : undefined;
       let needsScan = false;
