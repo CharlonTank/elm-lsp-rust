@@ -5,3 +5,6 @@ tests/fixture/elm-stuff/
 
 # Benchmark plans, run records and reports
 benchmarks/out/
+
+# Generated local reports
+reports/
