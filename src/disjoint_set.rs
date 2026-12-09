@@ -178,10 +178,7 @@ impl DisjointSet {
                         .as_ref()
                         .is_some_and(|b| self.occurs_in_seen(var_id, b, seen))
             }
-            Type::Tuple(t) => t
-                .types
-                .iter()
-                .any(|t| self.occurs_in_seen(var_id, t, seen)),
+            Type::Tuple(t) => t.types.iter().any(|t| self.occurs_in_seen(var_id, t, seen)),
             Type::Union(u) => u
                 .params
                 .iter()
