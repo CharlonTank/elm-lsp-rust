@@ -1,7 +1,9 @@
 /**
- * Run records condensed into a JSON summary and a compact terminal report.
+ * Run records condensed into a JSON summary, an HTML report, and a compact terminal report.
  * Holds counts and measurements only: prompts, file names and symbols stay out.
  */
+
+export { renderHtml } from "./report-html.mjs";
 
 import { ARMS } from "./arms.mjs";
 import { BUILT_IN_TOOLS, LSP_PREFIX, tokens } from "./claude.mjs";

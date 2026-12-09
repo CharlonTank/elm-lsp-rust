@@ -1808,6 +1808,8 @@ test("a plan picks a target per level, and a run can keep to some of the levels"
   const reported = await bench(["report"]);
   assert.equal(reported.code, 0);
   const summary = readJson(out, "summary.json");
+  const reportHtml = readFileSync(join(out, "report.html"), "utf-8");
+  assert.match(reportHtml, /^<!doctype html>/);
   const [typeRename] = summary.taskTypes;
   assert.deepEqual(
     typeRename.levels.map(({ level, targets, baseline, lsp }) => [level, targets, baseline.sessions, lsp.sessions]),
@@ -1819,7 +1821,7 @@ test("a plan picks a target per level, and a run can keep to some of the levels"
   assert.deepEqual(summary.runs.map(({ level, files }) => [level, files]).sort(), [[10, 1], [10, 1], [50, 2], [50, 2]]);
   // Nothing of the codebase's targets is named
   for (const name of [small, large]) {
-    assert.ok(!(JSON.stringify(summary) + reported.stdout).includes(name), `${name} stays out of the summary and output`);
+    assert.ok(!(JSON.stringify(summary) + reportHtml + reported.stdout).includes(name), `${name} stays out of the summary and output`);
   }
 });
 

@@ -17,7 +17,7 @@ import { assertIsolated } from "./lib/isolation.mjs";
 import { DEFAULT_LEVELS } from "./lib/levels.mjs";
 import { planCodebase, shortfallLines } from "./lib/plan.mjs";
 import { assertProcessesVisible, Interrupted, isStopped, LONGEST_TIMEOUT_MS, stopAll } from "./lib/process.mjs";
-import { formatSummary, summarize } from "./lib/report.mjs";
+import { formatSummary, renderHtml, summarize } from "./lib/report.mjs";
 import { executeRun, runId } from "./lib/run.mjs";
 import { closeLeftovers } from "./lib/sandbox.mjs";
 import { plural, TASK_TYPES, triedTargets } from "./lib/tasks.mjs";
@@ -26,7 +26,7 @@ const USAGE = `Usage: node benchmarks/bench.mjs <command> --out <dir> [options]
 
   plan     Pick one target per task type and level in each codebase and write <out>/plan.json
   run      Run every planned task in every arm in Claude Code and write records to <out>/runs/
-  report   Summarize the records into <out>/summary.json and print a terminal table
+  report   Summarize the records into <out>/summary.json and <out>/report.html, and print a terminal table
   entries  Print a check command for each codebase that also compiles modules nothing imports
 
 Options
@@ -113,11 +113,13 @@ const readRecords = (runsDir) =>
         .map((file) => readJson(join(runsDir, file)))
     : [];
 
-function writeJson(path, value) {
+function writeText(path, text) {
   const unfinished = `${path}.part`;
-  writeFileSync(unfinished, `${JSON.stringify(value, null, 2)}\n`);
+  writeFileSync(unfinished, text);
   renameSync(unfinished, path);
 }
+
+const writeJson = (path, value) => writeText(path, `${JSON.stringify(value, null, 2)}\n`);
 
 function isRunning(pid) {
   try {
@@ -456,12 +458,13 @@ function report(options) {
   const settings = existsSync(settingsPath) ? readJson(settingsPath) : null;
   const summary = summarize(readPlan(out), records, settings?.arms);
   writeJson(join(out, "summary.json"), summary);
+  writeText(join(out, "report.html"), renderHtml(summary));
   if (summary.unpaired > 0) {
     const left = plural(summary.unpaired, "session is", "sessions are");
     console.log(`${left} left out of the report: the other arm has not done the same round of the same task yet`);
   }
   console.log(formatSummary(summary));
-  console.log(`\nWrote ${join(out, "summary.json")}`);
+  console.log(`\nWrote ${join(out, "summary.json")} and ${join(out, "report.html")}`);
 }
 
 const COMMANDS = {
