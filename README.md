@@ -161,6 +161,7 @@ type Route = HomeRoute | AboutRoute | NewRoute
 **Remove Field**: Removes fields from type aliases:
 - Updates record literals, patterns, and field accesses
 - Replaces field access with `Debug.todo`
+- Takes the field's argument out of the record constructor's calls, `Sketch id size`, and makes the constructor given as a value, as in `Decode.map2 Sketch`, a function that leaves that argument: `(\_ -> Sketch)`
 
 ## MCP tools (22 total)
 

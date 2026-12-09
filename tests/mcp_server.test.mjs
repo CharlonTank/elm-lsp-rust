@@ -1733,6 +1733,78 @@ test("a removed field's variable becomes Debug.todo where a record pattern bound
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
 });
 
+test("a field removal takes a field out of an update with the uses of the field in its value", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Drafts.elm");
+  const lines = [
+    ...["module Drafts exposing (Draft, retitled)", "", ""],
+    ...["type alias Draft =", "    { title : String", "    , size : Int", "    }", "", ""],
+    ...["retitled : Draft -> Draft", "retitled draft =", '    { draft | title = draft.title ++ "!", size = draft.size + String.length draft.title }', ""],
+  ];
+  writeFileSync(file, lines.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const removed = await callTool(client, "elm_remove_field", { file_path: file, line: 4, character: 6, field_name: "title" });
+  assert.equal(removed.isError, false, removed.text);
+  const todo = '(Debug.todo "FIXME: Field Removal: title")';
+  assert.equal(
+    readFileSync(file, "utf-8"),
+    lines
+      .join("\n")
+      .replace("    { title : String\n    , size : Int", "    { size : Int")
+      .replace('title = draft.title ++ "!", size = draft.size + String.length draft.title', `size = draft.size + String.length ${todo}`),
+  );
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("a field removal takes the field's argument out of the uses of the record's constructor", async (t) => {
+  const project = copyFixture(t);
+  const [sketches, drafts] = ["Sketches.elm", "Drafts.elm"].map((name) => join(project, "src", name));
+  writeFileSync(
+    sketches,
+    [
+      ...["module Sketches exposing (Sketch, fromMaybes, full, partial)", "", ""],
+      ...["type alias Sketch =", "    { document : Int", "    , revision : String", "    , size : Int", "    }", "", ""],
+      ...["full : Sketch", "full =", '    Sketch 1 "a" 2', "", ""],
+      ...["partial : String -> Int -> Sketch", "partial =", "    Sketch 1", "", ""],
+      ...["fromMaybes : Maybe Int -> Maybe String -> Maybe Int -> Maybe Sketch", "fromMaybes =", "    Maybe.map3 Sketch", ""],
+    ].join("\n"),
+  );
+  // The constructor through an alias of its module, with an argument on each line, and given as a value
+  writeFileSync(
+    drafts,
+    [
+      ...["module Drafts exposing (draft, later)", "", "import Sketches as S", "", ""],
+      ...["draft : S.Sketch", "draft =", "    S.Sketch (.document S.full)", '        "b"', "        4", "", ""],
+      ...["later : Maybe S.Sketch", "later =", '    Maybe.map3 S.Sketch (Just 1) (Just "c") (Just 5)', ""],
+    ].join("\n"),
+  );
+  const client = await connect(t, { cwd: project });
+  const remove = (line, field_name) => callTool(client, "elm_remove_field", { file_path: sketches, line, character: 6, field_name });
+  const text = (file) => readFileSync(file, "utf-8");
+
+  // A call that gives the argument loses it, and elsewhere the constructor leaves it. Sketches has
+  // the name document already, in its record type.
+  const revision = await remove(5, "revision");
+  assert.equal(revision.isError, false, revision.text);
+  assert.match(revision.text, /took the field's argument out of 5 use\(s\) of the Sketch constructor/);
+  assert.match(text(sketches), /^full =\n    Sketch 1 2$/m);
+  assert.match(text(sketches), /^partial =\n    \(\\document2 _ -> Sketch document2\) 1$/m);
+  assert.match(text(sketches), /^fromMaybes =\n    Maybe\.map3 \(\\document2 _ -> Sketch document2\)$/m);
+  assert.match(text(drafts), /^draft =\n    S\.Sketch \(\.document S\.full\)\n        4$/m);
+  assert.match(text(drafts), /^later =\n    Maybe\.map3 \(\\document _ -> S\.Sketch document\) \(Just 1\)/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: drafts }), { text: "No errors or warnings", isError: false });
+
+  // The first field's argument, and an access of the field in an argument that goes with it
+  const document = await remove(4, "document");
+  assert.equal(document.isError, false, document.text);
+  assert.match(text(sketches), /^full =\n    Sketch 2$/m);
+  assert.match(text(sketches), /^partial =\n    \(\\document2 _ -> Sketch\) 1$/m);
+  assert.match(text(drafts), /^draft =\n    S\.Sketch\n        4$/m);
+  assert.match(text(drafts), /^later =\n    Maybe\.map3 \(\\document _ -> S\.Sketch\) \(Just 1\)/m);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: drafts }), { text: "No errors or warnings", isError: false });
+});
+
 test("an extensible record of the alias's fields follows a rename, and becomes its variable without its only field", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Stamps.elm");

@@ -276,9 +276,120 @@ impl Workspace {
             .find_field_definition(uri.as_str(), node, &content)?;
 
         // Get all usages
-        let usages = self.get_field_usages(&field_name, &definition);
+        let mut usages = self.get_field_usages(&field_name, &definition);
+        usages.extend(self.constructor_usages(uri, &type_alias_name, &field_name, &all_fields));
+        // A use within the stretch that another one takes out or replaces is
+        // gone with it, as `draft.title` in `{ draft | title = draft.title }`
+        // and an argument of the constructor that goes
+        let stretches: Vec<(String, Range)> = usages
+            .iter()
+            .filter_map(|usage| Some((usage.uri.clone(), usage.full_range?)))
+            .collect();
+        usages.retain(|usage| {
+            usage.full_range.is_none_or(|range| {
+                !stretches.iter().any(|(uri, outer)| {
+                    *uri == usage.uri && *outer != range && contains(*outer, range)
+                })
+            })
+        });
 
         Some((type_alias_name, field_name, all_fields, usages))
+    }
+
+    /// The uses of the constructor of the record alias `alias`, which `uri`
+    /// declares, that change once its field `field` of `fields` is gone. A
+    /// call that gives the constructor the field's argument loses that
+    /// argument. Elsewhere, as where `Json.Decode.map4` is given the
+    /// constructor, it becomes a function that takes the field's argument as
+    /// well and leaves it, so that what gives it that argument still fits.
+    fn constructor_usages(
+        &self,
+        uri: &Url,
+        alias: &str,
+        field: &str,
+        fields: &[String],
+    ) -> Vec<FieldUsage> {
+        let (Some(module), Some(at)) = (
+            self.declared_module_name(uri),
+            fields.iter().position(|name| name == field),
+        ) else {
+            return Vec::new();
+        };
+        let mut files: HashMap<Url, Option<(String, tree_sitter::Tree)>> = HashMap::new();
+        let mut usages = Vec::new();
+        for reference in self.find_module_aware_references(alias, module, uri, None) {
+            if reference.kind != Some(BoundSymbolKind::UnionConstructor)
+                || reference.uri.path().contains("/Evergreen/")
+            {
+                continue;
+            }
+            let file = files.entry(reference.uri.clone()).or_insert_with(|| {
+                let content = std::fs::read_to_string(reference.uri.to_file_path().ok()?).ok()?;
+                let tree = self.parser.parse(&content)?;
+                Some((content, tree))
+            });
+            let Some((content, tree)) = file.as_ref() else {
+                continue;
+            };
+            let point = tree_sitter::Point::new(
+                reference.range.start.line as usize,
+                reference.range.start.character as usize,
+            );
+            let Some(constructor) = tree
+                .root_node()
+                .descendant_for_point_range(point, point)
+                .and_then(|node| {
+                    std::iter::successors(Some(node), |node| node.parent())
+                        .find(|node| node.kind() == "value_expr")
+                })
+            else {
+                continue;
+            };
+            let call = constructor.parent().filter(|call| {
+                call.kind() == "function_call_expr"
+                    && call.child_by_field_name("target") == Some(constructor)
+            });
+            let arguments: Vec<tree_sitter::Node> = call
+                .map(|call| {
+                    let mut cursor = call.walk();
+                    call.children_by_field_name("arg", &mut cursor).collect()
+                })
+                .unwrap_or_default();
+            let (range, replacement) = match arguments.get(at) {
+                // The argument, with what parts it from the one before it
+                Some(argument) => {
+                    let before = at.checked_sub(1).map_or(constructor, |at| arguments[at]);
+                    let range = Range {
+                        start: node_range(before).end,
+                        end: node_range(*argument).end,
+                    };
+                    (range, String::new())
+                }
+                None => (
+                    node_range(constructor),
+                    leaving_argument(&content[constructor.byte_range()], &fields[..at], content),
+                ),
+            };
+            let line = reference.range.start.line;
+            usages.push(FieldUsage {
+                uri: reference.uri.to_string(),
+                line,
+                character: reference.range.start.character,
+                usage_type: FieldUsageType::ConstructorUse,
+                context: content
+                    .lines()
+                    .nth(line as usize)
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default(),
+                module_name: self
+                    .declared_module_name(&reference.uri)
+                    .unwrap_or_default()
+                    .to_string(),
+                full_range: Some(range),
+                replacement_text: Some(replacement),
+            });
+        }
+        usages
     }
 
     /// The type alias, the field and the fields of its record, where `node`
@@ -343,6 +454,7 @@ impl Workspace {
         let mut removed_patterns = 0;
         let mut removed_literals = 0;
         let mut removed_updates = 0;
+        let mut changed_constructors = 0;
         // What takes the place of a value that the field gave
         let todo = format!("(Debug.todo \"FIXME: Field Removal: {}\")", field_name);
 
@@ -397,6 +509,13 @@ impl Workspace {
                         TextEdit {
                             range,
                             new_text: String::new(),
+                        }
+                    }
+                    FieldUsageType::ConstructorUse => {
+                        changed_constructors += 1;
+                        TextEdit {
+                            range,
+                            new_text: usage.replacement_text.clone().unwrap_or_default(),
                         }
                     }
                     FieldUsageType::RecordUpdate => {
@@ -455,6 +574,12 @@ impl Workspace {
             }
             if removed_updates > 0 {
                 parts.push(format!("removed from {} record update(s)", removed_updates));
+            }
+            if changed_constructors > 0 {
+                parts.push(format!(
+                    "took the field's argument out of {} use(s) of the {} constructor",
+                    changed_constructors, type_name
+                ));
             }
 
             if parts.len() == 1 {
@@ -815,6 +940,45 @@ fn declared_in(node: tree_sitter::Node, content: &str) -> Option<String> {
 }
 
 /// The range of a node, its columns counted in bytes
+/// A function that takes the arguments of the record constructor
+/// `constructor` up to the removed field's, then that one, which it leaves:
+/// `(\_ -> Sketch)`, `(\document _ -> Sketch document)`. The arguments before
+/// it are named after their fields, with a number where `content` holds the
+/// name already, so that no name of the file is shadowed.
+fn leaving_argument(constructor: &str, before: &[String], content: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for field in before {
+        let name = std::iter::once(field.clone())
+            .chain((2..).map(|number| format!("{field}{number}")))
+            .find(|name| !holds_name(content, name) && !names.contains(name))
+            .unwrap_or_default();
+        names.push(name);
+    }
+    if names.is_empty() {
+        return format!("(\\_ -> {constructor})");
+    }
+    let names = names.join(" ");
+    format!("(\\{names} _ -> {constructor} {names})")
+}
+
+/// Whether `content` holds `name` other than as a part of a longer name or
+/// behind a dot, as a field in `.name` and `record.name` or a value of
+/// another module in `Module.name`, which no variable shadows
+fn holds_name(content: &str, name: &str) -> bool {
+    let in_name = |c: char| c.is_alphanumeric() || c == '_';
+    content.match_indices(name).any(|(at, _)| {
+        let before = content[..at].chars().next_back();
+        let after = content[at + name.len()..].chars().next();
+        !before.is_some_and(|c| in_name(c) || c == '.') && !after.is_some_and(in_name)
+    })
+}
+
+/// Whether the range `outer` holds the range `inner`
+fn contains(outer: Range, inner: Range) -> bool {
+    let at = |p: Position| (p.line, p.character);
+    at(outer.start) <= at(inner.start) && at(inner.end) <= at(outer.end)
+}
+
 fn node_range(node: tree_sitter::Node) -> Range {
     Range {
         start: Position::new(
