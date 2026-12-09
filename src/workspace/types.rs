@@ -300,6 +300,9 @@ pub enum FieldUsageType {
     PatternVariable,
     /// Field in record update: { user | name = x }
     RecordUpdate,
+    /// A use of the alias's record constructor: `Sketch id size`, or
+    /// `Json.Decode.map2 Sketch` where it is given as a value
+    ConstructorUse,
 }
 
 /// Information about a field usage

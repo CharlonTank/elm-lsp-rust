@@ -2672,6 +2672,7 @@ impl LanguageServer for ElmLanguageServer {
                         "patternVariableCount": count(Use::PatternVariable),
                         "recordLiteralCount": count(Use::RecordLiteral),
                         "recordUpdateCount": count(Use::RecordUpdate),
+                        "constructorUseCount": count(Use::ConstructorUse),
                         "totalUsages": usages.len()
                     })))
                 } else {

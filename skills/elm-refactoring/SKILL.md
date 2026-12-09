@@ -236,7 +236,7 @@ field_name: "myField"   # optional safety check
 ```
 
 #### elm_remove_field
-Remove a field from a type alias and update all usages. Accesses of the field and uses of the variable that a record pattern bound for it become `Debug.todo`. Like `elm_rename_field`, the result names the extensible records `{ a | … }` that it left as they were, as their function is given records of the alias and of another type.
+Remove a field from a type alias and update all usages. Accesses of the field and uses of the variable that a record pattern bound for it become `Debug.todo`. A call of the alias's record constructor loses the field's argument, and the constructor given as a value, as in `Decode.map3 Sketch …`, becomes a function that takes that argument and leaves it, `(\_ -> Sketch)`, so the decoder still decodes the field: take its decoder out by hand. Like `elm_rename_field`, the result names the extensible records `{ a | … }` that it left as they were, as their function is given records of the alias and of another type.
 ```
 file_path: "/path/to/Types.elm"
 line: 15

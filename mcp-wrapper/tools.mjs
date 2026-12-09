@@ -972,6 +972,7 @@ export const tools = [
       summary += `- Uses of a record pattern's variable: ${result.patternVariableCount || 0} (will be replaced with Debug.todo)\n`;
       summary += `- Record literals ({ field = value }): ${result.recordLiteralCount || 0} (will be removed)\n`;
       summary += `- Record updates ({ x | field = value }): ${result.recordUpdateCount || 0} (will be removed)\n`;
+      summary += `- Uses of the ${result.typeName} constructor: ${result.constructorUseCount || 0} (the field's argument will be taken out)\n`;
       summary += `- **Total:** ${result.totalUsages || 0}\n`;
 
       summary += result.canRemove
@@ -988,6 +989,7 @@ export const tools = [
     description:
       "Remove a field from a type alias. Field accesses and the uses of a record pattern's variable are replaced with Debug.todo, " +
       "record patterns have the field removed (or become _ if it's the only field), and record literals/updates have the field removed. " +
+      "A call of the alias's record constructor loses the field's argument, and the constructor given as a value, as in `Decode.map2 Sketch`, becomes a function that takes that argument and leaves it, `(\\_ -> Sketch)`. " +
       "Names the extensible records `{ a | ... }` with the field that it left as they were, as their function is given records of its alias and of another type.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
