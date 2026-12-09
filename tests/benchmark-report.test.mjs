@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatSummary, summarize } from "../benchmarks/lib/report.mjs";
+import { formatSummary, renderHtml, summarize } from "../benchmarks/lib/report.mjs";
 import { DRAWS, generator, MIN_TASKS, quantile, savedInterval, SEED, signP, signTest } from "../benchmarks/lib/stats.mjs";
 
 // `outcome` is one of the outcomes, or what stopped a failed session
@@ -369,4 +369,76 @@ test("a session has one name for how it failed, from the kind its record keeps b
   ]);
   assert.deepEqual(summary.overall.baseline.endings["not-judged"], 1);
   assert.deepEqual(summary.overall.baseline.endings["does-not-compile"], 0);
+});
+
+const extractEmbedded = (html) => {
+  const match = html.match(/<script>const D=([\s\S]*?);\n([\s\S]*?)<\/script>/);
+  assert.ok(match, "HTML report embeds D and client script");
+  return { data: JSON.parse(match[1]), script: match[2] };
+};
+
+test("renderHtml produces a self-contained Elm Studio L3 document with valid JS and no external URLs", () => {
+  const summary = summarize(PLAN, SAVINGS_RECORDS);
+  const html = renderHtml(summary);
+  assert.match(html, /^<!doctype html>/);
+  assert.ok(!/https?:\/\//.test(html), "report makes no external requests");
+  const { data, script } = extractEmbedded(html);
+  // Syntax-check the embedded client runtime
+  new Function("D", script);
+
+  assert.equal(data.meta.hasPair, true);
+  assert.equal(data.meta.pairs, 4);
+  assert.equal(data.meta.sessions, 8);
+  assert.equal(data.arms.length, 2);
+  assert.equal(data.sav.length, 4);
+  assert.equal(data.sav[0].v, 38);
+  assert.equal(data.sav[0].lo, null);
+  assert.equal(data.types.length, 2);
+  // Sorted descending by saved percent: rename-type (50%) before move-function (-25%)
+  assert.deepEqual(
+    data.types.map((t) => [t.id, t.saved]),
+    [
+      ["rename-type", 50],
+      ["move-function", -25],
+    ]
+  );
+  assert.equal(data.levels.length, 2);
+  assert.equal(data.codebases.length, 1);
+  assert.equal(data.codebases[0].saved, 38);
+  for (const secret of ["Secret", "hiddenName", "NAMING ERROR"]) {
+    assert.ok(!html.includes(secret), `${secret} stays out of HTML report`);
+  }
+});
+
+test("renderHtml handles intervals, single-arm runs, zero wall time, and escapes hostile metadata", () => {
+  const withCi = renderHtml(summarize(PLAN, TWELVE));
+  const { data: ciData } = extractEmbedded(withCi);
+  assert.equal(ciData.sav[0].lo !== null && ciData.sav[0].hi !== null, true);
+
+  // Single-arm run (--arms lsp)
+  const alone = summarize(PLAN, [record("lsp", "passed", 0.002, 0, 1)], ["lsp"]);
+  const singleHtml = renderHtml(alone);
+  const { data: singleData, script: singleScript } = extractEmbedded(singleHtml);
+  new Function("D", singleScript);
+  assert.equal(singleData.meta.hasPair, false);
+  assert.equal(singleData.arms.length, 1);
+  assert.equal(singleData.sav.length, 0);
+  assert.equal(singleData.arms[0].medSec, 0);
+
+  // Waiting run where both arms were requested and no pair is complete yet
+  const waiting = summarize(PLAN, [record("baseline", "passed", 0.2, 30000, 1)], ["baseline", "lsp"]);
+  const waitingHtml = renderHtml(waiting);
+  const { data: waitingData } = extractEmbedded(waitingHtml);
+  assert.equal(waitingData.meta.hasPair, false);
+  assert.equal(waitingData.meta.unpaired, 1);
+
+  // Hostile strings cannot break out of <title> or <script>
+  const hostile = {
+    ...summarize(PLAN, SAVINGS_RECORDS),
+    model: '</script><img src=x onerror=alert(1)>',
+    languageServers: ['1.0.0</script>'],
+  };
+  const safeHtml = renderHtml(hostile);
+  assert.equal(safeHtml.match(/<\/script>/g)?.length, 1, "only the closing script tag appears");
+  assert.ok(!safeHtml.includes("<img src=x"), "title escapes angle brackets");
 });
