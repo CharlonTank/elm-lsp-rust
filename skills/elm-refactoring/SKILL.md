@@ -236,7 +236,7 @@ field_name: "myField"   # optional safety check
 ```
 
 #### elm_remove_field
-Remove a field from a type alias and update all usages. Accesses of the field and uses of the variable that a record pattern bound for it become `Debug.todo`.
+Remove a field from a type alias and update all usages. Accesses of the field and uses of the variable that a record pattern bound for it become `Debug.todo`. Like `elm_rename_field`, the result names the extensible records `{ a | … }` that it left as they were, as their function is given records of the alias and of another type.
 ```
 file_path: "/path/to/Types.elm"
 line: 15

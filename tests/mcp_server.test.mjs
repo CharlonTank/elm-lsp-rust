@@ -1603,9 +1603,9 @@ test("a renamed field is followed through the patterns, lambdas and lets of anot
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: uses }), { text: "No errors or warnings", isError: false });
 });
 
-// An extensible record that two aliases fit stands for the alias that every use of its function
-// gives. Where the uses give both, the rename leaves it as it was and names it.
-test("a field rename names the extensible records that it leaves as they were", async (t) => {
+// Two aliases that share fields, and functions of extensible records that fit both: `isAdmin` is
+// given a Person, `isOwner` a Person and a Guest, and `label` nothing
+function rolesOf(t) {
   const project = copyFixture(t);
   const people = join(project, "src/People.elm");
   const roles = join(project, "src/Roles.elm");
@@ -1623,6 +1623,13 @@ test("a field rename names the extensible records that it leaves as they were", 
   ];
   writeFileSync(people, peopleLines.join("\n"));
   writeFileSync(roles, roleLines.join("\n"));
+  return { project, people, roles };
+}
+
+// An extensible record that two aliases fit stands for the alias that every use of its function
+// gives. Where the uses give both, the rename leaves it as it was and names it.
+test("a field rename names the extensible records that it leaves as they were", async (t) => {
+  const { project, people, roles } = rolesOf(t);
   const client = await connect(t, { cwd: project });
 
   const renamed = await callTool(client, "elm_rename_field", { file_path: people, line: 5, character: 6, old_name: "role", newName: "rank" });
@@ -1635,6 +1642,20 @@ test("a field rename names the extensible records that it leaves as they were", 
   assert.match(renamed.text, /Roles\.elm:11 \(isOwner\)$/m);
   // A record that no use gives a Person cannot keep one from compiling
   assert.doesNotMatch(renamed.text, /isAdmin|label/);
+});
+
+test("a field removal names the extensible records that it leaves as they were", async (t) => {
+  const { project, people, roles } = rolesOf(t);
+  const client = await connect(t, { cwd: project });
+
+  const removed = await callTool(client, "elm_remove_field", { file_path: people, line: 5, character: 6, field_name: "role" });
+  assert.equal(removed.isError, false, removed.text);
+  const text = readFileSync(roles, "utf-8");
+  assert.match(text, /^isAdmin : \{ a \| name : String \} -> Bool$/m);
+  assert.match(text, /^isOwner : \{ a \| name : String, role : Int \} -> Bool$/m);
+  assert.match(removed.text, /Left as they were: .* gives them a Person/);
+  assert.match(removed.text, /Roles\.elm:11 \(isOwner\)$/m);
+  assert.doesNotMatch(removed.text, /isAdmin|label/);
 });
 
 test("a field rename leaves all as it was where a pattern's variable would take a name in use", async (t) => {
