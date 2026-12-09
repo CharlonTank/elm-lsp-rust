@@ -732,6 +732,10 @@ export const tools = [
         text += redundantUsages.map((u, idx) => `  ${idx + 1}. ${u.module_name}.${u.function_name || "(top-level)"}:${u.line + 1} → "${u.context}"`).join("\n");
       }
 
+      if (result.canRemove) {
+        text += `\n\n✓ Ready to remove. Call elm_remove_variant (without dry_run) to apply all edits automatically.`;
+      }
+
       return text;
     },
   },

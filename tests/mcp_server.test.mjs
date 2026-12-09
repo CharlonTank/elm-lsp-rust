@@ -888,14 +888,12 @@ test("a position past the end of a line with non-ASCII text gets an answer", asy
   assert.deepEqual(pastTheEnd, { text: "No definition found", isError: false });
 });
 
-test("the server omits startup instructions and documents addressing in the tool schema and help", async (t) => {
+test("the server sends compact startup instructions documenting addressing and tool usage", async (t) => {
   const client = await connect(t, { cwd: tempDir(t) });
-  assert.equal(client.getInstructions(), undefined);
-  const { tools } = await client.listTools();
-  const query = tools.find((tool) => tool.name === "elm_query");
-  assert.ok(query);
-  assert.match(query.description, /0-indexed/);
-  assert.match(query.description, /UTF-8/);
+  const instructions = client.getInstructions();
+  assert.ok(instructions);
+  assert.match(instructions, /0-indexed/);
+  assert.match(instructions, /UTF-8/);
   const help = await callTool(client, "elm_query", { action: "help" });
   assert.equal(help.isError, false);
   assert.match(help.text, /0-indexed/);
@@ -2747,8 +2745,9 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
     listed.tools.map((tool) => tool.name),
     ["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query"]
   );
-  assert.equal(client.getInstructions(), undefined);
-  assert.ok(Buffer.byteLength(json, "utf-8") <= 3000, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
+  const instructions = client.getInstructions() || "";
+  const totalBytes = Buffer.byteLength(json, "utf-8") + Buffer.byteLength(instructions, "utf-8");
+  assert.ok(totalBytes <= 3200, `tools/list + instructions too large: ${totalBytes} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
   assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
   assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: true });

@@ -44,11 +44,19 @@ const QUERY_SCHEMA = {
   required: ["action"],
 };
 
+const INSTRUCTIONS =
+  "Elm LSP (abs paths, 0-indexed line/UTF-8 byte char; omit line/char on refactoring tools to auto-find). " +
+  "Always use elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, and elm_remove_field directly instead of Read/Grep/Edit: " +
+  "one call updates all Elm files project-wide. Verify with the compiler only; do not edit comments, string literals, or non-Elm files.";
+
+const INSTRUCTIONS_READ_ONLY =
+  "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). " +
+  "Use elm_query for definition, references, symbols, diagnostics, code_actions, and dry_run previews.";
+
 const DIRECT_TOOLS = [
   {
     name: "elm_rename",
-    description:
-      "Rename Elm type, variant, function, or field project-wide (prefer over manual edits). Omit line/char to auto-find; kind?: variant|type|function|field.",
+    description: "Rename Elm type, variant, function, or field project-wide (kind?: variant|type|function|field).",
     inputSchema: {
       type: "object",
       properties: {
@@ -65,7 +73,7 @@ const DIRECT_TOOLS = [
   },
   {
     name: "elm_move_function",
-    description: "Move Elm function to target .elm file and update all imports/callers project-wide. Omit line to auto-find.",
+    description: "Move top-level Elm function to target .elm file and update all imports and callers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -81,7 +89,7 @@ const DIRECT_TOOLS = [
   },
   {
     name: "elm_add_variant",
-    description: "Add variant to Elm custom type and insert Debug.todo/custom case branches project-wide. Optional args, branches, dry_run.",
+    description: "Add variant to Elm custom type and insert Debug.todo or custom case branches project-wide.",
     inputSchema: {
       type: "object",
       properties: {
@@ -98,8 +106,7 @@ const DIRECT_TOOLS = [
   },
   {
     name: "elm_remove_variant",
-    description:
-      "Remove Elm custom type variant, delete its case branches, and replace uses with Debug.todo project-wide. Omit line/char to auto-find.",
+    description: "Remove Elm variant, delete its case branches, and replace constructor uses with Debug.todo.",
     inputSchema: {
       type: "object",
       properties: {
@@ -115,7 +122,7 @@ const DIRECT_TOOLS = [
   },
   {
     name: "elm_remove_field",
-    description: "Remove Elm record field and update all literals/patterns/updates project-wide. Omit line/char to auto-find.",
+    description: "Remove Elm record field and update all literals, patterns, and updates project-wide.",
     inputSchema: {
       type: "object",
       properties: {
@@ -134,7 +141,7 @@ const DIRECT_TOOLS = [
 const ELM_QUERY_TOOL = {
   name: "elm_query",
   description:
-    "Elm LSP queries & file ops (abs paths, 0-indexed line/UTF-8 byte char): " +
+    "Elm LSP queries & file ops: " +
     "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics|format(file), " +
     "code_actions(file,line,char,end_line?,end_char?,apply?), rename_file(file,new_name), move_file(file,target), " +
     "notify_file_changed(old_path,new_path), erd(file,type), help(action?).",
@@ -145,7 +152,7 @@ const ELM_QUERY_TOOL = {
 const ELM_QUERY_READ_ONLY = {
   name: "elm_query",
   description:
-    "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char): " +
+    "Elm LSP read-only: " +
     "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics(file), " +
     "code_actions(file,line,char,end_line?,end_char?), notify_file_changed(old_path,new_path), " +
     "add_variant(file,type,variant,dry_run:true), remove_variant|remove_field(file,name?,line?,char?,dry_run:true), help(action?).",
@@ -700,7 +707,7 @@ async function callsDone() {
 function createMcpServer({ readOnly }) {
   const server = new Server(
     { name: "elr", version: "0.4.0" },
-    { capabilities: { tools: {} } }
+    { capabilities: { tools: {} }, instructions: readOnly ? INSTRUCTIONS_READ_ONLY : INSTRUCTIONS }
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
