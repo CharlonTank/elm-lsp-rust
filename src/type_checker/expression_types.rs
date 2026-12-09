@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-use super::{FieldDefinition, TypeChecker, TypeKind};
+use super::{FieldDefinition, IndexedFile, TypeChecker, TypeKind};
 use crate::inference::InferenceScope;
 use crate::module_header::{self, ExposingInfo};
 use crate::pattern_scope::{self, binding_pattern, binds, declared_name, parameters};
@@ -170,6 +170,8 @@ impl TypeChecker {
             "parenthesized_expr" => {
                 self.type_of_expression_within(uri, expression.named_child(0)?, source, steps)
             }
+            "string_constant_expr" => Some(Type::union("String", "String", Vec::new())),
+            "char_constant_expr" => Some(Type::union("Char", "Char", Vec::new())),
             "value_expr" | "record_base_identifier" => {
                 let name = &source[expression.byte_range()];
                 match name.rsplit_once('.') {
@@ -196,7 +198,10 @@ impl TypeChecker {
                     .collect();
                 apply(&function, &given)
             }
-            "bin_op_expr" => self.type_of_pipeline(uri, expression, source, steps),
+            "bin_op_expr" => self
+                .type_of_pipeline(uri, expression, source, steps)
+                .or_else(|| self.type_of_composition(uri, expression, source, steps))
+                .or_else(|| self.type_of_operators(uri, expression, source, steps)),
             "tuple_expr" => {
                 let mut cursor = expression.walk();
                 let types = expression
@@ -300,7 +305,8 @@ impl TypeChecker {
 
     /// The type of `expressions`, which all have one type: the branches of
     /// a `case`, the elements of a list. The first one that the types of its
-    /// parts tell, as `Just size` after `Nothing`, or else the first one known.
+    /// parts tell, as `Just size` after `Nothing`, or else what the ones known
+    /// tell together.
     fn first_known(
         &self,
         uri: &str,
@@ -308,12 +314,19 @@ impl TypeChecker {
         source: &str,
         steps: usize,
     ) -> Option<Type> {
-        let mut partly = None;
+        let mut partly: Option<Type> = None;
         for expression in expressions {
             match self.type_of_expression_within(uri, *expression, source, steps) {
                 Some(ty) if !has_variables(&ty) => return Some(ty),
-                Some(ty) if partly.is_none() && !matches!(ty, Type::Var(_)) => partly = Some(ty),
-                _ => {}
+                Some(Type::Var(_)) | None => {}
+                // `Nothing` and `Just record` tell together that it is a
+                // `Maybe` of that record
+                Some(ty) => {
+                    partly = match partly {
+                        Some(earlier) => unified(&earlier, &ty).or(Some(earlier)),
+                        None => Some(ty),
+                    }
+                }
             }
         }
         partly
@@ -330,6 +343,141 @@ impl TypeChecker {
     ) -> Option<Type> {
         let operands = Self::chain(pipeline, source, "|>", "<|")?;
         self.type_of_piped(uri, &operands, source, steps)
+    }
+
+    /// The type of operators and their operands, `a ++ b == c`: each
+    /// operator applies the function that its `infix` declaration names to
+    /// what it binds on either side, the operators of higher precedence
+    /// first. An operand that has no known type leaves the function to tell
+    /// what it gives, as `==` does.
+    fn type_of_operators(
+        &self,
+        uri: &str,
+        expression: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let mut cursor = expression.walk();
+        let parts: Vec<Node> = expression
+            .children_by_field_name("part", &mut cursor)
+            .collect();
+        let operands: Vec<Node> = parts.iter().step_by(2).copied().collect();
+        let operators = parts
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|operator| self.infix(uri, &source[operator.byte_range()], steps))
+            .collect::<Option<Vec<Infix>>>()?;
+        self.type_of_operated(uri, &operands, &operators, source, steps)
+    }
+
+    /// The type of `operands` joined by `operators`, one fewer
+    fn type_of_operated(
+        &self,
+        uri: &str,
+        operands: &[Node],
+        operators: &[Infix],
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        if operators.is_empty() {
+            return self.type_of_expression_within(uri, *operands.first()?, source, steps);
+        }
+        // The operator applied last: of the lowest precedence, the last one of
+        // those that group to the left, the first one of the others
+        let lowest = operators.iter().map(|infix| infix.precedence).min()?;
+        let mut at_lowest = (0..operators.len()).filter(|&at| operators[at].precedence == lowest);
+        let at = if operators
+            .iter()
+            .any(|infix| infix.precedence == lowest && infix.left)
+        {
+            at_lowest.next_back()?
+        } else {
+            at_lowest.next()?
+        };
+        // The operands only where what the operator gives hangs on them: `==`
+        // gives a `Bool`, and `"a" ++ b` a `String`
+        let function = &operators[at].function;
+        let (_, given) = unfold(function);
+        if !has_variables(&given) {
+            return Some(given);
+        }
+        let left = self.type_of_operated(uri, &operands[..=at], &operators[..at], source, steps);
+        if let Some(given) = apply(function, &[left.clone(), None]) {
+            if !has_variables(&given) {
+                return Some(given);
+            }
+        }
+        let right = self.type_of_operated(
+            uri,
+            &operands[at + 1..],
+            &operators[at + 1..],
+            source,
+            steps,
+        );
+        apply(function, &[left, right])
+    }
+
+    /// How the operator `operator` binds in the file at `uri`, from the
+    /// `infix` declaration of the module that gives it: one that an import
+    /// exposes it from, by name or with everything, or else Basics or List,
+    /// whose operators every module imports
+    fn infix(&self, uri: &str, operator: &str, steps: usize) -> Option<Infix> {
+        let modules = self.file(uri)?.type_modules()?;
+        let named = format!("({operator})");
+        let by_name = modules.imports().iter().filter(|import| {
+            matches!(&import.exposing, ExposingInfo::Explicit(names) if names.contains(&named))
+        });
+        let with_everything = modules
+            .imports()
+            .iter()
+            .filter(|import| matches!(import.exposing, ExposingInfo::All));
+        by_name
+            .chain(with_everything)
+            .map(|import| import.module_name.as_str())
+            .chain(["Basics", "List"])
+            .find_map(|module| {
+                let declaring = self.file_of_module(module)?;
+                let file = self.file(declaring)?;
+                let declared = file
+                    .infixes
+                    .get_or_init(|| declared_infixes(file))
+                    .get(operator)?;
+                let root = file.tree()?.root_node();
+                let function = top_level(root, &declared.function, &file.source)?;
+                Some(Infix {
+                    precedence: declared.precedence,
+                    left: declared.left,
+                    function: self.type_of_declared_value(
+                        declaring,
+                        function,
+                        &file.source,
+                        steps,
+                    )?,
+                })
+            })
+    }
+
+    /// The type of a composition whose operators are all `>>`, `f >> g`, or
+    /// all `<<`, `g << f`: a function of what the first function takes, that
+    /// gives what the last one gives
+    fn type_of_composition(
+        &self,
+        uri: &str,
+        composition: Node,
+        source: &str,
+        steps: usize,
+    ) -> Option<Type> {
+        let functions = Self::chain(composition, source, ">>", "<<")?;
+        let (first, others) = functions.split_first()?;
+        let (params, ret) = unfold(&self.type_of_expression_within(uri, *first, source, steps)?);
+        let (input, rest) = params.split_first()?;
+        let output = others
+            .iter()
+            .try_fold(folded(rest, &ret), |value, function| {
+                self.applied(uri, *function, value, source, steps)
+            })?;
+        Some(Type::function(vec![input.clone()], output))
     }
 
     /// The type of the value that `operands` give, the first one to the
@@ -463,7 +611,7 @@ impl TypeChecker {
                         bind(&folded(&params[taken..], &ret), &asked, &mut values);
                     }
                 }
-                Some(substitute(params.get(position)?, &values))
+                Some(resolved(params.get(position)?, &values))
             }
             "bin_op_expr" => {
                 // A function of a pipeline takes what comes before it
@@ -516,7 +664,7 @@ impl TypeChecker {
                         bind(field, &given, &mut values);
                     }
                 }
-                Some(substitute(wanted, &values))
+                Some(resolved(wanted, &values))
             }
             "list_expr" => match self.expected_type_within(uri, context, source, steps)? {
                 Type::Union(list) if list.name == "List" && list.params.len() == 1 => {
@@ -760,13 +908,15 @@ impl TypeChecker {
                 .collect(),
             // An import that exposes everything may or may not hold it, but
             // Basics, which every module imports so, declares what it does
-            None => vec![module_header::imports(file.tree()?, &file.source)
-                .into_iter()
+            None => vec![file
+                .type_modules()?
+                .imports()
+                .iter()
                 .find(|import| {
                     matches!(import.exposing, ExposingInfo::Explicit(_))
                         && import.exposing.exposes_value(name)
                 })
-                .map_or_else(|| "Basics".to_string(), |import| import.module_name)],
+                .map_or_else(|| "Basics".to_string(), |import| import.module_name.clone())],
         };
         // The one of those modules that declares it
         let (declaring, declaration) = modules.iter().find_map(|module| {
@@ -881,22 +1031,20 @@ impl TypeChecker {
                 continue;
             }
             let given = self.parameter_given(uri, function, index, source, steps)?;
-            // Two uses tell one type where they give one custom type or
-            // alias, whose name says it; a record written out has fields of
-            // types that may not be known
-            let same = |earlier: &Type| match (earlier, &given) {
-                (Type::Union(earlier), Type::Union(given)) => {
-                    (&earlier.module, &earlier.name, &earlier.params)
-                        == (&given.module, &given.name, &given.params)
-                }
-                _ => false,
-            };
-            match &found {
-                _ if matches!(given, Type::Var(_)) => return None,
-                Some(earlier) if !same(earlier) => return None,
-                Some(_) => {}
-                None => found = Some(given),
+            if matches!(given, Type::Var(_)) {
+                return None;
             }
+            // Two uses tell one type where they give one custom type or
+            // alias, whose name says it, and their type variables make them
+            // the same: `Nothing` and `Just contact`. A record written out
+            // has fields of types that may not be known.
+            found = Some(match found {
+                None => given,
+                Some(earlier @ Type::Union(_)) if matches!(given, Type::Union(_)) => {
+                    unified(&earlier, &given)?
+                }
+                Some(_) => return None,
+            });
         }
         found
     }
@@ -1015,16 +1163,11 @@ impl TypeChecker {
         let name = constructor.rsplit('.').next()?;
         let union = match ty {
             Some(Type::Union(union)) => union.clone(),
-            // Not known: the one custom type of the project with such a variant
-            _ => match self.variant_owners(name).as_slice() {
-                [(module, owner)] => UnionType {
-                    module: module.clone(),
-                    name: owner.clone(),
-                    params: Vec::new(),
-                    alias: None,
-                },
-                _ => return None,
-            },
+            // Not known: the custom type that has such a variant
+            _ => {
+                let qualifier = constructor.rsplit_once('.').map(|(qualifier, _)| qualifier);
+                self.owner_of_variant(uri, qualifier, name)?
+            }
         };
         // The core's, which no module of the project declares. Result is
         // known without an import that says its module.
@@ -1057,34 +1200,74 @@ impl TypeChecker {
     /// The types of the arguments of a variant, as its module writes them
     /// The type of the variant `constructor` as a value: the function of its
     /// arguments that gives its custom type, or that type itself where it
-    /// takes none. A variant of the core's Maybe or Result, or of the one
-    /// custom type of the project that has a variant of that name.
+    /// takes none
     fn type_of_constructor(&self, uri: &str, constructor: &str) -> Option<Type> {
-        let name = constructor.rsplit('.').next()?;
-        let union = match name {
-            "Just" | "Nothing" => Type::maybe(Type::var("a")),
-            "Ok" | "Err" => Type::union(
-                "Result",
-                "Result",
-                vec![Type::var("error"), Type::var("value")],
-            ),
-            _ => {
-                let owners = self.variant_owners(name);
-                let [(module, owner)] = owners.as_slice() else {
-                    return None;
-                };
-                let (declaring, declaration) = self.declared_in(module, owner, TypeKind::Custom)?;
-                let source = &self.file(declaring)?.source;
-                let parameters = type_parameters(declaration, "typeName", source);
-                Type::union(
-                    module.clone(),
-                    owner.clone(),
-                    parameters.into_iter().map(Type::var).collect(),
-                )
-            }
+        let (qualifier, name) = match constructor.rsplit_once('.') {
+            Some((qualifier, name)) => (Some(qualifier), name),
+            None => (None, constructor),
         };
+        let union = Type::Union(self.owner_of_variant(uri, qualifier, name)?);
         let arguments = self.constructor_arguments(uri, Some(&union), name)?;
-        Some(folded(&arguments, &union))
+        // Variables of its own, which those of another `Nothing` are not
+        Some(instantiated(&folded(&arguments, &union)))
+    }
+
+    /// The custom type that has the variant `name`, written after
+    /// `qualifier` where there is one, with a type variable for each of its
+    /// parameters. Unqualified: one of the module's own, or one that an
+    /// import exposes with its variants.
+    fn owner_of_variant(
+        &self,
+        uri: &str,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<UnionType> {
+        let modules = self.file(uri)?.type_modules()?;
+        if let Some(qualifier) = qualifier {
+            return modules
+                .modules_named(qualifier)
+                .into_iter()
+                .find_map(|module| self.variant_type_in(module, name));
+        }
+        if let Some(union) = self.variant_type_in(modules.own_module(), name) {
+            return Some(union);
+        }
+        let imported = modules.imports().iter().find_map(|import| {
+            let union = self.variant_type_in(&import.module_name, name)?;
+            let exposed = match &import.exposing {
+                ExposingInfo::All => true,
+                ExposingInfo::Explicit(names) => names.contains(&format!("{}(..)", union.name)),
+            };
+            exposed.then_some(union)
+        });
+        imported
+            // Maybe's and Result's, which every module imports with their
+            // variants
+            .or_else(|| {
+                ["Maybe", "Result"].into_iter().find_map(|module| {
+                    self.variant_type_in(module, name)
+                        .filter(|union| union.name == module)
+                })
+            })
+            // The core's, where the sources of the packages are not there
+            .or_else(|| match name {
+                "Just" | "Nothing" => Some(core_union("Maybe", &["a"])),
+                "Ok" | "Err" => Some(core_union("Result", &["error", "value"])),
+                _ => None,
+            })
+    }
+
+    /// The custom type that the module `module` declares with the variant
+    /// `variant`
+    fn variant_type_in(&self, module: &str, variant: &str) -> Option<UnionType> {
+        let file = self.file(self.file_of_module(module)?)?;
+        if !file.may_declare_variant(variant) {
+            return None;
+        }
+        let variants = file
+            .variants
+            .get_or_init(|| declared_variants(module, file));
+        variants.get(variant).cloned()
     }
 
     fn variant_arguments(&self, uri: &str, variant: Node) -> Option<Vec<Type>> {
@@ -1211,7 +1394,7 @@ fn apply(function: &Type, given: &[Option<Type>]) -> Option<Type> {
             bind(param, argument, &mut values);
         }
     }
-    Some(substitute(&folded(&params[given.len()..], &ret), &values))
+    Some(resolved(&folded(&params[given.len()..], &ret), &values))
 }
 
 /// The parameters of a function, its curried results' included, and what it
@@ -1235,20 +1418,22 @@ fn folded(params: &[Type], ret: &Type) -> Type {
     }
 }
 
-/// The values that the type variables of `pattern` take where it stands for
-/// `given`, added to `values`. A variable keeps the first value it is given,
-/// and a part of `given` that is only a variable tells nothing.
+/// The types that the type variables of `pattern` and `given` take where
+/// one stands for the other, added to `values`. A variable that has a type
+/// already has it meet the other side.
 fn bind(pattern: &Type, given: &Type, values: &mut HashMap<String, Type>) {
+    // A variable of either side takes the type of the other, or the type
+    // that it already has meets it: `[]` and a list of sizes tell together
+    // that a variable of `withDefault` is a list of sizes
+    let pattern = &bound(pattern, values);
+    let given = &bound(given, values);
     match (pattern, given) {
-        (_, Type::Var(_)) => {}
-        // A value with type variables, as `[]`, gives way to one that has
-        // none, as a list that another argument gives
-        (Type::Var(variable), _) => match values.get(&variable.name) {
-            Some(earlier) if !has_variables(earlier) || has_variables(given) => {}
-            _ => {
-                values.insert(variable.name.clone(), given.clone());
+        (Type::Var(pattern), Type::Var(given)) if pattern.name == given.name => {}
+        (Type::Var(variable), other) | (other, Type::Var(variable)) => {
+            if !occurs(&variable.name, other, values) {
+                values.insert(variable.name.clone(), other.clone());
             }
-        },
+        }
         (Type::Union(pattern), Type::Union(given))
             if pattern.name == given.name
                 && (pattern.module == given.module
@@ -1332,6 +1517,109 @@ fn annotation_of(declaration: Node) -> Option<Node> {
         .filter(|sibling| sibling.kind() == "type_annotation")
 }
 
+/// How an operator binds, and the type of the function it applies
+struct Infix {
+    precedence: u8,
+    /// Whether `a op b op c` is `(a op b) op c`
+    left: bool,
+    function: Type,
+}
+
+/// What the `infix` declaration of an operator says: how it binds, and the
+/// name of the function it applies
+pub(super) struct InfixDeclaration {
+    precedence: u8,
+    left: bool,
+    function: String,
+}
+
+/// The operators that `file` declares with `infix`. Only a few modules of
+/// packages do, and a file whose text has no such word is not parsed.
+fn declared_infixes(file: &IndexedFile) -> HashMap<String, InfixDeclaration> {
+    if !file.source.contains("infix ") {
+        return HashMap::new();
+    }
+    let Some(tree) = file.tree() else {
+        return HashMap::new();
+    };
+    let source = &file.source;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let declarations = root
+        .children(&mut cursor)
+        .filter(|declaration| declaration.kind() == "infix_declaration")
+        .filter_map(|declaration| {
+            let text = |field: &str| {
+                declaration
+                    .child_by_field_name(field)
+                    .map(|node| &source[node.byte_range()])
+            };
+            let mut cursor = declaration.walk();
+            let function = declaration
+                .named_children(&mut cursor)
+                .filter(|child| child.kind() == "value_expr")
+                .last()?;
+            let declared = InfixDeclaration {
+                precedence: text("precedence")?.parse().ok()?,
+                left: text("associativity")? == "left",
+                function: source[function.byte_range()].to_string(),
+            };
+            Some((text("operator")?.to_string(), declared))
+        })
+        .collect();
+    declarations
+}
+
+/// The custom type of each variant that `file`, the module `module`,
+/// declares, with a type variable for each of its parameters
+fn declared_variants(module: &str, file: &IndexedFile) -> HashMap<String, UnionType> {
+    let mut variants = HashMap::new();
+    let Some(tree) = file.tree() else {
+        return variants;
+    };
+    let source = &file.source;
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for declaration in root
+        .children(&mut cursor)
+        .filter(|child| child.kind() == "type_declaration")
+    {
+        let Some(owner) = declaration.child_by_field_name("name") else {
+            continue;
+        };
+        let union = UnionType {
+            module: module.to_string(),
+            name: source[owner.byte_range()].to_string(),
+            params: type_parameters(declaration, "typeName", source)
+                .into_iter()
+                .map(Type::var)
+                .collect(),
+            alias: None,
+        };
+        let mut cursor = declaration.walk();
+        for variant in declaration.children_by_field_name("unionVariant", &mut cursor) {
+            if let Some(name) = variant.child_by_field_name("name") {
+                variants.insert(source[name.byte_range()].to_string(), union.clone());
+            }
+        }
+    }
+    variants
+}
+
+/// The custom type `name` of the core's module of that name, which every
+/// module imports
+fn core_union(name: &str, parameters: &[&str]) -> UnionType {
+    UnionType {
+        module: name.to_string(),
+        name: name.to_string(),
+        params: parameters
+            .iter()
+            .map(|parameter| Type::var(*parameter))
+            .collect(),
+        alias: None,
+    }
+}
+
 /// The variant called `name` of a custom type's declaration
 fn variant_named<'a>(declaration: Node<'a>, name: &str, source: &str) -> Option<Node<'a>> {
     let mut cursor = declaration.walk();
@@ -1395,6 +1683,49 @@ fn substitute(ty: &Type, values: &HashMap<String, Type>) -> Type {
         Type::Var(variable) => values.get(&variable.name).cloned(),
         _ => None,
     })
+}
+
+/// `ty` with its type variables given the types that `bind` found for them,
+/// and those types theirs, which `bind` keeps from holding themselves
+fn resolved(ty: &Type, values: &HashMap<String, Type>) -> Type {
+    rewrite(ty, &mut |ty| match ty {
+        Type::Var(variable) => values
+            .get(&variable.name)
+            .map(|value| resolved(value, values)),
+        _ => None,
+    })
+}
+
+/// The one type that `left` and `right` both are, once their type variables
+/// take the types that make them the same
+fn unified(left: &Type, right: &Type) -> Option<Type> {
+    let mut values = HashMap::new();
+    bind(left, right, &mut values);
+    let left = resolved(left, &values);
+    (left == resolved(right, &values)).then_some(left)
+}
+
+/// `ty`, or the type that the variable `ty` has in `values`
+fn bound(ty: &Type, values: &HashMap<String, Type>) -> Type {
+    let mut ty = ty.clone();
+    while let Type::Var(variable) = &ty {
+        match values.get(&variable.name) {
+            Some(value) => ty = value.clone(),
+            None => break,
+        }
+    }
+    ty
+}
+
+/// Whether the variable `name` is in `ty`, with the types that `values`
+/// gives its variables, which a variable may not take
+fn occurs(name: &str, ty: &Type, values: &HashMap<String, Type>) -> bool {
+    let mut found = false;
+    rewrite(&resolved(ty, values), &mut |ty| {
+        found |= matches!(ty, Type::Var(variable) if variable.name == name);
+        None
+    });
+    found
 }
 
 /// `ty` with each of its parts, then itself, replaced where `replace` gives
@@ -1632,21 +1963,29 @@ pong record =
     }
 
     /// Modules of packages, as their sources declare them
-    const PACKAGES: [(&str, &str); 2] = [
+    const PACKAGES: [(&str, &str); 4] = [
+        (
+            "Basics",
+            "module Basics exposing ((++), (==), (|>), apR, append, eq)\n\n\ninfix left  0 (|>) = apR\ninfix non   4 (==) = eq\ninfix right 5 (++) = append\n\n\napR : a -> (a -> b) -> b\napR x f =\n    f x\n\n\neq : a -> a -> Bool\neq a b =\n    True\n\n\nappend : appendable -> appendable -> appendable\nappend a b =\n    a\n",
+        ),
         (
             "Maybe",
-            "module Maybe exposing (Maybe(..), andThen, map, withDefault)\n\n\ntype Maybe a\n    = Just a\n    | Nothing\n\n\nmap : (a -> b) -> Maybe a -> Maybe b\nmap f maybe =\n    Nothing\n\n\nandThen : (a -> Maybe b) -> Maybe a -> Maybe b\nandThen f maybe =\n    Nothing\n\n\nwithDefault : a -> Maybe a -> a\nwithDefault default maybe =\n    default\n",
+            "module Maybe exposing (Maybe(..), andThen, map, map2, withDefault)\n\n\ntype Maybe a\n    = Just a\n    | Nothing\n\n\nmap : (a -> b) -> Maybe a -> Maybe b\nmap f maybe =\n    Nothing\n\n\nmap2 : (a -> b -> value) -> Maybe a -> Maybe b -> Maybe value\nmap2 f a b =\n    Nothing\n\n\nandThen : (a -> Maybe b) -> Maybe a -> Maybe b\nandThen f maybe =\n    Nothing\n\n\nwithDefault : a -> Maybe a -> a\nwithDefault default maybe =\n    default\n",
         ),
         (
             "Shelf",
-            "module Shelf exposing (Shelf, empty, first, map, nth)\n\n\ntype Shelf a\n    = Shelf (List a)\n\n\nempty : Shelf a\nempty =\n    Shelf []\n\n\nfirst : Shelf a -> Maybe a\nfirst shelf =\n    Nothing\n\n\nnth : Int -> Shelf a -> Maybe a\nnth index shelf =\n    Nothing\n\n\nmap : (a -> b) -> Shelf a -> Shelf b\nmap f shelf =\n    shelf\n",
+            "module Shelf exposing (Shelf, Slot(..), empty, first, map, nth)\n\n\ntype Shelf a\n    = Shelf (List a)\n\n\ntype Slot a\n    = Filled a\n    | Free\n\n\nempty : Shelf a\nempty =\n    Shelf []\n\n\nfirst : Shelf a -> Maybe a\nfirst shelf =\n    Nothing\n\n\nnth : Int -> Shelf a -> Maybe a\nnth index shelf =\n    Nothing\n\n\nmap : (a -> b) -> Shelf a -> Shelf b\nmap f shelf =\n    shelf\n",
+        ),
+        (
+            "Tuple",
+            "module Tuple exposing (pair)\n\n\npair : a -> b -> ( a, b )\npair a b =\n    ( a, b )\n",
         ),
     ];
 
     const PIPES: &str = r#"module Pipes exposing (..)
 
 import Shapes exposing (..)
-import Shelf exposing (Shelf)
+import Shelf exposing (Shelf, Slot(..))
 
 
 heights : Shelf Size -> Maybe Float
@@ -1723,6 +2062,111 @@ type alias Tag =
 placed : Shelf Labelled -> Shelf Labelled
 placed shelf =
     Shelf.map (\_ -> { label = "", width = 1 }) shelf
+
+
+slotted : Size -> Float
+slotted size =
+    case Shelf.Filled size of
+        Shelf.Filled filled ->
+            filled.height
+
+        Shelf.Free ->
+            0
+
+
+grown : Size -> Size
+grown size =
+    { size | height = size.height + 1 }
+
+
+firstOf : Maybe (Shelf Size) -> Float
+firstOf shelves =
+    let
+        lookUp =
+            Shelf.map grown >> Shelf.first
+    in
+    case shelves |> Maybe.andThen lookUp of
+        Just looked ->
+            looked.height
+
+        Nothing ->
+            0
+
+
+paired2 : Maybe Size -> Maybe Box -> Float
+paired2 maybeSize maybeBox =
+    case Maybe.map2 Tuple.pair maybeSize maybeBox of
+        Just ( sized, _ ) ->
+            sized.width
+
+        Nothing ->
+            0
+
+
+optional : Size -> Bool -> Float
+optional size wanted =
+    let
+        measure maybeSize =
+            case maybeSize of
+                Just measured2 ->
+                    measured2.width
+
+                Nothing ->
+                    0
+    in
+    if wanted then
+        measure (Just size)
+
+    else
+        measure Nothing
+
+
+kept2 : Shelf Size -> Float
+kept2 shelf =
+    let
+        wrapped size =
+            if size.width > 0 then
+                Nothing
+
+            else
+                Just { size = size, extra = [] }
+    in
+    case Shelf.first shelf |> Maybe.andThen wrapped of
+        Just entry ->
+            entry.size.height
+
+        Nothing ->
+            0
+
+
+appended : Shelf Size -> Float
+appended shelf =
+    case (unknownShelf ++ shelf) |> Shelf.first of
+        Just joinedSize ->
+            joinedSize.width
+
+        Nothing ->
+            0
+
+
+fromNowhere : Float
+fromNowhere =
+    case unknownShelf |> Shelf.map grown |> Shelf.first of
+        Just grownSize ->
+            grownSize.height
+
+        Nothing ->
+            0
+
+
+held : Size -> Float
+held size =
+    case Filled size of
+        Filled kept ->
+            kept.width
+
+        Free ->
+            0
 
 
 type alias Table a =
@@ -1924,6 +2368,46 @@ tallest sizes default =
                 "-> first.height",
                 size("Size"),
                 "a value of a package's type that a value without one gives way to",
+            ),
+            (
+                "filled.height",
+                size("Size"),
+                "a variant of a package's type that a value is given",
+            ),
+            (
+                "kept.width",
+                size("Size"),
+                "a variant that an import exposes, that a value is given",
+            ),
+            (
+                "looked.height",
+                size("Size"),
+                "what a composition that a let holds gives",
+            ),
+            (
+                "sized.width",
+                size("Size"),
+                "the type variables of a function given to another",
+            ),
+            (
+                "measured2.width",
+                size("Size"),
+                "a parameter that `Nothing` and `Just` give",
+            ),
+            (
+                "entry.size.height",
+                size("Size"),
+                "a branch `Nothing` before one that gives a record",
+            ),
+            (
+                "joinedSize.width",
+                size("Size"),
+                "an operator that a known operand gives its type",
+            ),
+            (
+                "grownSize.height",
+                size("Size"),
+                "a pipeline whose first value is not known",
             ),
             (
                 "made.height",

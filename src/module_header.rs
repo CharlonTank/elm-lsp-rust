@@ -60,6 +60,38 @@ pub fn module_name(tree: &Tree, source: &str) -> Option<String> {
     name
 }
 
+/// The name that the module declares, read from the text of its first
+/// line that is not a comment: `module Name`, `port module Name` or
+/// `effect module Name`. None where the text starts otherwise, which only the
+/// syntax tree tells.
+pub fn module_name_in_text(source: &str) -> Option<&str> {
+    let mut rest = source;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("{-") {
+            rest = &comment[comment.find("-}")? + 2..];
+        } else if rest.starts_with("--") {
+            rest = &rest[rest.find('\n')?..];
+        } else {
+            break;
+        }
+    }
+    let rest = rest
+        .strip_prefix("port ")
+        .or_else(|| rest.strip_prefix("effect "))
+        .unwrap_or(rest);
+    let rest = rest.strip_prefix("module")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let length = rest
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(rest.len());
+    let name = &rest[..length];
+    name.starts_with(char::is_uppercase).then_some(name)
+}
+
 /// What the module exposes
 pub fn exposing(tree: &Tree, source: &str) -> ExposingInfo {
     let Some(declaration) = module_declaration(tree) else {
@@ -174,4 +206,29 @@ fn parse_exposing_list(node: Node, source: &str) -> ExposingInfo {
     }
 
     ExposingInfo::Explicit(exposed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_module_name_is_read_from_the_text_of_its_first_line() {
+        assert_eq!(
+            module_name_in_text("module Page.Home exposing (..)\n"),
+            Some("Page.Home")
+        );
+        assert_eq!(
+            module_name_in_text("port module Ports exposing (..)"),
+            Some("Ports")
+        );
+        assert_eq!(
+            module_name_in_text(
+                "{- a\nmodule Wrong -}\n-- module Wrong\n\nmodule Right\n    exposing (..)"
+            ),
+            Some("Right")
+        );
+        assert_eq!(module_name_in_text("modules Wrong"), None);
+        assert_eq!(module_name_in_text("x = 1"), None);
+    }
 }
