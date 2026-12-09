@@ -1,16 +1,23 @@
 ---
 name: elm-refactoring
-description: Use the `elm` MCP tool (or cli.mjs) for Elm navigation, refactoring, diagnostics, and formatting.
+description: Use the Elm LSP MCP tools (or cli.mjs) for Elm refactoring, navigation, diagnostics, and formatting.
 ---
 
-# Elm LSP (`elm` MCP tool)
+# Elm LSP MCP tools
 
-In Elm projects (has `elm.json`), call the `elm` MCP tool with `{ action, params }` instead of manual search-and-replace. Its schema lists every action and parameter; call `{ action: "help", params: { action: "<name>" } }` for details. Without an MCP client, run `node /path/to/elm-lsp-rust/mcp-wrapper/cli.mjs <tool> --<arg> <val>`.
+In Elm projects (has `elm.json`), use the direct refactoring tools instead of manual search-and-replace:
+- `elm_rename(file, old_name, new_name, line?, char?, kind?)`
+- `elm_move_function(file, name, target, line?, char?)`
+- `elm_add_variant(file, type, variant, args?, branches?, dry_run?)`
+- `elm_remove_variant(file, name, line?, char?, dry_run?)`
+- `elm_remove_field(file, name, line?, char?, dry_run?)`
+- `elm_query({ action, params })` for `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions`, `rename_file`, `move_file`, `notify_file_changed`, `erd`, `help`.
+
+Without an MCP client, run `node /path/to/elm-lsp-rust/mcp-wrapper/cli.mjs <tool> --<arg> <val>`.
 
 ## Key rules
 
 - Pass absolute file paths (except `move_file` `target`, which resolves from `elm.json` when relative).
-- Positions (`line`, `char`) are 0-indexed; on lines with non-ASCII text before the symbol, `char` counts UTF-8 bytes. Pass columns returned by the server as given.
-- Run `add_variant`, `remove_variant`, and `remove_field` with `dry_run: true` first to preview affected sites.
-- For `add_variant` `branches`, pass one entry per case needing a branch: `"AddDebug"`, `{ "AddCode": "expr" }`, or `{ "AddCodeWithImports": { "imports": ["Mod"], "code": "expr" } }`.
-- Refactoring actions write directly to disk; re-read changed files before editing further and verify with `diagnostics` on the entry module.
+- Omit `line`/`char` on refactoring tools to auto-find unambiguous declarations; when needed, `line` is 0-indexed and `char` counts UTF-8 bytes.
+- For `elm_add_variant` `branches`, pass one entry per case needing a branch: `"AddDebug"`, `{ "AddCode": "expr" }`, or `{ "AddCodeWithImports": { "imports": ["Mod"], "code": "expr" } }`.
+- Refactoring tools write directly to disk; leave string literals, comments, and non-Elm files untouched and verify with the compiler (`diagnostics` on the entry module).

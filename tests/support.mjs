@@ -104,11 +104,12 @@ export async function connect(t, { args = [], cwd, env, server = SERVER } = {}) 
   return client;
 }
 
+const MCP_TOOLS = new Set(["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm"]);
+
 export async function callTool(client, name, args) {
-  const payload =
-    name === "elm"
-      ? { name: "elm", arguments: args }
-      : { name: "elm", arguments: { action: name, ...(args !== undefined && { params: args }) } };
+  const payload = MCP_TOOLS.has(name)
+    ? { name, arguments: args }
+    : { name: "elm_query", arguments: { action: name, ...(args !== undefined && { params: args }) } };
   const result = await client.callTool(payload);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }

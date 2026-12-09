@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Minimal-context MCP wrapper for Rust Elm LSP.
- * Exposes one unified `elm` tool over stdio or streamable HTTP, backed by tools.mjs.
+ * Exposes 5 direct refactoring tools + 1 `elm_query` tool (or `elm_query` only with --read-only),
+ * backed by tools.mjs, over stdio or streamable HTTP.
  */
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -36,50 +37,124 @@ Serves the Elm tools over MCP.
 const FLAGS = ["--stdio", "--http", "--read-only", "--project-tools", "--elm-projects-only", "--help", "-h"];
 const OPTIONS_WITH_VALUE = ["--host", "--port"];
 
-const ELM_TOOL = {
-  name: "elm",
-  description:
-    "Elm LSP (abs paths, 0-indexed line/UTF-8 byte char). Prefer over manual edits: one call updates all callers, imports, and case branches.\n" +
-    "rename(file,line,char,old_name,new_name,kind?:variant|type|function|field): type-aware project rename\n" +
-    "move_function(file,line,char?,name,target): move fn and update all imports/callers\n" +
-    "add_variant(file,type,variant,args?,branches?,dry_run?): add variant and Debug.todo case branches project-wide\n" +
-    "remove_variant|remove_field(file,line,char,name,dry_run?): remove branches/fields and replace uses with Debug.todo\n" +
-    "rename_file(file,new_name)|move_file(file,target): update module and imports\n" +
-    "definition|references(file,line,char)|symbols(file,offset?,limit?)|diagnostics|format(file)\n" +
-    "code_actions(file,line,char,end_line?,end_char?,apply?)|notify_file_changed(old_path,new_path)|erd(file,type)|help(action?)",
-  inputSchema: {
-    type: "object",
-    properties: {
-      action: { type: "string" },
-      params: { type: "object" },
-    },
-    required: ["action"],
-  },
-  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+const WRITE_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+const QUERY_SCHEMA = {
+  type: "object",
+  properties: { action: { type: "string" }, params: { type: "object" } },
+  required: ["action"],
 };
 
-const ELM_TOOL_READ_ONLY = {
-  name: "elm",
-  description:
-    "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). Actions:\n" +
-    "definition|references(file,line,char)\n" +
-    "symbols(file,offset?,limit?)\n" +
-    "diagnostics(file)\n" +
-    "code_actions(file,line,char,end_line?,end_char?)\n" +
-    "notify_file_changed(old_path,new_path)\n" +
-    "add_variant(file,type,variant,dry_run:true)\n" +
-    "remove_variant|remove_field(file,line,char,name?,dry_run:true)\n" +
-    "help(action?)",
-  inputSchema: {
-    type: "object",
-    properties: {
-      action: { type: "string" },
-      params: { type: "object" },
+const DIRECT_TOOLS = [
+  {
+    name: "elm_rename",
+    description:
+      "Rename Elm type, variant, function, or field project-wide (prefer over manual edits). Omit line/char to auto-find; kind?: variant|type|function|field.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        old_name: { type: "string" },
+        new_name: { type: "string" },
+        line: { type: "integer" },
+        char: { type: "integer" },
+        kind: { type: "string" },
+      },
+      required: ["file", "old_name", "new_name"],
     },
-    required: ["action"],
+    annotations: WRITE_ANNOTATIONS,
   },
+  {
+    name: "elm_move_function",
+    description: "Move Elm function to target .elm file and update all imports/callers project-wide. Omit line to auto-find.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        name: { type: "string" },
+        target: { type: "string" },
+        line: { type: "integer" },
+        char: { type: "integer" },
+      },
+      required: ["file", "name", "target"],
+    },
+    annotations: WRITE_ANNOTATIONS,
+  },
+  {
+    name: "elm_add_variant",
+    description: "Add variant to Elm custom type and insert Debug.todo/custom case branches project-wide. Optional args, branches, dry_run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        type: { type: "string" },
+        variant: { type: "string" },
+        args: { type: "string" },
+        branches: { type: "array" },
+        dry_run: { type: "boolean" },
+      },
+      required: ["file", "type", "variant"],
+    },
+    annotations: WRITE_ANNOTATIONS,
+  },
+  {
+    name: "elm_remove_variant",
+    description:
+      "Remove Elm custom type variant, delete its case branches, and replace uses with Debug.todo project-wide. Omit line/char to auto-find.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        name: { type: "string" },
+        line: { type: "integer" },
+        char: { type: "integer" },
+        dry_run: { type: "boolean" },
+      },
+      required: ["file", "name"],
+    },
+    annotations: WRITE_ANNOTATIONS,
+  },
+  {
+    name: "elm_remove_field",
+    description: "Remove Elm record field and update all literals/patterns/updates project-wide. Omit line/char to auto-find.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        name: { type: "string" },
+        line: { type: "integer" },
+        char: { type: "integer" },
+        dry_run: { type: "boolean" },
+      },
+      required: ["file", "name"],
+    },
+    annotations: WRITE_ANNOTATIONS,
+  },
+];
+
+const ELM_QUERY_TOOL = {
+  name: "elm_query",
+  description:
+    "Elm LSP queries & file ops (abs paths, 0-indexed line/UTF-8 byte char): " +
+    "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics|format(file), " +
+    "code_actions(file,line,char,end_line?,end_char?,apply?), rename_file(file,new_name), move_file(file,target), " +
+    "notify_file_changed(old_path,new_path), erd(file,type), help(action?).",
+  inputSchema: QUERY_SCHEMA,
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+};
+
+const ELM_QUERY_READ_ONLY = {
+  name: "elm_query",
+  description:
+    "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char): " +
+    "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics(file), " +
+    "code_actions(file,line,char,end_line?,end_char?), notify_file_changed(old_path,new_path), " +
+    "add_variant(file,type,variant,dry_run:true), remove_variant|remove_field(file,name?,line?,char?,dry_run:true), help(action?).",
+  inputSchema: QUERY_SCHEMA,
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 };
+
+const DEFAULT_TOOLS = [...DIRECT_TOOLS, ELM_QUERY_TOOL];
+const DIRECT_TOOL_ACTIONS = new Map(DIRECT_TOOLS.map((t) => [t.name, t.name.slice(4)]));
 
 const ACTION_HELP = {
   definition: "definition(file, line, char) -> Go to symbol definition (0-indexed line, UTF-8 byte char).",
@@ -90,20 +165,20 @@ const ACTION_HELP = {
   code_actions:
     "code_actions(file, line, char, end_line?, end_char?, apply?) -> List actions for range, or pass apply:'<title>' to execute.",
   rename:
-    "rename(file, line, char, old_name, new_name, kind?) -> Rename across project. kind: variant|type|function|field (auto-detected if omitted). old_name is a safety check.",
+    "elm_rename(file, old_name, new_name, line?, char?, kind?) -> Rename across project. kind: variant|type|function|field (auto-detected if omitted). Omit line/char to auto-find declaration.",
   move_function:
-    "move_function(file, line, char?, name, target) -> Move top-level function to target .elm file and update imports.",
+    "elm_move_function(file, name, target, line?, char?) -> Move top-level function to target .elm file and update imports/callers. Omit line to auto-find.",
   rename_file:
     "rename_file(file, new_name) -> Rename .elm file (filename only, e.g. 'New.elm') and update module, imports, and exposed-modules.",
   move_file:
     "move_file(file, target) -> Move .elm file (absolute or relative to elm.json root, e.g. 'src/Sub/File.elm') and update module/imports.",
   notify_file_changed: "notify_file_changed(old_path, new_path) -> Update LSP index after external file rename/move.",
   add_variant:
-    "add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches matches casesNeedingBranch: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
+    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches matches casesNeedingBranch: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
   remove_variant:
-    "remove_variant(file, line, char, name?, dry_run?) -> Pass dry_run:true to preview; name required when executing. Constructors become Debug.todo and pattern branches are removed.",
+    "elm_remove_variant(file, name, line?, char?, dry_run?) -> Pass dry_run:true to preview. Constructors become Debug.todo and pattern branches are removed. Omit line/char to auto-find.",
   remove_field:
-    "remove_field(file, line, char, name?, dry_run?) -> Pass dry_run:true to preview; name required when executing. Uses whole-project type inference.",
+    "elm_remove_field(file, name, line?, char?, dry_run?) -> Pass dry_run:true to preview. Uses whole-project type inference. Omit line/char to auto-find.",
   erd: "erd(file, type) -> Generate Mermaid ERD for type alias and save to erd.mmd.",
 };
 
@@ -122,7 +197,7 @@ const ACTION_ALIASES = {
 const TOOLS_BY_NAME = new Map(tools.map((tool) => [tool.name, tool]));
 const SCHEMAS_BY_NAME = new Map(tools.map((tool) => [tool.name, z.object(tool.input)]));
 
-// Auto-detect rename when `kind` is omitted in `rename` action.
+// Auto-detect rename when `kind` is omitted in `elm_rename`.
 const AUTO_RENAME_TOOL = {
   name: "elm_rename",
   readOnly: false,
@@ -205,6 +280,233 @@ function parseArguments(argv, env) {
   return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port) };
 }
 
+const IDENT_CHAR = /[\p{L}\d_]/u;
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const byteOffset = (lineText, utf16Index) => Buffer.byteLength(lineText.slice(0, utf16Index), "utf-8");
+
+// Replace Elm comments and string contents with spaces, preserving line structure and 1:1 UTF-16 indexes.
+function stripElmCommentsAndStrings(text) {
+  let out = "";
+  let i = 0;
+  let blockDepth = 0;
+  while (i < text.length) {
+    if (blockDepth > 0) {
+      if (text.startsWith("{-", i)) {
+        blockDepth++;
+        out += "  ";
+        i += 2;
+      } else if (text.startsWith("-}", i)) {
+        blockDepth--;
+        out += "  ";
+        i += 2;
+      } else {
+        out += text[i] === "\n" ? "\n" : " ";
+        i++;
+      }
+    } else if (text.startsWith("{-", i)) {
+      blockDepth = 1;
+      out += "  ";
+      i += 2;
+    } else if (text.startsWith("--", i)) {
+      const nl = text.indexOf("\n", i);
+      const end = nl === -1 ? text.length : nl;
+      out += " ".repeat(end - i);
+      i = end;
+    } else if (text.startsWith('"""', i)) {
+      out += "   ";
+      i += 3;
+      while (i < text.length && !text.startsWith('"""', i)) {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          out += text[i + 1] === "\n" ? " \n" : "  ";
+          i += 2;
+        } else {
+          out += text[i] === "\n" ? "\n" : " ";
+          i++;
+        }
+      }
+      if (text.startsWith('"""', i)) {
+        out += "   ";
+        i += 3;
+      }
+    } else if (text[i] === '"') {
+      out += " ";
+      i++;
+      while (i < text.length && text[i] !== '"' && text[i] !== "\n") {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          out += "  ";
+          i += 2;
+        } else {
+          out += " ";
+          i++;
+        }
+      }
+      if (text[i] === '"') {
+        out += " ";
+        i++;
+      }
+    } else {
+      out += text[i];
+      i++;
+    }
+  }
+  return out;
+}
+
+function findSymbolByteOffset(lineText, symbol, startIdx = 0) {
+  let idx = lineText.indexOf(symbol, startIdx);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : lineText[idx - 1];
+    const after = idx + symbol.length >= lineText.length ? "" : lineText[idx + symbol.length];
+    if (!IDENT_CHAR.test(before) && !IDENT_CHAR.test(after)) {
+      return byteOffset(lineText, idx);
+    }
+    idx = lineText.indexOf(symbol, idx + 1);
+  }
+  return null;
+}
+
+const SYMBOL_PARAM_FOR = {
+  elm_rename: "old_name",
+  elm_rename_variant: "old_name",
+  elm_rename_type: "old_name",
+  elm_rename_function: "old_name",
+  elm_rename_field: "old_name",
+  elm_remove_variant: "variant_name",
+  elm_prepare_remove_variant: "variant_name",
+  elm_remove_field: "field_name",
+  elm_prepare_remove_field: "field_name",
+  elm_move_function: "function_name",
+};
+
+const ELM_KEYWORDS = new Set(["module", "port", "import", "type", "infix", "effect", "where"]);
+
+function findDeclarations(rawText, symbol, toolName) {
+  const lines = rawText.split("\n");
+  const stripped = stripElmCommentsAndStrings(rawText).split("\n");
+  const esc = escapeRegex(symbol);
+  const isUpper = /^\p{Lu}/u.test(symbol);
+  const wantType = toolName === "elm_rename_type" || (toolName === "elm_rename" && isUpper);
+  const wantVariant =
+    toolName === "elm_rename_variant" ||
+    toolName === "elm_remove_variant" ||
+    toolName === "elm_prepare_remove_variant" ||
+    (toolName === "elm_rename" && isUpper);
+  const wantFunc =
+    toolName === "elm_rename_function" || toolName === "elm_move_function" || (toolName === "elm_rename" && !isUpper);
+  const wantField =
+    toolName === "elm_rename_field" ||
+    toolName === "elm_remove_field" ||
+    toolName === "elm_prepare_remove_field" ||
+    (toolName === "elm_rename" && !isUpper);
+
+  const typeRe = new RegExp(`^type\\s+(?:alias\\s+)?(${esc})(?![\\p{L}\\d_])`, "u");
+  const variantRe = new RegExp(`[=|]\\s*(${esc})(?![\\p{L}\\d_])`, "gu");
+  const funcRe = new RegExp(`^(${esc})(?=\\s*[:=]|\\s+\\S)`, "u");
+  const fieldRe = new RegExp(`(?:[{,|]\\s*)(${esc})\\s*:(?!:)`, "gu");
+
+  const hits = [];
+  let block = null;
+  let seenFunc = false;
+
+  for (let i = 0; i < stripped.length; i++) {
+    const s = stripped[i];
+    if (/^\S/.test(s)) {
+      const aliasMatch = /^type\s+alias\s+([\p{L}\d_]+)/u.exec(s);
+      const customMatch = !aliasMatch ? /^type\s+([\p{L}\d_]+)/u.exec(s) : null;
+      block = aliasMatch
+        ? { kind: "alias", name: aliasMatch[1] }
+        : customMatch
+          ? { kind: "custom", name: customMatch[1] }
+          : null;
+    }
+
+    if (wantType) {
+      const m = typeRe.exec(s);
+      if (m) {
+        const idx = s.indexOf(symbol, m[0].length - symbol.length);
+        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "type", label: `type ${symbol}` });
+      }
+    }
+    if (wantVariant && block?.kind === "custom") {
+      variantRe.lastIndex = 0;
+      for (let m; (m = variantRe.exec(s)) !== null; ) {
+        const idx = m.index + m[0].length - symbol.length;
+        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "variant", label: `variant of ${block.name}` });
+      }
+    }
+    if (wantFunc && block === null && !ELM_KEYWORDS.has(symbol) && funcRe.test(s)) {
+      if (!seenFunc) {
+        seenFunc = true;
+        hits.push({ line: i, character: 0, kind: "function", label: `function ${symbol}` });
+      }
+    }
+    if (wantField && block?.kind === "alias") {
+      fieldRe.lastIndex = 0;
+      for (let m; (m = fieldRe.exec(s)) !== null; ) {
+        const idx = s.indexOf(symbol, m.index);
+        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "field", label: `field in ${block.name}` });
+      }
+    }
+  }
+  return hits;
+}
+
+// Resolve (line, UTF-8 byte char) automatically when omitted, off by a few columns, or pointing at a module header.
+function locateSymbol(filePath, line, character, symbol, toolName) {
+  if (typeof filePath !== "string" || typeof symbol !== "string" || !symbol) {
+    return { line, character };
+  }
+  let rawText;
+  try {
+    rawText = readFileSync(resolve(filePath), "utf-8");
+  } catch {
+    return { line, character };
+  }
+  const lines = rawText.split("\n");
+
+  const scanFile = () => {
+    const hits = findDeclarations(rawText, symbol, toolName);
+    if (hits.length === 1) return { line: hits[0].line, character: hits[0].character };
+    if (hits.length > 1) {
+      const choices = hits.map((h) => `line ${h.line} char ${h.character} (${h.label})`).join(", ");
+      throw new ToolError(`Multiple declarations of '${symbol}' in ${filePath}: ${choices}. Pass line (and char or kind) to disambiguate.`);
+    }
+    throw new ToolError(`Could not find declaration of '${symbol}' in ${filePath}. Pass line (0-indexed) explicitly.`);
+  };
+
+  if (line === undefined) return scanFile();
+  if (!Number.isInteger(line) || line < 0) return { line, character };
+
+  const startInLine = (text) => (toolName.includes("variant") && /^\s*type\s/.test(text) ? Math.max(0, text.indexOf("=")) : 0);
+  const lineText = lines[line];
+  if (lineText !== undefined) {
+    if (Number.isInteger(character) && character >= 0) {
+      const buf = Buffer.from(lineText, "utf-8");
+      if (buf.subarray(character, character + Buffer.byteLength(symbol, "utf-8")).toString("utf-8") === symbol) {
+        return { line, character };
+      }
+    }
+    // Calling rename/remove with line: 0 and no char on `module Foo exposing (Foo)` should find the declaration, not the module name.
+    if (character === undefined && /^\s*(?:port\s+)?module\s+/.test(lineText)) {
+      return scanFile();
+    }
+    const found = findSymbolByteOffset(lineText, symbol, startInLine(lineText));
+    if (found !== null) return { line, character: found };
+  }
+  if (character === undefined && line > 0 && lines[line - 1] !== undefined) {
+    const prev = findSymbolByteOffset(lines[line - 1], symbol, startInLine(lines[line - 1]));
+    if (prev !== null) return { line: line - 1, character: prev };
+  }
+  return { line, character };
+}
+
+const RENAME_TOOLS = new Set(["elm_rename", "elm_rename_variant", "elm_rename_type", "elm_rename_function", "elm_rename_field"]);
+const DONE_NOTES = new Map([
+  ["elm_add_variant", "\nAll Elm files updated; run the compiler to verify."],
+  ["elm_remove_variant", "\nAll Elm files updated; run the compiler to verify."],
+  ["elm_remove_field", "\nAll Elm files updated; run the compiler to verify."],
+]);
+
 // Map short canonical params (and legacy aliases) to the exact shape tools.mjs expects.
 function mapToolArgs(toolName, p) {
   const file_path = p.file_path ?? p.file ?? p.path;
@@ -221,13 +523,7 @@ function mapToolArgs(toolName, p) {
     case "elm_code_actions": {
       const start_line = p.start_line ?? p.line;
       const start_char = p.start_char ?? character;
-      return {
-        file_path,
-        start_line,
-        start_char,
-        end_line: p.end_line ?? start_line,
-        end_char: p.end_char ?? start_char,
-      };
+      return { file_path, start_line, start_char, end_line: p.end_line ?? start_line, end_char: p.end_char ?? start_char };
     }
     case "elm_apply_code_action": {
       const start_line = p.start_line ?? p.line;
@@ -246,13 +542,7 @@ function mapToolArgs(toolName, p) {
     case "elm_rename_function":
     case "elm_rename_field":
     case "elm_rename":
-      return {
-        file_path,
-        line: p.line,
-        character,
-        old_name: p.old_name ?? p.name,
-        newName: p.newName ?? p.new_name,
-      };
+      return { file_path, line: p.line, character, old_name: p.old_name ?? p.name, newName: p.newName ?? p.new_name };
     case "elm_move_function":
       return {
         file_path,
@@ -266,16 +556,9 @@ function mapToolArgs(toolName, p) {
     case "elm_move_file":
       return { file_path, target_path: p.target_path ?? p.target };
     case "elm_notify_file_changed":
-      return {
-        old_path: p.old_path ?? p.file ?? p.file_path,
-        new_path: p.new_path ?? p.target ?? p.target_path,
-      };
+      return { old_path: p.old_path ?? p.file ?? p.file_path, new_path: p.new_path ?? p.target ?? p.target_path };
     case "elm_prepare_add_variant":
-      return {
-        file_path,
-        type_name: p.type_name ?? p.type,
-        new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name,
-      };
+      return { file_path, type_name: p.type_name ?? p.type, new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name };
     case "elm_add_variant":
       return {
         file_path,
@@ -309,21 +592,35 @@ function mapToolArgs(toolName, p) {
   }
 }
 
-function resolveAction(rawArgs) {
-  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-    throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
-  }
-  const { action: rawAction, params, ...rest } = rawArgs;
-  if (typeof rawAction !== "string" || rawAction.trim() === "") {
-    throw new McpError(ErrorCode.InvalidParams, `Missing 'action'. Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
+function resolveToolCall(name, rawArgs) {
+  let rawAction;
+  let p;
+  const directAction = DIRECT_TOOL_ACTIONS.get(name);
+  if (directAction) {
+    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+      throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
+    }
+    rawAction = directAction;
+    p = rawArgs;
+  } else if (name === "elm_query" || name === "elm") {
+    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+      throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
+    }
+    const { action, params, ...rest } = rawArgs;
+    if (typeof action !== "string" || action.trim() === "") {
+      throw new McpError(ErrorCode.InvalidParams, `Missing 'action'. Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
+    }
+    rawAction = action;
+    const nested = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+    p = { ...rest, ...nested };
+  } else {
+    throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found.`);
   }
 
   const normalized = rawAction.trim().replace(/^elm_/, "");
   const alias = ACTION_ALIASES[normalized];
   const action = alias ? alias[0] : normalized;
-  const defaults = alias ? alias[1] : {};
-  const nested = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  const p = { ...defaults, ...rest, ...nested };
+  if (alias) p = { ...alias[1], ...p };
 
   if (action === "help") {
     return { kind: "help", p };
@@ -372,7 +669,7 @@ function resolveAction(rawArgs) {
 
   const tool = toolName === "elm_rename" ? AUTO_RENAME_TOOL : TOOLS_BY_NAME.get(toolName);
   const schema = toolName === "elm_rename" ? AUTO_RENAME_SCHEMA : SCHEMAS_BY_NAME.get(toolName);
-  return { kind: "tool", tool, schema, p };
+  return { kind: "tool", action: rawAction, tool, schema, p };
 }
 
 function formatHelp(p, readOnly) {
@@ -407,26 +704,30 @@ function createMcpServer({ readOnly }) {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [readOnly ? ELM_TOOL_READ_ONLY : ELM_TOOL],
+    tools: readOnly ? [ELM_QUERY_READ_ONLY] : DEFAULT_TOOLS,
   }));
 
   // Validate synchronously so two calls that arrive together take their turns in arrival order.
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {
-      if (params.name !== "elm") {
-        throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found. Use 'elm'.`);
-      }
-      const resolved = resolveAction(params.arguments);
+      const resolved = resolveToolCall(params.name, params.arguments);
       if (resolved.kind === "help") {
         return { content: [{ type: "text", text: formatHelp(resolved.p, readOnly) }] };
       }
 
-      const { tool, schema, p } = resolved;
+      const { action, tool, schema, p } = resolved;
       if (readOnly && !tool.readOnly) {
-        throw new McpError(ErrorCode.InvalidParams, `Action "${params.arguments.action}" is disabled in --read-only mode`);
+        throw new McpError(ErrorCode.InvalidParams, `Action "${action}" is disabled in --read-only mode`);
       }
 
       const mapped = mapToolArgs(tool.name, p);
+      const symbolKey = SYMBOL_PARAM_FOR[tool.name];
+      if (symbolKey && mapped[symbolKey]) {
+        const loc = locateSymbol(mapped.file_path, mapped.line, mapped.character, mapped[symbolKey], tool.name);
+        mapped.line = loc.line;
+        if (loc.character !== undefined) mapped.character = loc.character;
+      }
+
       const checked = schema.safeParse(mapped);
       if (!checked.success) {
         throw new McpError(
@@ -438,7 +739,13 @@ function createMcpServer({ readOnly }) {
       const call = runInTurn(tool, checked.data);
       runningCalls.add(call);
       try {
-        return { content: [{ type: "text", text: await call }] };
+        let text = await call;
+        if (RENAME_TOOLS.has(tool.name)) {
+          text += "\nAll Elm code references updated. Leave string literals, comments, and non-Elm files untouched; run the compiler to verify.";
+        } else if (DONE_NOTES.has(tool.name)) {
+          text += DONE_NOTES.get(tool.name);
+        }
+        return { content: [{ type: "text", text }] };
       } finally {
         runningCalls.delete(call);
       }

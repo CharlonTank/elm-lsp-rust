@@ -892,9 +892,11 @@ test("the server omits startup instructions and documents addressing in the tool
   const client = await connect(t, { cwd: tempDir(t) });
   assert.equal(client.getInstructions(), undefined);
   const { tools } = await client.listTools();
-  assert.match(tools[0].description, /0-indexed/);
-  assert.match(tools[0].description, /UTF-8/);
-  const help = await callTool(client, "elm", { action: "help" });
+  const query = tools.find((tool) => tool.name === "elm_query");
+  assert.ok(query);
+  assert.match(query.description, /0-indexed/);
+  assert.match(query.description, /UTF-8/);
+  const help = await callTool(client, "elm_query", { action: "help" });
   assert.equal(help.isError, false);
   assert.match(help.text, /0-indexed/);
 });
@@ -1026,7 +1028,7 @@ test("the HTTP server offers the same tools and honours --read-only", async (t) 
   const { client, server } = await connectOverHttp(t, { args: ["--read-only"] });
 
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name), ["elm"]);
+  assert.deepEqual(tools.map((tool) => tool.name), ["elm_query"]);
   assert.doesNotMatch(tools[0].description, /\bformat\b|\brename\b/);
   const symbols = await callTool(client, "elm_symbols", { file_path: join(project, "src/Types.elm") });
   assert.match(symbols.text, /Found 4 symbols/);
@@ -2720,12 +2722,12 @@ test("--elm-projects-only with --http says why no server started", async (t) => 
 test("--elm-projects-only serves a project and a monorepo that holds one", async (t) => {
   const project = copyFixture(t);
   const inProject = await connect(t, { args: ["--elm-projects-only"], cwd: project });
-  assert.equal((await inProject.listTools()).tools.length, 1);
+  assert.equal((await inProject.listTools()).tools.length, 6);
 
   // elm.json one level down, as in repo/client/elm.json
   const monorepo = dirname(copyFixture(t, "client"));
   const inMonorepo = await connect(t, { args: ["--elm-projects-only"], cwd: monorepo });
-  assert.equal((await inMonorepo.listTools()).tools.length, 1);
+  assert.equal((await inMonorepo.listTools()).tools.length, 6);
 });
 
 test("every tool names the file whose project its call belongs to", () => {
@@ -2735,67 +2737,105 @@ test("every tool names the file whose project its call belongs to", () => {
   }
 });
 
-test("exposes one minimal elm tool within context budget and supports help + canonical actions", async (t) => {
+test("exposes 6 minimal tools within context budget, supports auto-locate, and handles help", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { cwd: project });
   const listed = await client.listTools();
   const json = JSON.stringify(listed);
 
-  assert.equal(listed.tools.length, 1);
-  assert.equal(listed.tools[0].name, "elm");
+  assert.deepEqual(
+    listed.tools.map((tool) => tool.name),
+    ["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query"]
+  );
   assert.equal(client.getInstructions(), undefined);
-  assert.ok(Buffer.byteLength(json, "utf-8") <= 1200, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
+  assert.ok(Buffer.byteLength(json, "utf-8") <= 3000, `tools/list too large: ${Buffer.byteLength(json, "utf-8")} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
   assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
+  assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: true });
 
-  const helpAll = await callTool(client, "elm", { action: "help" });
+  const helpAll = await callTool(client, "elm_query", { action: "help" });
   assert.equal(helpAll.isError, false);
   assert.match(helpAll.text, /AddCodeWithImports/);
-  const helpOne = await callTool(client, "elm", { action: "help", params: { action: "add_variant" } });
+  const helpOne = await callTool(client, "elm_query", { action: "help", params: { action: "add_variant" } });
   assert.equal(helpOne.isError, false);
   assert.ok(helpOne.text.length < helpAll.text.length);
 
-  // Canonical short params and flat arguments both work
+  // Canonical short params and flat arguments both work on elm_query
   const types = join(project, "src/Types.elm");
-  const syms = await callTool(client, "elm", { action: "symbols", params: { file: types } });
+  const syms = await callTool(client, "elm_query", { action: "symbols", params: { file: types } });
   assert.equal(syms.isError, false);
   assert.match(syms.text, /Found 4 symbols/);
-  const flat = await callTool(client, "elm", { action: "symbols", file: types });
+  const flat = await callTool(client, "elm_query", { action: "symbols", file: types });
   assert.deepEqual(flat, syms);
 
-  // Auto-detect rename without kind
+  // Direct elm_rename auto-finds declaration without line or char
   const utils = join(project, "src/Utils.elm");
-  const renamed = await callTool(client, "elm", {
-    action: "rename",
-    params: { file: utils, line: 16, char: 0, old_name: "helper", new_name: "assist" },
-  });
+  const renamed = await callTool(client, "elm_rename", { file: utils, old_name: "helper", new_name: "assist" });
   assert.equal(renamed.isError, false, renamed.text);
+  assert.match(renamed.text, /All Elm code references updated/);
   assert.match(readFileSync(utils, "utf-8"), /^assist name =$/m);
+
+  // Direct elm_rename auto-finds type even when line: 0 points at `module Same exposing (Same)`
+  const same = join(project, "src/SameName.elm");
+  writeFileSync(same, 'module SameName exposing (SameName)\n\n-- type SameName = Fake\n\ntype alias SameName =\n    { count : Int }\n');
+  const renamedType = await callTool(client, "elm_rename", {
+    file: same,
+    line: 0,
+    old_name: "SameName",
+    new_name: "SameNameNew",
+    kind: "type",
+  });
+  assert.equal(renamedType.isError, false, renamedType.text);
+  assert.match(readFileSync(same, "utf-8"), /^type alias SameNameNew =$/m);
+
+  // Direct elm_rename reports ambiguity cleanly when a name declares both a type and a variant
+  const ambig = join(project, "src/Ambig.elm");
+  writeFileSync(ambig, "module Ambig exposing (Box(..))\n\ntype Box = Box Int\n");
+  const ambigErr = await callTool(client, "elm_rename", { file: ambig, old_name: "Box", new_name: "Crate" });
+  assert.equal(ambigErr.isError, true);
+  assert.match(ambigErr.text, /Multiple declarations of 'Box'/);
+  // Passing kind disambiguates without needing line/char
+  const disambig = await callTool(client, "elm_rename", { file: ambig, old_name: "Box", new_name: "Crate", kind: "type" });
+  assert.equal(disambig.isError, false, disambig.text);
+  assert.match(readFileSync(ambig, "utf-8"), /^type Crate = Box Int$/m);
+
+  // Direct elm_remove_variant and elm_move_function auto-find without line/char
+  const statusFile = join(project, "src/TestRemoveVariant.elm");
+  const removed = await callTool(client, "elm_remove_variant", { file: statusFile, name: "Active" });
+  assert.equal(removed.isError, false, removed.text);
+  assert.match(removed.text, /All Elm files updated/);
+
+  const target = join(project, "src/MovedTarget.elm");
+  writeFileSync(target, "module MovedTarget exposing (..)\n");
+  const moved = await callTool(client, "elm_move_function", { file: utils, name: "greet", target });
+  assert.equal(moved.isError, false, moved.text);
+  assert.match(readFileSync(target, "utf-8"), /^greet user =$/m);
 });
 
-test("--read-only marks elm read-only and blocks write actions", async (t) => {
+test("--read-only exposes only read-only elm_query and blocks write tools", async (t) => {
   const project = copyFixture(t);
   const client = await connect(t, { args: ["--read-only"], cwd: project });
 
   const { tools: listed } = await client.listTools();
   assert.equal(listed.length, 1);
-  assert.equal(listed[0].name, "elm");
+  assert.equal(listed[0].name, "elm_query");
   assert.deepEqual(listed[0].annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: true });
 
-  const rename = await callTool(client, "elm", {
-    action: "rename",
-    params: { file: join(project, "src/Utils.elm"), line: 16, char: 0, old_name: "helper", new_name: "assist", kind: "function" },
+  const directRename = await callTool(client, "elm_rename", {
+    file: join(project, "src/Utils.elm"),
+    old_name: "helper",
+    new_name: "assist",
   });
-  assert.equal(rename.isError, true);
-  assert.match(rename.text, /disabled in --read-only mode/);
+  assert.equal(directRename.isError, true);
+  assert.match(directRename.text, /disabled in --read-only mode/);
 
   // A write action is refused before its arguments are checked
-  const shortRename = await callTool(client, "elm", { action: "rename_function", params: { file: join(project, "src/Utils.elm") } });
+  const shortRename = await callTool(client, "elm_query", { action: "rename_function", params: { file: join(project, "src/Utils.elm") } });
   assert.equal(shortRename.isError, true);
   assert.match(shortRename.text, /disabled in --read-only mode/);
 
   // Read-only dry_run still works
-  const preview = await callTool(client, "elm", {
+  const preview = await callTool(client, "elm_query", {
     action: "add_variant",
     params: { file: join(project, "src/TestRemoveVariant.elm"), type: "Status", variant: "Pending", dry_run: true },
   });

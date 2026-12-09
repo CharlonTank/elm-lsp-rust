@@ -36,7 +36,7 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `src/server.rs` - LSP protocol handlers
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
 - `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
-- `mcp-wrapper/index.mjs` - Minimal-context MCP server (single `elm` tool over stdio and HTTP)
+- `mcp-wrapper/index.mjs` - Minimal-context MCP server (5 direct refactoring tools + `elm_query` over stdio and HTTP)
 - `mcp-wrapper/cli.mjs` - Command-line interface
 - `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
 - `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it
@@ -47,8 +47,9 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 
 ## MCP Tool
 
-Single unified tool `elm` accepting `{ action, params }` (~270 tokens vs ~6,100 for 22 tools).
-Actions: `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions` (list + `apply`), `rename` (`variant|type|function|field`), `move_function`, `rename_file`, `move_file`, `notify_file_changed`, `add_variant` (`dry_run` + execute), `remove_variant` (`dry_run` + execute), `remove_field` (`dry_run` + execute), `erd`, `help`.
+Six minimal MCP tools (~730 tokens vs ~6,100 for 22 verbose tools):
+- Direct refactoring tools (auto-locate declarations when `line`/`char` are omitted): `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`.
+- Query/file tool: `elm_query` accepting `{ action, params }` for `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions`, `rename_file`, `move_file`, `notify_file_changed`, `erd`, `help` (also the sole tool exposed under `--read-only`).
 All 22 underlying `elm_*` tools remain exposed through `mcp-wrapper/cli.mjs`.
 
 ## Release
