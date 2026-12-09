@@ -6,11 +6,11 @@ description: Use the Elm LSP MCP tools (or cli.mjs) for Elm refactoring, navigat
 # Elm LSP MCP tools
 
 In Elm projects (has `elm.json`), use the direct refactoring tools instead of manual search-and-replace:
-- `elm_rename(file, old_name, new_name, line?, char?, kind?)`
-- `elm_move_function(file, name, target, line?, char?)`
-- `elm_add_variant(file, type, variant, args?, branches?, dry_run?)`
-- `elm_remove_variant(file, name, line?, char?, dry_run?)`
-- `elm_remove_field(file, name, line?, char?, dry_run?)`
+- `elm_rename(file, old_name, new_name, kind?, type?)`
+- `elm_move_function(file, name, target)`
+- `elm_add_variant(file, type, variant, args?, branches?)`
+- `elm_remove_variant(file, name, type?)`
+- `elm_remove_field(file, name, type?)`
 - `elm_query({ action, params })` for `definition`, `references`, `symbols`, `diagnostics`, `format`, `code_actions`, `rename_file`, `move_file`, `notify_file_changed`, `erd`, `help`.
 
 Without an MCP client, run `node /path/to/elm-lsp-rust/mcp-wrapper/cli.mjs <tool> --<arg> <val>`.

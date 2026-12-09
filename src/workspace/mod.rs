@@ -1,5 +1,6 @@
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{props::GeneralCategory, CodePointMapData};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -1224,6 +1225,37 @@ impl Workspace {
         places
     }
 
+    /// Count remaining mentions of `name` across all indexed Elm files,
+    /// split into code identifiers (namesakes), comments, and string literals.
+    pub fn leftovers(&self, name: &str) -> LeftoversReport {
+        let mut report = LeftoversReport::default();
+        let mut files: Vec<_> = self.parsed.iter().collect();
+        files.sort_by_key(|(uri, _)| *uri);
+
+        for (uri_str, (tree, source)) in files {
+            let rel = Url::parse(uri_str)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| {
+                    p.strip_prefix(&self.root_path)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| uri_str.clone());
+            let mut seen_code_file = false;
+            collect_leftovers(
+                tree.root_node(),
+                source,
+                name,
+                &rel,
+                &mut seen_code_file,
+                &mut report,
+            );
+        }
+        report
+    }
+
     /// The binding of the local variable that a pattern, a parameter or a
     /// `let` binds at the position, and its uses. `None` where none is bound.
     pub fn local_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
@@ -1329,6 +1361,75 @@ impl Workspace {
     fn read_file_content(&self, uri: &Url) -> Option<String> {
         let path = uri.to_file_path().ok()?;
         std::fs::read_to_string(&path).ok()
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoversReport {
+    pub code_count: usize,
+    pub code_examples: Vec<String>,
+    pub comment_count: usize,
+    pub string_count: usize,
+}
+
+fn contains_whole_word(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(word) {
+        let idx = start + offset;
+        let end = idx + word.len();
+        let before_ok = text[..idx].chars().next_back().is_none_or(|c| !is_ident(c));
+        let after_ok = text[end..].chars().next().is_none_or(|c| !is_ident(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + word.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn collect_leftovers(
+    node: tree_sitter::Node,
+    source: &str,
+    name: &str,
+    rel: &str,
+    seen_code_file: &mut bool,
+    report: &mut LeftoversReport,
+) {
+    match node.kind() {
+        "line_comment" | "block_comment" => {
+            if contains_whole_word(&source[node.byte_range()], name) {
+                report.comment_count += 1;
+            }
+            return;
+        }
+        "string_constant_expr" => {
+            if contains_whole_word(&source[node.byte_range()], name) {
+                report.string_count += 1;
+            }
+            return;
+        }
+        "lower_case_identifier" | "upper_case_identifier" => {
+            if &source[node.byte_range()] == name {
+                report.code_count += 1;
+                if !*seen_code_file && report.code_examples.len() < 5 {
+                    *seen_code_file = true;
+                    report
+                        .code_examples
+                        .push(format!("{}:{}", rel, node.start_position().row + 1));
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_leftovers(child, source, name, rel, seen_code_file, report);
     }
 }
 
@@ -2784,5 +2885,33 @@ other item =
         assert_eq!(bound(13, 8), Some(vec![13, 14]));
         assert_eq!(bound(16, 0), None);
         assert_eq!(lines(workspace.namesakes("sum")), [10, 17]);
+    }
+
+    #[test]
+    fn test_leftovers_classifies_code_comments_and_strings() {
+        let main = "module Main exposing (..)
+
+-- Markdown in line comment
+{- Markdown in block comment -}
+
+label : String
+label =
+    \"Api.ScalarCodecs.Markdown\"
+
+notWhole : String
+notWhole =
+    \"MarkdownRenamed\"
+";
+        let other = "module Other exposing (Markdown)
+
+type Markdown = Markdown
+";
+        let (_dir, workspace) =
+            test_support::project(&[("Main.elm", main), ("Other.elm", other)]);
+        let report = workspace.leftovers("Markdown");
+        assert_eq!(report.code_count, 3);
+        assert_eq!(report.code_examples, vec!["src/Other.elm:1"]);
+        assert_eq!(report.comment_count, 2);
+        assert_eq!(report.string_count, 1);
     }
 }

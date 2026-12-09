@@ -1,8 +1,17 @@
+use serde::Serialize;
 use std::collections::HashMap;
 use tower_lsp::lsp_types::*;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::document::{ElmSymbol, VariantInfo};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocatedDeclaration {
+    pub line: u32,
+    pub character: u32,
+    pub kind: &'static str,
+    pub container: Option<String>,
+}
 
 #[derive(Default)]
 pub struct ElmParser;
@@ -52,6 +61,92 @@ impl ElmParser {
             .filter(|child| child.has_error())
             .map(|child| range_of(child))
             .collect()
+    }
+
+    /// Locate top-level declarations (and their variants or record fields) by name,
+    /// kind (`type`, `variant`, `function`, `field`), and optional enclosing type name.
+    pub fn locate_declarations(
+        &self,
+        tree: &Tree,
+        source: &str,
+        name: &str,
+        kinds: &[String],
+        container: Option<&str>,
+    ) -> Vec<LocatedDeclaration> {
+        let wants = |k: &str| kinds.is_empty() || kinds.iter().any(|x| x == k);
+        let want_type = wants("type");
+        let want_variant = wants("variant");
+        let want_function = wants("function");
+        let want_field = wants("field");
+
+        let mut matches = Vec::new();
+        let root = tree.root_node();
+        let mut cursor = root.walk();
+        for child in root.children(&mut cursor) {
+            match child.kind() {
+                "value_declaration" if want_function && container.is_none() => {
+                    if let Some(id) = child_of_kind(child, "function_declaration_left")
+                        .and_then(|left| left.child(0))
+                        .filter(|id| &source[id.byte_range()] == name)
+                    {
+                        push_located(&mut matches, id, "function", None);
+                    }
+                }
+                "port_annotation" if want_function && container.is_none() => {
+                    if let Some(id) = child_of_kind(child, "lower_case_identifier")
+                        .filter(|id| &source[id.byte_range()] == name)
+                    {
+                        push_located(&mut matches, id, "function", None);
+                    }
+                }
+                "type_declaration" => {
+                    let Some(type_id) = child_of_kind(child, "upper_case_identifier") else {
+                        continue;
+                    };
+                    let type_name = &source[type_id.byte_range()];
+                    if container.is_some_and(|c| c != type_name) {
+                        continue;
+                    }
+                    if want_type && type_name == name {
+                        push_located(&mut matches, type_id, "type", None);
+                    }
+                    if want_variant {
+                        let mut vc = child.walk();
+                        for variant in child.children(&mut vc).filter(|n| n.kind() == "union_variant")
+                        {
+                            if let Some(vid) = variant
+                                .child(0)
+                                .filter(|id| &source[id.byte_range()] == name)
+                            {
+                                push_located(
+                                    &mut matches,
+                                    vid,
+                                    "variant",
+                                    Some(type_name.to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+                "type_alias_declaration" => {
+                    let Some(alias_id) = child_of_kind(child, "upper_case_identifier") else {
+                        continue;
+                    };
+                    let alias_name = &source[alias_id.byte_range()];
+                    if container.is_some_and(|c| c != alias_name) {
+                        continue;
+                    }
+                    if want_type && alias_name == name {
+                        push_located(&mut matches, alias_id, "type", None);
+                    }
+                    if want_field {
+                        collect_record_fields(child, source, name, alias_name, &mut matches);
+                    }
+                }
+                _ => {}
+            }
+        }
+        matches
     }
 
     fn walk_node(
@@ -127,6 +222,45 @@ pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> 
     found
 }
 
+fn push_located(
+    matches: &mut Vec<LocatedDeclaration>,
+    node: Node,
+    kind: &'static str,
+    container: Option<String>,
+) {
+    let start = node.start_position();
+    let entry = LocatedDeclaration {
+        line: start.row as u32,
+        character: start.column as u32,
+        kind,
+        container,
+    };
+    if !matches.contains(&entry) {
+        matches.push(entry);
+    }
+}
+
+fn collect_record_fields(
+    node: Node,
+    source: &str,
+    name: &str,
+    alias_name: &str,
+    matches: &mut Vec<LocatedDeclaration>,
+) {
+    if node.kind() == "field_type" {
+        if let Some(id) = node
+            .child_by_field_name("name")
+            .filter(|id| &source[id.byte_range()] == name)
+        {
+            push_located(matches, id, "field", Some(alias_name.to_string()));
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_record_fields(child, source, name, alias_name, matches);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +302,67 @@ mod tests {
             "{:?}",
             unread
         );
+    }
+
+    #[test]
+    fn test_locate_declarations_handles_multiline_types_fields_containers_and_comments() {
+        let source = "\
+module Demo exposing (..)
+
+-- type Fake = Fake
+
+type
+    Msg appMsg
+    = Alpha
+    | Beta
+
+type Box = Box Int
+
+type alias First =
+    { count : Int
+    , label : String
+    }
+
+type alias Second =
+    { count : Float }
+
+helper : Int -> Int
+helper x =
+    x
+";
+        let parser = ElmParser::new();
+        let tree = parser.parse(source).unwrap();
+        let kinds = |ks: &[&str]| ks.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Multi-line custom type and its variant
+        let msg = parser.locate_declarations(&tree, source, "Msg", &kinds(&["type"]), None);
+        assert_eq!(msg.len(), 1);
+        assert_eq!((msg[0].line, msg[0].character), (5, 4));
+
+        let alpha = parser.locate_declarations(&tree, source, "Alpha", &kinds(&["variant"]), None);
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(alpha[0].container.as_deref(), Some("Msg"));
+        assert_eq!(alpha[0].line, 6);
+
+        // Same-named type and variant disambiguated by kind
+        let both = parser.locate_declarations(&tree, source, "Box", &kinds(&["type", "variant"]), None);
+        assert_eq!(both.len(), 2);
+        let only_type = parser.locate_declarations(&tree, source, "Box", &kinds(&["type"]), None);
+        assert_eq!(only_type.len(), 1);
+        assert_eq!(only_type[0].kind, "type");
+
+        // Record fields disambiguated by container type alias
+        let all_count = parser.locate_declarations(&tree, source, "count", &kinds(&["field"]), None);
+        assert_eq!(all_count.len(), 2);
+        let first_count = parser.locate_declarations(&tree, source, "count", &kinds(&["field"]), Some("First"));
+        assert_eq!(first_count.len(), 1);
+        assert_eq!(first_count[0].container.as_deref(), Some("First"));
+
+        // Function and comment-ignored fake
+        let helper = parser.locate_declarations(&tree, source, "helper", &kinds(&["function"]), None);
+        assert_eq!(helper.len(), 1);
+        assert_eq!(helper[0].line, 20);
+        let fake = parser.locate_declarations(&tree, source, "Fake", &kinds(&["type", "variant"]), None);
+        assert!(fake.is_empty());
     }
 }

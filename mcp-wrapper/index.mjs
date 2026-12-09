@@ -16,8 +16,8 @@ import { join, resolve } from "path";
 import { z } from "zod";
 import { ToolError } from "./errors.mjs";
 import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
-import { runInTurn, tools } from "./tools.mjs";
-import { allowProjectTools, applyWorkspaceEdit, asSpelledOnDisk, findWorkspaceRoot, toFileUri } from "./workspace.mjs";
+import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
+import { allowProjectTools, asSpelledOnDisk } from "./workspace.mjs";
 
 const USAGE = `Usage: node index.mjs [options]
 
@@ -37,7 +37,6 @@ Serves the Elm tools over MCP.
 const FLAGS = ["--stdio", "--http", "--read-only", "--project-tools", "--elm-projects-only", "--help", "-h"];
 const OPTIONS_WITH_VALUE = ["--host", "--port"];
 
-const WRITE_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
 const QUERY_SCHEMA = {
   type: "object",
   properties: { action: { type: "string" }, params: { type: "object" } },
@@ -46,8 +45,8 @@ const QUERY_SCHEMA = {
 
 const INSTRUCTIONS =
   "Call elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, or elm_remove_field as your FIRST tool call for any Elm refactoring (do NOT Read, Grep, or run Bash first). " +
-  "Omit line/char to auto-find; one call updates all Elm files project-wide (type-aware record fields, exposing lists, imports, callers, case branches, Debug.todo). " +
-  "Then verify with the compiler only; never edit comments, strings, or non-Elm files. (Abs paths, 0-indexed line/UTF-8 byte char.)";
+  "Pass abs paths (plus `type` for record fields/variants); one call updates all Elm files project-wide (type-aware fields, exposing lists, imports, callers, case branches, Debug.todo). " +
+  "Then verify with the compiler only; never edit comments, strings, or non-Elm files.";
 
 const INSTRUCTIONS_READ_ONLY =
   "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). " +
@@ -63,29 +62,20 @@ const DIRECT_TOOLS = [
         file: { type: "string" },
         old_name: { type: "string" },
         new_name: { type: "string" },
-        line: { type: "integer" },
-        char: { type: "integer" },
         kind: { type: "string" },
+        type: { type: "string" },
       },
       required: ["file", "old_name", "new_name"],
     },
-    annotations: WRITE_ANNOTATIONS,
   },
   {
     name: "elm_move_function",
     description: "Move top-level Elm function to target .elm file and update all imports and callers.",
     inputSchema: {
       type: "object",
-      properties: {
-        file: { type: "string" },
-        name: { type: "string" },
-        target: { type: "string" },
-        line: { type: "integer" },
-        char: { type: "integer" },
-      },
+      properties: { file: { type: "string" }, name: { type: "string" }, target: { type: "string" } },
       required: ["file", "name", "target"],
     },
-    annotations: WRITE_ANNOTATIONS,
   },
   {
     name: "elm_add_variant",
@@ -101,58 +91,39 @@ const DIRECT_TOOLS = [
       },
       required: ["file", "type", "variant"],
     },
-    annotations: WRITE_ANNOTATIONS,
   },
   {
     name: "elm_remove_variant",
     description: "Remove Elm variant, delete its case branches, and replace constructor uses with Debug.todo.",
     inputSchema: {
       type: "object",
-      properties: {
-        file: { type: "string" },
-        name: { type: "string" },
-        line: { type: "integer" },
-        char: { type: "integer" },
-      },
+      properties: { file: { type: "string" }, name: { type: "string" }, type: { type: "string" } },
       required: ["file", "name"],
     },
-    annotations: WRITE_ANNOTATIONS,
   },
   {
     name: "elm_remove_field",
     description: "Remove Elm record field and update all literals, patterns, and updates project-wide.",
     inputSchema: {
       type: "object",
-      properties: {
-        file: { type: "string" },
-        name: { type: "string" },
-        line: { type: "integer" },
-        char: { type: "integer" },
-      },
+      properties: { file: { type: "string" }, name: { type: "string" }, type: { type: "string" } },
       required: ["file", "name"],
     },
-    annotations: WRITE_ANNOTATIONS,
   },
 ];
 
 const ELM_QUERY_TOOL = {
   name: "elm_query",
   description:
-    "Elm LSP queries & file ops: " +
-    "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics|format(file), " +
-    "code_actions(file,line,char,end_line?,end_char?,apply?), rename_file(file,new_name), move_file(file,target), " +
-    "notify_file_changed(old_path,new_path), erd(file,type), help(action?).",
+    "Elm LSP queries & file ops (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, format, code_actions, rename_file, move_file, notify_file_changed, erd, help(action?).",
   inputSchema: QUERY_SCHEMA,
-  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  annotations: { destructiveHint: false },
 };
 
 const ELM_QUERY_READ_ONLY = {
   name: "elm_query",
   description:
-    "Elm LSP read-only: " +
-    "definition|references(file,line,char), symbols(file,offset?,limit?), diagnostics(file), " +
-    "code_actions(file,line,char,end_line?,end_char?), notify_file_changed(old_path,new_path), " +
-    "add_variant(file,type,variant,dry_run:true), remove_variant|remove_field(file,name?,line?,char?,dry_run:true), help(action?).",
+    "Elm LSP read-only: definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
   inputSchema: QUERY_SCHEMA,
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 };
@@ -169,20 +140,20 @@ const ACTION_HELP = {
   code_actions:
     "code_actions(file, line, char, end_line?, end_char?, apply?) -> List actions for range, or pass apply:'<title>' to execute.",
   rename:
-    "elm_rename(file, old_name, new_name, line?, char?, kind?) -> Rename across project. kind: variant|type|function|field (auto-detected if omitted). Omit line/char to auto-find declaration.",
+    "elm_rename(file, old_name, new_name, kind?, type?, line?, char?) -> Rename across project. kind: variant|type|function|field. Pass type to disambiguate fields/variants, or 0-indexed line/char.",
   move_function:
-    "elm_move_function(file, name, target, line?, char?) -> Move top-level function to target .elm file and update imports/callers. Omit line to auto-find.",
+    "elm_move_function(file, name, target, line?, char?) -> Move top-level function to target .elm file and update imports/callers.",
   rename_file:
     "rename_file(file, new_name) -> Rename .elm file (filename only, e.g. 'New.elm') and update module, imports, and exposed-modules.",
   move_file:
     "move_file(file, target) -> Move .elm file (absolute or relative to elm.json root, e.g. 'src/Sub/File.elm') and update module/imports.",
   notify_file_changed: "notify_file_changed(old_path, new_path) -> Update LSP index after external file rename/move.",
   add_variant:
-    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches matches casesNeedingBranch: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
+    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
   remove_variant:
-    "elm_remove_variant(file, name, line?, char?, dry_run?) -> Pass dry_run:true to preview. Constructors become Debug.todo and pattern branches are removed. Omit line/char to auto-find.",
+    "elm_remove_variant(file, name, type?, line?, char?, dry_run?) -> Pass dry_run:true to preview. Constructors become Debug.todo and pattern branches are removed.",
   remove_field:
-    "elm_remove_field(file, name, line?, char?, dry_run?) -> Pass dry_run:true to preview. Uses whole-project type inference. Omit line/char to auto-find.",
+    "elm_remove_field(file, name, type?, line?, char?, dry_run?) -> Pass dry_run:true to preview. Uses whole-project type inference.",
   erd: "erd(file, type) -> Generate Mermaid ERD for type alias and save to erd.mmd.",
 };
 
@@ -198,56 +169,109 @@ const ACTION_ALIASES = {
   generate_erd: ["erd", {}],
 };
 
-const TOOLS_BY_NAME = new Map(tools.map((tool) => [tool.name, tool]));
-const SCHEMAS_BY_NAME = new Map(tools.map((tool) => [tool.name, z.object(tool.input)]));
+const TOOLS_BY_NAME = new Map([...tools, AUTO_RENAME_TOOL].map((tool) => [tool.name, tool]));
+const SCHEMAS_BY_NAME = new Map([...tools, AUTO_RENAME_TOOL].map((tool) => [tool.name, z.object(tool.input)]));
 
-// Auto-detect rename when `kind` is omitted in `elm_rename`.
-const AUTO_RENAME_TOOL = {
-  name: "elm_rename",
-  readOnly: false,
-  input: {
-    file_path: z.string(),
-    line: z.number().int().min(0),
-    character: z.number().int().min(0),
-    old_name: z.string(),
-    newName: z.string(),
-  },
-  async run({ file_path, line, character, old_name, newName }) {
-    const absPath = asSpelledOnDisk(resolve(file_path));
-    if (!existsSync(absPath)) {
-      throw new ToolError(`Cannot read ${absPath}: it does not exist`);
-    }
-    const workspaceRoot = findWorkspaceRoot(absPath);
-    if (!workspaceRoot) {
-      throw new ToolError(`No elm.json found in the parent directories of ${absPath}`);
-    }
-    const client = await ensureClient(workspaceRoot);
-    const uri = toFileUri(absPath);
-    await client.openDocument(uri, readFileSync(absPath, "utf-8"));
-
-    const prepared = await client.prepareRename(uri, line, character);
-    if (!prepared) {
-      // Type annotation lines are matched by elm_rename_function even when prepareRename returns null
-      return TOOLS_BY_NAME.get("elm_rename_function").run({ file_path, line, character, old_name, newName });
-    }
-    const actual = prepared.placeholder || "";
-    if (actual !== old_name) {
-      throw new ToolError(
-        `Safety check failed: Expected symbol '${old_name}' but found '${actual}' at line ${line + 1}.\n` +
-          `The line number may have shifted. Please verify the correct line for '${old_name}'.`
-      );
-    }
-    const result = await client.rename(uri, line, character, newName);
-    if (!result || !result.changes) {
-      throw new ToolError(`No symbol found at this position or rename not possible`);
-    }
-    const applied = await applyWorkspaceEdit(result.changes, client, workspaceRoot);
-    const totalEdits = applied.reduce((sum, a) => sum + a.edits, 0);
-    const summary = applied.slice(0, 20).map((a) => `  ${a.path}: ${a.edits} edits`).join("\n");
-    return `Renamed "${old_name}" to "${newName}"\nApplied ${totalEdits} edit(s) in ${applied.length} file(s):\n${summary}`;
-  },
+const LOCATE_INFO = {
+  elm_rename: { param: "old_name", kinds: (s) => (/^\p{Lu}/u.test(s) ? ["type", "variant"] : ["function", "field"]) },
+  elm_rename_type: { param: "old_name", kinds: () => ["type"] },
+  elm_rename_variant: { param: "old_name", kinds: () => ["variant"] },
+  elm_rename_function: { param: "old_name", kinds: () => ["function"] },
+  elm_rename_field: { param: "old_name", kinds: () => ["field"] },
+  elm_remove_variant: { param: "variant_name", kinds: () => ["variant"] },
+  elm_prepare_remove_variant: { param: "variant_name", kinds: () => ["variant"] },
+  elm_remove_field: { param: "field_name", kinds: () => ["field"] },
+  elm_prepare_remove_field: { param: "field_name", kinds: () => ["field"] },
+  elm_move_function: { param: "function_name", kinds: () => ["function"] },
 };
-const AUTO_RENAME_SCHEMA = z.object(AUTO_RENAME_TOOL.input);
+
+const IDENT_CHAR = /[\p{L}\d_]/u;
+
+function findSymbolByteOffset(lineText, symbol, startIdx = 0) {
+  let idx = lineText.indexOf(symbol, startIdx);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : lineText[idx - 1];
+    const after = idx + symbol.length >= lineText.length ? "" : lineText[idx + symbol.length];
+    if (!IDENT_CHAR.test(before) && !IDENT_CHAR.test(after)) {
+      return Buffer.byteLength(lineText.slice(0, idx), "utf-8");
+    }
+    idx = lineText.indexOf(symbol, idx + 1);
+  }
+  return null;
+}
+
+// Fast synchronous position adjustment when `line` is given explicitly.
+// Returns `{ needsScan: true }` when `line` is omitted or points at a `module <Name>` header.
+function adjustExplicitPosition(filePath, line, character, symbol, toolName) {
+  if (typeof filePath !== "string" || typeof symbol !== "string" || !symbol) {
+    return { line, character, needsScan: false };
+  }
+  if (line === undefined) return { line, character, needsScan: true };
+  if (!Number.isInteger(line) || line < 0) return { line, character, needsScan: false };
+
+  let lines;
+  try {
+    lines = readFileSync(resolve(filePath), "utf-8").split("\n");
+  } catch {
+    return { line, character, needsScan: false };
+  }
+
+  const startInLine = (text) => (toolName.includes("variant") && /^\s*type\s/.test(text) ? Math.max(0, text.indexOf("=")) : 0);
+  const lineText = lines[line];
+  if (lineText !== undefined) {
+    // Calling rename/remove on the module name in `module Foo exposing (Foo)` should locate the declaration, not the module name.
+    const modMatch = /^\s*(?:port\s+)?module\s+([\p{L}\d_.]+)/u.exec(lineText);
+    if (
+      modMatch &&
+      modMatch[1].split(".").at(-1) === symbol &&
+      (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))
+    ) {
+      return { line, character, needsScan: true };
+    }
+    if (Number.isInteger(character) && character >= 0) {
+      const buf = Buffer.from(lineText, "utf-8");
+      if (buf.subarray(character, character + Buffer.byteLength(symbol, "utf-8")).toString("utf-8") === symbol) {
+        return { line, character, needsScan: false };
+      }
+    }
+    const found = findSymbolByteOffset(lineText, symbol, startInLine(lineText));
+    if (found !== null) return { line, character: found, needsScan: false };
+  }
+  if (character === undefined && line > 0 && lines[line - 1] !== undefined) {
+    const prev = findSymbolByteOffset(lines[line - 1], symbol, startInLine(lines[line - 1]));
+    if (prev !== null) return { line: line - 1, character: prev, needsScan: false };
+  }
+  return { line, character, needsScan: false };
+}
+
+async function resolveWithAstLocate(toolName, mapped, symbol, container) {
+  const kinds = LOCATE_INFO[toolName].kinds(symbol);
+  const matches = await locateDeclarations(mapped.file_path, symbol, kinds, container);
+  if (!matches) {
+    throw new ToolError(`Could not parse ${mapped.file_path} to locate '${symbol}'. Pass 0-indexed line explicitly.`);
+  }
+  if (matches.length === 1) {
+    mapped.line = matches[0].line;
+    mapped.character = matches[0].character;
+    return;
+  }
+  if (matches.length > 1) {
+    const containers = [...new Set(matches.map((m) => m.container).filter(Boolean))];
+    const kindNames = [...new Set(matches.map((m) => m.kind))];
+    const hint =
+      containers.length > 1
+        ? `Pass type (${containers.map((c) => `"${c}"`).join(" or ")})`
+        : kindNames.length > 1
+          ? `Pass kind (${kindNames.map((k) => `"${k}"`).join(" or ")})`
+          : "Pass exact 0-indexed line and char";
+    const choices = matches
+      .map((m) => `line=${m.line} char=${m.character} (${m.container ? `${m.kind} in ${m.container}` : m.kind})`)
+      .join(", ");
+    throw new ToolError(`Multiple declarations of '${symbol}' in ${mapped.file_path} (0-indexed): ${choices}. ${hint}.`);
+  }
+  const scope = container ? ` in '${container}'` : "";
+  throw new ToolError(`Could not find declaration of '${symbol}'${scope} in ${mapped.file_path}. Pass 0-indexed line explicitly.`);
+}
 
 // A command line the server does not understand
 class UsageError extends Error {}
@@ -284,250 +308,6 @@ function parseArguments(argv, env) {
   return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port) };
 }
 
-const IDENT_CHAR = /[\p{L}\d_]/u;
-const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const byteOffset = (lineText, utf16Index) => Buffer.byteLength(lineText.slice(0, utf16Index), "utf-8");
-
-// Replace Elm comments and string contents with spaces, preserving line structure and 1:1 UTF-16 indexes.
-function stripElmCommentsAndStrings(text) {
-  let out = "";
-  let i = 0;
-  let blockDepth = 0;
-  while (i < text.length) {
-    if (blockDepth > 0) {
-      if (text.startsWith("{-", i)) {
-        blockDepth++;
-        out += "  ";
-        i += 2;
-      } else if (text.startsWith("-}", i)) {
-        blockDepth--;
-        out += "  ";
-        i += 2;
-      } else {
-        out += text[i] === "\n" ? "\n" : " ";
-        i++;
-      }
-    } else if (text.startsWith("{-", i)) {
-      blockDepth = 1;
-      out += "  ";
-      i += 2;
-    } else if (text.startsWith("--", i)) {
-      const nl = text.indexOf("\n", i);
-      const end = nl === -1 ? text.length : nl;
-      out += " ".repeat(end - i);
-      i = end;
-    } else if (text.startsWith('"""', i)) {
-      out += "   ";
-      i += 3;
-      while (i < text.length && !text.startsWith('"""', i)) {
-        if (text[i] === "\\" && i + 1 < text.length) {
-          out += text[i + 1] === "\n" ? " \n" : "  ";
-          i += 2;
-        } else {
-          out += text[i] === "\n" ? "\n" : " ";
-          i++;
-        }
-      }
-      if (text.startsWith('"""', i)) {
-        out += "   ";
-        i += 3;
-      }
-    } else if (text[i] === '"') {
-      out += " ";
-      i++;
-      while (i < text.length && text[i] !== '"' && text[i] !== "\n") {
-        if (text[i] === "\\" && i + 1 < text.length) {
-          out += "  ";
-          i += 2;
-        } else {
-          out += " ";
-          i++;
-        }
-      }
-      if (text[i] === '"') {
-        out += " ";
-        i++;
-      }
-    } else {
-      out += text[i];
-      i++;
-    }
-  }
-  return out;
-}
-
-function findSymbolByteOffset(lineText, symbol, startIdx = 0) {
-  let idx = lineText.indexOf(symbol, startIdx);
-  while (idx !== -1) {
-    const before = idx === 0 ? "" : lineText[idx - 1];
-    const after = idx + symbol.length >= lineText.length ? "" : lineText[idx + symbol.length];
-    if (!IDENT_CHAR.test(before) && !IDENT_CHAR.test(after)) {
-      return byteOffset(lineText, idx);
-    }
-    idx = lineText.indexOf(symbol, idx + 1);
-  }
-  return null;
-}
-
-const SYMBOL_PARAM_FOR = {
-  elm_rename: "old_name",
-  elm_rename_variant: "old_name",
-  elm_rename_type: "old_name",
-  elm_rename_function: "old_name",
-  elm_rename_field: "old_name",
-  elm_remove_variant: "variant_name",
-  elm_prepare_remove_variant: "variant_name",
-  elm_remove_field: "field_name",
-  elm_prepare_remove_field: "field_name",
-  elm_move_function: "function_name",
-};
-
-const ELM_KEYWORDS = new Set(["module", "port", "import", "type", "infix", "effect", "where"]);
-
-function findDeclarations(rawText, symbol, toolName) {
-  const lines = rawText.split("\n");
-  const stripped = stripElmCommentsAndStrings(rawText).split("\n");
-  const esc = escapeRegex(symbol);
-  const isUpper = /^\p{Lu}/u.test(symbol);
-  const wantType = toolName === "elm_rename_type" || (toolName === "elm_rename" && isUpper);
-  const wantVariant =
-    toolName === "elm_rename_variant" ||
-    toolName === "elm_remove_variant" ||
-    toolName === "elm_prepare_remove_variant" ||
-    (toolName === "elm_rename" && isUpper);
-  const wantFunc =
-    toolName === "elm_rename_function" || toolName === "elm_move_function" || (toolName === "elm_rename" && !isUpper);
-  const wantField =
-    toolName === "elm_rename_field" ||
-    toolName === "elm_remove_field" ||
-    toolName === "elm_prepare_remove_field" ||
-    (toolName === "elm_rename" && !isUpper);
-
-  const typeNameRe = new RegExp(`^\\s*(${esc})(?![\\p{L}\\d_])`, "u");
-  const typeRe = new RegExp(`^type\\s+(?:alias\\s+)?(${esc})(?![\\p{L}\\d_])`, "u");
-  const variantRe = new RegExp(`[=|]\\s*(${esc})(?![\\p{L}\\d_])`, "gu");
-  const funcRe = new RegExp(`^(${esc})(?=\\s*[:=]|\\s+\\S)`, "u");
-  const fieldRe = new RegExp(`(?:[{,|]\\s*)(${esc})\\s*:(?!:)`, "gu");
-
-  const hits = [];
-  let block = null;
-  let seenFunc = false;
-
-  for (let i = 0; i < stripped.length; i++) {
-    const s = stripped[i];
-    if (/^\S/.test(s)) {
-      const aliasMatch = /^type\s+alias(?:\s+([\p{L}\d_]+))?(?![\p{L}\d_])/u.exec(s);
-      const customMatch = !aliasMatch ? /^type(?:\s+([\p{L}\d_]+))?(?![\p{L}\d_])/u.exec(s) : null;
-      block = aliasMatch
-        ? { kind: "alias", name: aliasMatch[1] || null }
-        : customMatch
-          ? { kind: "custom", name: customMatch[1] || null }
-          : null;
-    } else if (block && block.name === null && /\S/.test(s)) {
-      const nameMatch = /^\s*([\p{L}\d_]+)/u.exec(s);
-      if (nameMatch) {
-        block.name = nameMatch[1];
-        if (wantType && typeNameRe.test(s)) {
-          const idx = s.indexOf(symbol);
-          hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "type", label: `type ${symbol}` });
-        }
-      }
-    }
-
-    if (wantType) {
-      const m = typeRe.exec(s);
-      if (m) {
-        const idx = s.indexOf(symbol, m[0].length - symbol.length);
-        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "type", label: `type ${symbol}` });
-      }
-    }
-    if (wantVariant && block?.kind === "custom") {
-      variantRe.lastIndex = 0;
-      for (let m; (m = variantRe.exec(s)) !== null; ) {
-        const idx = m.index + m[0].length - symbol.length;
-        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "variant", label: `variant of ${block.name}` });
-      }
-    }
-    if (wantFunc && block === null && !ELM_KEYWORDS.has(symbol) && funcRe.test(s)) {
-      if (!seenFunc) {
-        seenFunc = true;
-        hits.push({ line: i, character: 0, kind: "function", label: `function ${symbol}` });
-      }
-    }
-    if (wantField && block?.kind === "alias") {
-      fieldRe.lastIndex = 0;
-      for (let m; (m = fieldRe.exec(s)) !== null; ) {
-        const idx = s.indexOf(symbol, m.index);
-        hits.push({ line: i, character: byteOffset(lines[i], idx), kind: "field", label: `field in ${block.name}` });
-      }
-    }
-  }
-  return hits;
-}
-
-// Resolve (line, UTF-8 byte char) automatically when omitted, off by a few columns, or pointing at a module header.
-function locateSymbol(filePath, line, character, symbol, toolName) {
-  if (typeof filePath !== "string" || typeof symbol !== "string" || !symbol) {
-    return { line, character };
-  }
-  let rawText;
-  try {
-    rawText = readFileSync(resolve(filePath), "utf-8");
-  } catch {
-    return { line, character };
-  }
-  const lines = rawText.split("\n");
-
-  const scanFile = () => {
-    const hits = findDeclarations(rawText, symbol, toolName);
-    if (hits.length === 1) return { line: hits[0].line, character: hits[0].character };
-    if (hits.length > 1) {
-      const choices = hits.map((h) => `line=${h.line} char=${h.character} (${h.label})`).join(", ");
-      throw new ToolError(
-        `Multiple declarations of '${symbol}' in ${filePath} (0-indexed): ${choices}. Pass exact 0-indexed line (and char or kind) to disambiguate.`
-      );
-    }
-    throw new ToolError(`Could not find declaration of '${symbol}' in ${filePath}. Pass line (0-indexed) explicitly.`);
-  };
-
-  if (line === undefined) return scanFile();
-  if (!Number.isInteger(line) || line < 0) return { line, character };
-
-  const startInLine = (text) => (toolName.includes("variant") && /^\s*type\s/.test(text) ? Math.max(0, text.indexOf("=")) : 0);
-  const lineText = lines[line];
-  if (lineText !== undefined) {
-    // Calling rename/remove pointing at the module name in `module Foo exposing (Foo)` should find the declaration, not the module name.
-    const modMatch = /^\s*(?:port\s+)?module\s+([\p{L}\d_.]+)/u.exec(lineText);
-    if (
-      modMatch &&
-      modMatch[1].split(".").at(-1) === symbol &&
-      (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))
-    ) {
-      return scanFile();
-    }
-    if (Number.isInteger(character) && character >= 0) {
-      const buf = Buffer.from(lineText, "utf-8");
-      if (buf.subarray(character, character + Buffer.byteLength(symbol, "utf-8")).toString("utf-8") === symbol) {
-        return { line, character };
-      }
-    }
-    const found = findSymbolByteOffset(lineText, symbol, startInLine(lineText));
-    if (found !== null) return { line, character: found };
-  }
-  if (character === undefined && line > 0 && lines[line - 1] !== undefined) {
-    const prev = findSymbolByteOffset(lines[line - 1], symbol, startInLine(lines[line - 1]));
-    if (prev !== null) return { line: line - 1, character: prev };
-  }
-  return { line, character };
-}
-
-const RENAME_TOOLS = new Set(["elm_rename", "elm_rename_variant", "elm_rename_type", "elm_rename_function", "elm_rename_field"]);
-const DONE_NOTES = new Map([
-  ["elm_add_variant", "\nAll Elm files updated; run the compiler to verify."],
-  ["elm_remove_variant", "\nAll Elm files updated; run the compiler to verify."],
-  ["elm_remove_field", "\nAll Elm files updated; run the compiler to verify."],
-]);
-
 // Map short canonical params (and legacy aliases) to the exact shape tools.mjs expects.
 function mapToolArgs(toolName, p) {
   const file_path = p.file_path ?? p.file ?? p.path;
@@ -541,11 +321,7 @@ function mapToolArgs(toolName, p) {
     case "elm_format":
     case "elm_diagnostics":
       return { file_path };
-    case "elm_code_actions": {
-      const start_line = p.start_line ?? p.line;
-      const start_char = p.start_char ?? character;
-      return { file_path, start_line, start_char, end_line: p.end_line ?? start_line, end_char: p.end_char ?? start_char };
-    }
+    case "elm_code_actions":
     case "elm_apply_code_action": {
       const start_line = p.start_line ?? p.line;
       const start_char = p.start_char ?? character;
@@ -555,7 +331,7 @@ function mapToolArgs(toolName, p) {
         start_char,
         end_line: p.end_line ?? start_line,
         end_char: p.end_char ?? start_char,
-        action_title: p.action_title ?? p.apply ?? p.title,
+        ...(toolName === "elm_apply_code_action" && { action_title: p.action_title ?? p.apply ?? p.title }),
       };
     }
     case "elm_rename_variant":
@@ -579,35 +355,38 @@ function mapToolArgs(toolName, p) {
     case "elm_notify_file_changed":
       return { old_path: p.old_path ?? p.file ?? p.file_path, new_path: p.new_path ?? p.target ?? p.target_path };
     case "elm_prepare_add_variant":
-      return { file_path, type_name: p.type_name ?? p.type, new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name };
     case "elm_add_variant": {
       const branches = Array.isArray(p.branches) && p.branches.length === 0 ? undefined : p.branches;
       return {
         file_path,
         type_name: p.type_name ?? p.type,
         new_variant_name: p.new_variant_name ?? p.variant ?? p.new_name,
-        ...(p.variant_args !== undefined || p.args !== undefined ? { variant_args: p.variant_args ?? p.args } : {}),
-        ...(branches !== undefined && { branches }),
+        ...(toolName === "elm_add_variant" && (p.variant_args !== undefined || p.args !== undefined)
+          ? { variant_args: p.variant_args ?? p.args }
+          : {}),
+        ...(toolName === "elm_add_variant" && branches !== undefined ? { branches } : {}),
       };
     }
     case "elm_prepare_remove_variant":
+    case "elm_remove_variant": {
+      const variant_name = p.variant_name ?? p.name;
       return {
         file_path,
         line: p.line,
         character,
-        ...((p.variant_name ?? p.name) !== undefined && { variant_name: p.variant_name ?? p.name }),
+        ...(toolName === "elm_remove_variant" || variant_name !== undefined ? { variant_name } : {}),
       };
-    case "elm_remove_variant":
-      return { file_path, line: p.line, character, variant_name: p.variant_name ?? p.name };
+    }
     case "elm_prepare_remove_field":
+    case "elm_remove_field": {
+      const field_name = p.field_name ?? p.name;
       return {
         file_path,
         line: p.line,
         character,
-        ...((p.field_name ?? p.name) !== undefined && { field_name: p.field_name ?? p.name }),
+        ...(toolName === "elm_remove_field" || field_name !== undefined ? { field_name } : {}),
       };
-    case "elm_remove_field":
-      return { file_path, line: p.line, character, field_name: p.field_name ?? p.name };
+    }
     case "elm_generate_erd":
       return { file_path, type_name: p.type_name ?? p.type ?? p.name };
     default:
@@ -690,9 +469,7 @@ function resolveToolCall(name, rawArgs) {
       throw new McpError(ErrorCode.InvalidParams, `Unknown action "${rawAction}". Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
   }
 
-  const tool = toolName === "elm_rename" ? AUTO_RENAME_TOOL : TOOLS_BY_NAME.get(toolName);
-  const schema = toolName === "elm_rename" ? AUTO_RENAME_SCHEMA : SCHEMAS_BY_NAME.get(toolName);
-  return { kind: "tool", action: rawAction, tool, schema, p };
+  return { kind: "tool", action: rawAction, tool: TOOLS_BY_NAME.get(toolName), schema: SCHEMAS_BY_NAME.get(toolName), p };
 }
 
 function formatHelp(p, readOnly) {
@@ -708,6 +485,14 @@ function formatHelp(p, readOnly) {
     return ACTION_HELP[resolved];
   }
   return allowed.map((key) => ACTION_HELP[key]).join("\n");
+}
+
+function validateArgs(toolName, schema, mapped) {
+  const checked = schema.safeParse(mapped);
+  if (!checked.success) {
+    throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for ${toolName}: ${checked.error.message}`);
+  }
+  return checked.data;
 }
 
 // The tool calls that are running now. A refactoring among them has files left
@@ -744,31 +529,35 @@ function createMcpServer({ readOnly }) {
       }
 
       const mapped = mapToolArgs(tool.name, p);
-      const symbolKey = SYMBOL_PARAM_FOR[tool.name];
-      if (symbolKey && mapped[symbolKey]) {
-        const loc = locateSymbol(mapped.file_path, mapped.line, mapped.character, mapped[symbolKey], tool.name);
-        mapped.line = loc.line;
-        if (loc.character !== undefined) mapped.character = loc.character;
+      const locateInfo = LOCATE_INFO[tool.name];
+      const symbol = locateInfo ? mapped[locateInfo.param] : undefined;
+      let needsScan = false;
+      if (locateInfo && symbol) {
+        const adjusted = adjustExplicitPosition(mapped.file_path, mapped.line, mapped.character, symbol, tool.name);
+        mapped.line = adjusted.line;
+        if (adjusted.character !== undefined) mapped.character = adjusted.character;
+        needsScan = adjusted.needsScan;
       }
 
-      const checked = schema.safeParse(mapped);
-      if (!checked.success) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Input validation error: Invalid arguments for ${tool.name}: ${checked.error.message}`
+      let call;
+      if (needsScan) {
+        const container = typeof p.type === "string" && p.type.trim() ? p.type.trim() : undefined;
+        call = runInTurn(
+          {
+            run: async () => {
+              await resolveWithAstLocate(tool.name, mapped, symbol, container);
+              return tool.run(validateArgs(tool.name, schema, mapped));
+            },
+          },
+          mapped
         );
+      } else {
+        call = runInTurn(tool, validateArgs(tool.name, schema, mapped));
       }
 
-      const call = runInTurn(tool, checked.data);
       runningCalls.add(call);
       try {
-        let text = await call;
-        if (RENAME_TOOLS.has(tool.name)) {
-          text += "\nAll Elm code references updated. Leave string literals, comments, and non-Elm files untouched; run the compiler to verify.";
-        } else if (DONE_NOTES.has(tool.name)) {
-          text += DONE_NOTES.get(tool.name);
-        }
-        return { content: [{ type: "text", text }] };
+        return { content: [{ type: "text", text: await call }] };
       } finally {
         runningCalls.delete(call);
       }
@@ -780,15 +569,16 @@ function createMcpServer({ readOnly }) {
   return server;
 }
 
-function isElmProject() {
+// Find the Elm project root at cwd or in a direct child directory (for --elm-projects-only and pre-warming).
+function findElmProjectRoot() {
   const cwd = process.cwd();
-  if (existsSync(join(cwd, "elm.json"))) return true;
+  if (existsSync(join(cwd, "elm.json"))) return cwd;
   try {
     for (const entry of readdirSync(cwd)) {
       const sub = join(cwd, entry);
       try {
         if (statSync(sub).isDirectory() && existsSync(join(sub, "elm.json"))) {
-          return true;
+          return sub;
         }
       } catch {
         // Ignore broken symlinks or unreadable entries
@@ -797,7 +587,7 @@ function isElmProject() {
   } catch {
     // Ignore unreadable directories
   }
-  return false;
+  return null;
 }
 
 function isInitializePayload(payload) {
@@ -934,8 +724,9 @@ async function main() {
   }
 
   const serverOptions = { readOnly: flags.has("--read-only") };
+  const projectRoot = findElmProjectRoot();
 
-  if (flags.has("--elm-projects-only") && !isElmProject()) {
+  if (flags.has("--elm-projects-only") && !projectRoot) {
     if (http) {
       console.error(
         `No server started: --elm-projects-only was given, and neither ${process.cwd()} nor a direct child of it holds an elm.json.`
@@ -970,6 +761,10 @@ async function main() {
 
   const server = createMcpServer(serverOptions);
   await server.connect(new StdioServerTransport());
+  // Pre-warm the language server in the background so Turn 1 pays no spawn/index latency.
+  if (projectRoot) {
+    ensureClient(asSpelledOnDisk(projectRoot)).catch(() => {});
+  }
   process.stdout.on("error", () => callsOver().then(shutDown));
   process.stdin.on("end", async () => {
     await callsOver();

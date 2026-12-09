@@ -718,7 +718,7 @@ test("every call of a moved function names its new module", async (t) => {
   const client = await connect(t, { cwd: project });
   const moved = await callTool(client, "elm_move_function", { file_path: at("Price.elm"), line: 8, function_name: "format", target_module: at("Text.elm") });
   assert.equal(moved.isError, false, moved.text);
-  assert.match(moved.text, /- Updated imports in 4 other file\(s\)\.$/);
+  assert.match(moved.text, /- Updated imports in 4 other file\(s\)\.$/m);
   assert.equal(text("Price.elm"), ["module Price exposing (Price)", "", "", "type alias Price =", "    Int", ""].join("\n"));
   assert.equal(text("Shop.elm"), ["module Shop exposing (use)", "", "import Price", "import Text", ...use("Text.shout (Text.format 250)"), ""].join("\n"));
   assert.equal(text("Till.elm"), ["module Till exposing (use)", "", "import Text", "import Price", ...use("Text.format 250"), ""].join("\n"));
@@ -892,8 +892,11 @@ test("the server sends compact startup instructions documenting addressing and t
   const client = await connect(t, { cwd: tempDir(t) });
   const instructions = client.getInstructions();
   assert.ok(instructions);
-  assert.match(instructions, /0-indexed/);
-  assert.match(instructions, /UTF-8/);
+  assert.match(instructions, /elm_rename/);
+  const { tools } = await client.listTools();
+  const query = tools.find((tool) => tool.name === "elm_query");
+  assert.match(query.description, /0-indexed/);
+  assert.match(query.description, /UTF-8/);
   const help = await callTool(client, "elm_query", { action: "help" });
   assert.equal(help.isError, false);
   assert.match(help.text, /0-indexed/);
@@ -1658,9 +1661,10 @@ test("a project behind a link is reached by the link's own name", async (t) => {
   const client = await connect(t, { cwd: tempDir(t) });
 
   assert.match((await callTool(client, "elm_symbols", { file_path: utils })).text, /^Found 3 symbols/);
+  assert.ok((await callTool(client, "elm_references", { file_path: utils, line: 6, character: 0 })).text.includes(`${utils}:`));
   const renamed = await callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: "formatName", newName: "shout" });
   assert.equal(renamed.isError, false, renamed.text);
-  assert.ok(renamed.text.includes(`${utils}:`), renamed.text);
+  assert.match(renamed.text, /src\/Utils\.elm: 4 edits/);
   assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
   if (caseCounts) assert.match(readFileSync(join(beside, "src/Utils.elm"), "utf-8"), /^formatName name =$/m);
 });
@@ -2072,7 +2076,7 @@ test("a function moves between modules whatever their exposing lists look like",
 
   // The first name of a list, then its last
   const first = await move("Words.elm", "shout");
-  assert.deepEqual(first.text.split("\n").slice(3), [...lists, "- Updated imports in 4 other file(s)."]);
+  assert.deepEqual(first.text.split("\n").slice(3, -1), [...lists, "- Updated imports in 4 other file(s)."]);
   top("Words.elm", [...once, "module Words exposing", "    ( Kind(..)", "    , whisper {- , quiet ( -}", "    )", "", "import Text exposing (shout)", "", "{- The words."]);
   top("Text.elm", ["module Text exposing", "    ( Case(..) -- every case (for now), and more", "    , lower {- ) -}", "    , shout", "    )"]);
   // An import that exposed nothing else stays, since its file can name the module by itself
@@ -2098,7 +2102,7 @@ test("a function moves between modules whatever their exposing lists look like",
 
   // A list cannot be empty, so the only name in one stays, and the answer says so
   const only = await move("One.elm", "single");
-  assert.deepEqual(only.text.split("\n").slice(3), [
+  assert.deepEqual(only.text.split("\n").slice(3, -1), [
     '- Left "single" in source module\'s exposing list, where it is the only name. A list cannot be empty, so change it yourself',
     lists[1],
     "- Updated imports in 0 other file(s).",
@@ -2193,7 +2197,7 @@ test("a function moves out of every import that lists it, in a file that imports
     const line = readFileSync(at("Src.elm"), "utf-8").split("\n").indexOf(`${name} text =`);
     const moved = await callTool(client, "elm_move_function", { file_path: at("Src.elm"), line, character: 0, function_name: name, target_module: at("Dest.elm") });
     assert.equal(moved.isError, false, moved.text);
-    assert.match(moved.text, /- Updated imports in 1 other file\(s\)\.$/);
+    assert.match(moved.text, /- Updated imports in 1 other file\(s\)\.$/m);
     assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: main }), { text: "No errors or warnings", isError: false });
   };
 
@@ -2747,10 +2751,10 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   );
   const instructions = client.getInstructions() || "";
   const totalBytes = Buffer.byteLength(json, "utf-8") + Buffer.byteLength(instructions, "utf-8");
-  assert.ok(totalBytes <= 3200, `tools/list + instructions too large: ${totalBytes} bytes`);
+  assert.ok(totalBytes <= 2500, `tools/list + instructions too large: ${totalBytes} bytes`);
   assert.doesNotMatch(json, /\$schema|additionalProperties|taskSupport/);
-  assert.deepEqual(listed.tools[0].annotations, { readOnlyHint: false, destructiveHint: true, openWorldHint: true });
-  assert.deepEqual(listed.tools[5].annotations, { readOnlyHint: false, destructiveHint: false, openWorldHint: true });
+  assert.equal(listed.tools[0].annotations, undefined);
+  assert.deepEqual(listed.tools[5].annotations, { destructiveHint: false });
 
   const helpAll = await callTool(client, "elm_query", { action: "help" });
   assert.equal(helpAll.isError, false);
@@ -2767,12 +2771,34 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   const flat = await callTool(client, "elm_query", { action: "symbols", file: types });
   assert.deepEqual(flat, syms);
 
-  // Direct elm_rename auto-finds declaration without line or char
+  // Direct elm_rename auto-finds declaration without line or char and reports leftover receipt
   const utils = join(project, "src/Utils.elm");
   const renamed = await callTool(client, "elm_rename", { file: utils, old_name: "helper", new_name: "assist" });
   assert.equal(renamed.isError, false, renamed.text);
-  assert.match(renamed.text, /All Elm code references updated/);
+  assert.match(renamed.text, /All Elm references updated/);
+  assert.match(renamed.text, /Remaining "helper" in Elm files: 0\./);
   assert.match(readFileSync(utils, "utf-8"), /^assist name =$/m);
+
+  // Direct elm_rename disambiguates duplicate record fields using `type` without line/char
+  const recs = join(project, "src/TwoRecords.elm");
+  writeFileSync(
+    recs,
+    "module TwoRecords exposing (..)\n\ntype alias First =\n    { count : Int }\n\ntype alias Second =\n    { count : String }\n\n-- count in comment\nreadFirst : First -> Int\nreadFirst f =\n    f.count\n"
+  );
+  const ambigField = await callTool(client, "elm_rename", { file: recs, old_name: "count", new_name: "total", kind: "field" });
+  assert.equal(ambigField.isError, true);
+  assert.match(ambigField.text, /Pass type \("First" or "Second"\)/);
+  const disambigField = await callTool(client, "elm_rename", {
+    file: recs,
+    old_name: "count",
+    new_name: "total",
+    kind: "field",
+    type: "First",
+  });
+  assert.equal(disambigField.isError, false, disambigField.text);
+  assert.match(disambigField.text, /Untouched "count" in Elm files: \d+ other-symbol \([^)]*src\/TwoRecords\.elm:7[^)]*\); 1 comment \(intentionally kept\)/);
+  assert.match(readFileSync(recs, "utf-8"), /\{ total : Int \}/);
+  assert.match(readFileSync(recs, "utf-8"), /\{ count : String \}/);
 
   // Direct elm_rename auto-finds type even when line: 0, char: 7 points at `module SameName`
   const same = join(project, "src/SameName.elm");
@@ -2815,7 +2841,7 @@ test("exposes 6 minimal tools within context budget, supports auto-locate, and h
   // Direct elm_remove_variant and elm_move_function auto-find without line/char
   const removed = await callTool(client, "elm_remove_variant", { file: statusFile, name: "Active" });
   assert.equal(removed.isError, false, removed.text);
-  assert.match(removed.text, /All Elm files updated/);
+  assert.match(removed.text, /Variant and matching\/redundant branches removed/);
 
   const target = join(project, "src/MovedTarget.elm");
   writeFileSync(target, "module MovedTarget exposing (..)\n");
