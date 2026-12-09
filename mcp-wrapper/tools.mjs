@@ -170,8 +170,8 @@ async function applyEdits(changes, client, workspaceRoot) {
   };
 }
 
-// The extensible records that a change of the field `field` left as they
-// were, as `elm.fieldRecordsLeftBehind` gives them: records that the field's
+// The extensible records that a rename or a removal of the field `field`
+// left as they were, as `elm.fieldRecordsLeftBehind` gives them: records that the field's
 // alias fits and that a use of their function gives one of the alias, but
 // that other uses give records of other types.
 function recordsLeftBehind(left, field) {
@@ -986,7 +986,8 @@ export const tools = [
     readOnly: false,
     description:
       "Remove a field from a type alias. Field accesses and the uses of a record pattern's variable are replaced with Debug.todo, " +
-      "record patterns have the field removed (or become _ if it's the only field), and record literals/updates have the field removed.",
+      "record patterns have the field removed (or become _ if it's the only field), and record literals/updates have the field removed. " +
+      "Names the extensible records `{ a | ... }` with the field that it left as they were, as their function is given records of its alias and of another type.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
       ...position("field name"),
@@ -1009,9 +1010,14 @@ export const tools = [
         return result.message || "Field removed successfully";
       }
 
+      // Asked before the edits change the files the server reads
+      const left = await client.executeCommand("elm.fieldRecordsLeftBehind", [uri, line, character]);
       const { fileCount, totalEdits } = await applyEdits(result.changes, client, workspaceRoot);
       const message = result.message || `Removed field '${result.fieldName}'`;
-      return `Successfully: ${message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
+      return (
+        `Successfully: ${message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)` +
+        recordsLeftBehind(left, result.fieldName)
+      );
     },
   },
 
