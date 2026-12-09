@@ -1661,9 +1661,10 @@ test("a project behind a link is reached by the link's own name", async (t) => {
   const client = await connect(t, { cwd: tempDir(t) });
 
   assert.match((await callTool(client, "elm_symbols", { file_path: utils })).text, /^Found 3 symbols/);
+  assert.ok((await callTool(client, "elm_references", { file_path: utils, line: 6, character: 0 })).text.includes(`${utils}:`));
   const renamed = await callTool(client, "elm_rename_function", { file_path: utils, line: 6, character: 0, old_name: "formatName", newName: "shout" });
   assert.equal(renamed.isError, false, renamed.text);
-  assert.ok(renamed.text.includes(`${utils}:`), renamed.text);
+  assert.match(renamed.text, /src\/Utils\.elm: 4 edits/);
   assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
   if (caseCounts) assert.match(readFileSync(join(beside, "src/Utils.elm"), "utf-8"), /^formatName name =$/m);
 });

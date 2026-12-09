@@ -2886,4 +2886,32 @@ other item =
         assert_eq!(bound(16, 0), None);
         assert_eq!(lines(workspace.namesakes("sum")), [10, 17]);
     }
+
+    #[test]
+    fn test_leftovers_classifies_code_comments_and_strings() {
+        let main = "module Main exposing (..)
+
+-- Markdown in line comment
+{- Markdown in block comment -}
+
+label : String
+label =
+    \"Api.ScalarCodecs.Markdown\"
+
+notWhole : String
+notWhole =
+    \"MarkdownRenamed\"
+";
+        let other = "module Other exposing (Markdown)
+
+type Markdown = Markdown
+";
+        let (_dir, workspace) =
+            test_support::project(&[("Main.elm", main), ("Other.elm", other)]);
+        let report = workspace.leftovers("Markdown");
+        assert_eq!(report.code_count, 3);
+        assert_eq!(report.code_examples, vec!["src/Other.elm:1"]);
+        assert_eq!(report.comment_count, 2);
+        assert_eq!(report.string_count, 1);
+    }
 }
