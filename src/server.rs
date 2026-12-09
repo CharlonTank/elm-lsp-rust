@@ -28,6 +28,7 @@ const CMD_PREPARE_ADD_VARIANT: &str = "elm.prepareAddVariant";
 const CMD_ADD_VARIANT: &str = "elm.addVariant";
 const CMD_SYNC_WITH_DISK: &str = "elm.syncWithDisk";
 const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
+const CMD_USED_IMPORTS: &str = "elm.usedImports";
 
 pub struct ElmLanguageServer {
     client: Client,
@@ -777,6 +778,7 @@ impl LanguageServer for ElmLanguageServer {
                         CMD_ADD_VARIANT.to_string(),
                         CMD_SYNC_WITH_DISK.to_string(),
                         CMD_UNREAD_RANGES.to_string(),
+                        CMD_USED_IMPORTS.to_string(),
                     ],
                     ..Default::default()
                 }),
@@ -2909,6 +2911,51 @@ impl LanguageServer for ElmLanguageServer {
                         "message": e.to_string()
                     }))),
                 }
+            }
+            CMD_USED_IMPORTS => {
+                // Expected arguments: [file_uri, first_line, last_line, target_module], of an
+                // open file, the last one optional. The reply has "imports", those that the
+                // declarations starting on those lines rely on, each cut down to what they use
+                // of it, and "own", what they use of the rest of the file. With a target module
+                // it has "cycle" too: whether the file's module reaches that one through its
+                // imports, so that an import of the file's module there would close a cycle.
+                let argument = |at: usize| params.arguments.get(at).cloned().unwrap_or_default();
+                let parsed = serde_json::from_value::<String>(argument(0)).and_then(|uri| {
+                    let first = serde_json::from_value::<usize>(argument(1))?;
+                    let last = serde_json::from_value::<usize>(argument(2))?;
+                    Ok((uri, first, last))
+                });
+                let (file_uri, first, last) =
+                    parsed.map_err(|e| tower_lsp::jsonrpc::Error::invalid_params(e.to_string()))?;
+                let uri = Url::parse(&file_uri).map_err(|e| {
+                    tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
+                })?;
+
+                let Some(text) = self.documents.get(&uri).map(|doc| doc.text.clone()) else {
+                    return Ok(Some(
+                        serde_json::json!({ "error": format!("{} is not open", uri) }),
+                    ));
+                };
+                let Some(tree) = self.parser.parse(&text) else {
+                    return Ok(Some(
+                        serde_json::json!({ "error": format!("Cannot parse {}", uri) }),
+                    ));
+                };
+                let ws = self
+                    .workspace
+                    .read()
+                    .map_err(|_| tower_lsp::jsonrpc::Error::internal_error())?;
+                let Some(workspace) = ws.as_ref() else {
+                    return Ok(Some(serde_json::json!({ "error": "No workspace is open" })));
+                };
+                let mut reply = serde_json::json!(workspace.used_names(&tree, &text, first..=last));
+                let target = serde_json::from_value::<String>(argument(3)).ok();
+                if let Some((target, module)) =
+                    target.zip(crate::module_header::module_name(&tree, &text))
+                {
+                    reply["cycle"] = serde_json::json!(workspace.imports_reach(&module, &target));
+                }
+                Ok(Some(reply))
             }
             CMD_UNREAD_RANGES => {
                 // Expected arguments: [file_uri], of an open file. The reply has

@@ -15,6 +15,7 @@ pub struct ImportInfo {
 pub enum ExposingInfo {
     All,
     /// The names in the list, a type that exposes its variants as `Type(..)`
+    /// and an operator in its parentheses, as `(|.)`
     Explicit(Vec<String>),
 }
 
@@ -124,6 +125,11 @@ fn parse_exposing_list(node: Node, source: &str) -> ExposingInfo {
                     if inner_child.kind() == "lower_case_identifier" {
                         exposed.push(source[inner_child.byte_range()].to_string());
                     }
+                }
+            }
+            "exposed_operator" => {
+                if let Some(operator) = child.child_by_field_name("operator") {
+                    exposed.push(format!("({})", &source[operator.byte_range()]));
                 }
             }
             "exposed_type" => {

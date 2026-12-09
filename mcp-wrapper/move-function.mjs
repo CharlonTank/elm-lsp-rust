@@ -99,19 +99,34 @@ function importLines(code) {
   return { lines, from, to: to === -1 ? lines.length : to };
 }
 
-// The exposing lists of a file's imports of a module, each with the place where the word
-// "exposing" stands. A file can import a module more than once, and an import can give the
-// module another name on the way. One without such a list is none of these.
-function importedLists(content, moduleName) {
+// An import up to the parenthesis that opens its exposing list, if it has one: the module, the
+// name that it gives the module, and the word "exposing"
+const IMPORT_HEAD = /^import\s+([\p{L}\d_.]+)(?:\s+as\s+([\p{L}\d_]+))?(?:\s+(exposing\s*\())?/gmu;
+
+// The imports of a file, in the order it writes them. Each has its module, the name that it
+// gives the module, `name`, which is the module's own where it gives none, where it starts and
+// where its text ends, and its exposing list, with the place where the word "exposing" stands.
+// One without such a list has none.
+function importsIn(content) {
   const code = withoutComments(content);
   const { lines, to } = importLines(code);
-  const name = moduleName.replaceAll(".", "\\.");
-  const imports = lines.slice(0, to).join("\n").matchAll(new RegExp(`^import\\s+${name}(?:\\s+as\\s+[\\p{L}\\d_]+)?\\s+(exposing\\s*\\()`, "gmu"));
-  return [...imports].flatMap((found) => {
-    const list = listAt(code, found.index + found[0].length - 1);
-    return list ? [{ ...list, exposing: found.index + found[0].length - found[1].length }] : [];
+  return [...lines.slice(0, to).join("\n").matchAll(IMPORT_HEAD)].map((found) => {
+    const [head, module, alias, exposing] = found;
+    const headEnd = found.index + head.length;
+    const list = exposing ? listAt(code, headEnd - 1) : null;
+    return {
+      module,
+      name: alias ?? module,
+      start: found.index,
+      end: list ? list.close + 1 : headEnd,
+      list: list && { ...list, exposing: headEnd - exposing.length },
+    };
   });
 }
+
+// The exposing lists of a file's imports of a module. A file can import a module more than once,
+// and an import can give the module another name on the way.
+const importedLists = (content, moduleName) => importsIn(content).flatMap((found) => (found.module === moduleName && found.list ? [found.list] : []));
 
 const indexIn = (list, name) => list.items.findIndex((item) => item.name === name);
 
@@ -372,6 +387,86 @@ function withImport(lines, importLine, { firstImport, below, moduleDoc } = headO
   return [...lines.slice(0, last + 1), "", importLine, ...lines.slice(last + 1)];
 }
 
+// Whether a file names `name` by itself below its imports: not in a longer name, and not behind a
+// dot, as a field. Comments are read below the imports as well, because withoutComments does not
+// tell a string from code there, so a comment or a string that holds the name counts too.
+function namesBelowImports(content, name) {
+  const { to } = importLines(withoutComments(content));
+  return new RegExp(`(?<![\\p{L}\\d_.])${name}(?![\\p{L}\\d_])`, "u").test(content.split("\n").slice(to).join("\n"));
+}
+
+// The text with an exposing list that brings `item`: the item at the end of it, or the type in
+// there turned into one with its variants. The same text where the list brings the item already.
+function withBrought(content, list, item) {
+  if (brings(list, item)) return content;
+  const type = item.endsWith("(..)") ? indexIn(list, item.slice(0, -4)) : -1;
+  if (type === -1) return withItem(content, list, item);
+  const { nameEnd } = list.items[type];
+  return `${content.slice(0, nameEnd)}(..)${content.slice(nameEnd)}`;
+}
+
+// The text with one more import, `line`, of the module `moduleName`: in front of the first
+// import of a module whose name comes after it, or else below the last import, so that imports
+// in order stay so. In a file without imports it goes where withImport puts it, by the head
+// that headOf read.
+function withImportLine(content, line, moduleName, head) {
+  const imports = importsIn(content);
+  if (imports.length === 0) return withImport(content.split("\n"), line, head).join("\n");
+  const next = imports.find((found) => found.module > moduleName);
+  if (next) return `${content.slice(0, next.start)}${line}\n${content.slice(next.start)}`;
+  const lineEnd = content.indexOf("\n", imports.at(-1).end);
+  return lineEnd === -1 ? `${content}\n${line}` : `${content.slice(0, lineEnd)}\n${line}${content.slice(lineEnd)}`;
+}
+
+// Whether an exposing list brings the item: a list that exposes everything brings all, and a type
+// with its variants brings the type
+const brings = (list, item) => list.items.some(({ name }) => name === ".." || name === item || name === `${item}(..)`);
+
+// The text with the imports that a moved function relies on, `used`, as the language server
+// reads them from its old module: for each module, the names that the function qualifies its
+// names with, and the items that bring what it takes from it by a bare name. A file's own module
+// needs no import. A qualifier that no import gives gets an import of its own, and so does an
+// item that no exposing list of the module can take. Otherwise an item goes into the first
+// exposing list of an import of the module, or turns the type there into one with its variants,
+// or gives an import of the module without a list one. Returns the new text, and the modules
+// whose imports changed.
+function withUsedImports(content, used, ownModule, head) {
+  const changed = [];
+  for (const { module, qualifiers, exposing } of used) {
+    if (module === ownModule) continue;
+    const before = content;
+    const of = () => importsIn(content).filter((found) => found.module === module);
+    const loose = [];
+    for (const item of exposing) {
+      const lists = of().flatMap((found) => (found.list ? [found.list] : []));
+      if (lists.some((list) => brings(list, item))) continue;
+      // A type that a list exposes without its variants, where the function needs them
+      const type = item.endsWith("(..)") && lists.find((list) => indexIn(list, item.slice(0, -4)) !== -1);
+      if (type || (item !== ".." && lists.length > 0)) {
+        content = withBrought(content, type || lists[0], item);
+      } else {
+        loose.push(item);
+      }
+    }
+    // Everything a module exposes takes no other item
+    const items = loose.includes("..") ? [".."] : loose;
+    const listless = of().find((found) => !found.list);
+    if (items.length > 0 && items[0] !== ".." && listless) {
+      content = `${content.slice(0, listless.end)} exposing (${items.join(", ")})${content.slice(listless.end)}`;
+      items.length = 0;
+    }
+    const names = [...qualifiers].filter((name) => !of().some((found) => found.name === name));
+    if (names.length === 0 && items.length > 0) names.push(module);
+    names.forEach((name, at) => {
+      const alias = name === module ? "" : ` as ${name}`;
+      const list = at === 0 && items.length > 0 ? ` exposing (${items.join(", ")})` : "";
+      content = withImportLine(content, `import ${module}${alias}${list}`, module, head);
+    });
+    if (content !== before) changed.push(module);
+  }
+  return { content, changed };
+}
+
 // The text with a name exposed from an import of a module: in the first exposing list of such
 // an import, unless one of them has the name or everything already, and in an import of its own
 // where the file has no such list.
@@ -449,6 +544,15 @@ function retargetImport(content, functionName, sourceModuleName, targetModuleNam
   return withExposed(without, targetModuleName, functionName);
 }
 
+// The line that tells what the function uses of its old module and leaves there: an import of
+// the old module into the new one would close a cycle, as the old one calls the function or
+// reaches the new one through its imports
+function ownLeft(own, sourceModuleName, targetModuleName, calls) {
+  const [names, them] = [own.join(", "), own.length === 1 ? "it" : "them"];
+  const why = calls ? `${sourceModuleName} still calls the function` : `${sourceModuleName} reaches ${targetModuleName} through its imports`;
+  return `- The function uses ${names} of ${sourceModuleName}, which ${own.length === 1 ? "stays" : "stay"} there. ${why}, so importing ${them} into ${targetModuleName} would close an import cycle: move ${them} as well`;
+}
+
 /**
  * Move the function that stands in absPath from the line `first` to the
  * place `last`, the end of its last token, into absTargetModule. `before`
@@ -470,9 +574,20 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   const targetLines = targetContent.split("\n");
 
   const [start, end] = [withDocComment(sourceLines, first, before), withClosingComments(sourceLines, last)];
-  const functionText = sourceLines.slice(start, end + 1).join("\n");
   const sourceModuleName = moduleNameOf(sourceContent, absPath);
   const targetModuleName = moduleNameOf(targetContent, absTargetModule);
+  const used = await client.getUsedNames(toFileUri(absPath), first, last.line, targetModuleName);
+
+  // The function's lines, where the names it takes from the target module lose their qualifier:
+  // a module writes its own names bare. The places are those of the source, from right to left.
+  const functionLines = sourceLines.slice(start, end + 1);
+  const targetQualified = used.imports.filter(({ module }) => module === targetModuleName).flatMap(({ qualified_at }) => qualified_at);
+  targetQualified.sort((one, other) => other.line - one.line || other.start - one.start);
+  for (const { line, start: from, end: to } of targetQualified) {
+    const text = functionLines[line - start];
+    functionLines[line - start] = text.slice(0, indexOfColumn(text, from)) + text.slice(indexOfColumn(text, to));
+  }
+  const functionText = functionLines.join("\n");
 
   const targetUri = toFileUri(absTargetModule);
   await client.openDocument(targetUri, targetContent);
@@ -483,18 +598,9 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
     );
   }
 
-  // Target: append the function two blank lines below the last line that holds something, and expose it
-  let insertLine = targetLines.length;
-  while (insertLine > 0 && targetLines[insertLine - 1].trim() === "") {
-    insertLine--;
-  }
-  const appended = [...targetLines.slice(0, insertLine), "", "", functionText, ""].join("\n");
-  const targetList = declaredList(appended);
-  const exposed = targetList && withItem(appended, targetList, functionName);
-
-  // Source: cut the function, import it from the target instead, and stop exposing it. The
-  // blank lines above the function and below it meet where it stood. The longer of the two runs
-  // stays, and at the end of the file no more than its last line end.
+  // Source: cut the function, import it from the target instead where the rest still calls it,
+  // and stop exposing it. The blank lines above the function and below it meet where it stood.
+  // The longer of the two runs stays, and at the end of the file no more than its last line end.
   const newSourceLines = [...sourceLines];
   newSourceLines.splice(start, end - start + 1);
   let [above, below] = [start, start];
@@ -506,14 +612,40 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   }
   const blank = below === newSourceLines.length ? Math.min(below - start, 1) : Math.max(start - above, below - start);
   newSourceLines.splice(above, below - above, ...Array(blank).fill(""));
+  const remaining = newSourceLines.join("\n");
+  const calls = namesBelowImports(remaining, functionName);
   // The head is read from the file as it was. With its first function gone, the doc comment of
   // the next one could pass for the module's, and the import would part the two.
-  const cut = withExposed(newSourceLines.join("\n"), targetModuleName, functionName, headOf(sourceLines));
+  const importing = calls ? withExposed(remaining, targetModuleName, functionName, headOf(sourceLines)) : remaining;
+
+  // What the function uses of the rest of its old module comes from there, where the old module
+  // neither calls the function nor reaches the new one through its imports: an import back
+  // would close a cycle. The old module exposes it for that, before the function leaves its list,
+  // which cannot be empty.
+  const importsOwn = used.own.length > 0 && !calls && used.cycle === false;
+  let cut = importing;
+  for (const item of importsOwn ? used.own : []) {
+    const list = declaredList(cut);
+    if (list) cut = withBrought(cut, list, item);
+  }
   const sourceList = declaredList(cut);
   const exposedAt = sourceList ? indexIn(sourceList, functionName) : -1;
   // A list has to hold something, so the only name in one stays
   const stays = exposedAt !== -1 && sourceList.items.length === 1;
   const hidden = exposedAt === -1 || stays ? cut : withoutItem(cut, sourceList, exposedAt);
+
+  // Target: append the function two blank lines below the last line that holds something, import
+  // what it relies on, and expose it. The head is read from the file as it was: with the function
+  // as its first declaration, the function's doc comment could pass for the module's.
+  let insertLine = targetLines.length;
+  while (insertLine > 0 && targetLines[insertLine - 1].trim() === "") {
+    insertLine--;
+  }
+  const appended = [...targetLines.slice(0, insertLine), "", "", functionText, ""].join("\n");
+  const own = importsOwn ? [{ module: sourceModuleName, qualifiers: [], exposing: used.own }] : [];
+  const imported = withUsedImports(appended, [...used.imports, ...own], targetModuleName, headOf(targetLines));
+  const targetList = declaredList(imported.content);
+  const exposed = targetList && withItem(imported.content, targetList, functionName);
 
   // Every other file that exposed the function from the source module. All of
   // them are read before the first file is written, so that a file that cannot
@@ -528,7 +660,7 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
     .filter(([, newContent]) => newContent !== null);
   const filesUpdated = retargeted.length;
 
-  const written = [[absPath, hidden], [absTargetModule, exposed ?? appended], ...retargeted];
+  const written = [[absPath, hidden], [absTargetModule, exposed ?? imported.content], ...retargeted];
   writeEdited(written);
   for (const [filePath, content] of written) {
     await client.notifyFileChanged(toFileUri(filePath), content);
@@ -540,8 +672,11 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
     `Successfully moved "${functionName}" from ${sourceModuleName} to ${targetModuleName}.`,
     "- Removed function from source file",
     "- Added function to target file",
-    exposedAt !== -1 && (stays ? left : "- Updated source module's exposing list"),
+    (exposedAt !== -1 || cut !== importing) && (stays ? left : "- Updated source module's exposing list"),
     exposed && "- Updated target module's exposing list",
+    targetQualified.length > 0 && `- Wrote the function's names of ${targetModuleName} without their qualifier, as they are its own now`,
+    imported.changed.length > 0 && `- Imported into target module what the function uses of ${imported.changed.join(", ")}`,
+    used.own.length > 0 && !importsOwn && ownLeft(used.own, sourceModuleName, targetModuleName, calls),
     `- Updated imports in ${filesUpdated} other file(s).`,
   ]
     .filter(Boolean)

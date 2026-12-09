@@ -331,6 +331,18 @@ export class ElmLspClient {
     throw new ToolError(unknown ? OLDER_BINARY : result.error);
   }
 
+  // What the declarations starting on lines first to last of an open file use and do not declare.
+  // `imports` has each import that they rely on as { module, qualifiers, exposing }: the names
+  // they qualify the module's names with, and the items of an exposing list that bring what they
+  // take from it by a bare name. `own` has the items for what they use of the rest of the file, and
+  // `cycle` whether the file's module reaches the module `target` through its imports.
+  async getUsedNames(uri, first, last, target) {
+    const result = await this.executeCommand("elm.usedImports", [uri, first, last, target]);
+    if (Array.isArray(result?.imports)) return result;
+    const unknown = !result?.error || result.error.startsWith("Unknown command");
+    throw new ToolError(unknown ? OLDER_BINARY : result.error);
+  }
+
   // Start the idle countdown again. Called for every use of the client.
   keepAlive() {
     clearTimeout(this.idleTimer);

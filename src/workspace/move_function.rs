@@ -18,31 +18,33 @@ impl Workspace {
         source_module_name: &str,
         target_module_name: &str,
     ) -> bool {
-        // Check: can target reach source through imports?
-        // If yes, adding source→target would create a cycle
+        self.imports_reach(target_module_name, source_module_name)
+    }
+
+    /// Whether the module `from` reaches the module `to` through its imports,
+    /// one after another, as the index knows them
+    pub fn imports_reach(&self, from: &str, to: &str) -> bool {
         let mut visited = std::collections::HashSet::new();
-        let mut stack = vec![target_module_name.to_string()];
+        let mut stack = vec![from];
 
         while let Some(current) = stack.pop() {
-            if current == source_module_name {
-                return true; // target can reach source, cycle would be created
+            if current == to {
+                return true;
             }
-            if visited.contains(&current) {
+            if !visited.insert(current) {
                 continue;
             }
-            visited.insert(current.clone());
-
-            // Get imports of current module
-            if let Some(module) = self.modules.get(&current) {
-                for import in &module.imports {
-                    if !visited.contains(&import.module_name) {
-                        stack.push(import.module_name.clone());
-                    }
-                }
+            if let Some(module) = self.modules.get(current) {
+                stack.extend(
+                    module
+                        .imports
+                        .iter()
+                        .map(|import| import.module_name.as_str()),
+                );
             }
         }
 
-        false // No path from target to source, safe to move
+        false
     }
 
     /// Move a function from one module to another
