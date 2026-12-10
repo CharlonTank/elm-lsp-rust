@@ -4,11 +4,43 @@
 //! finding variant usages across the workspace.
 
 use std::collections::HashMap;
+use std::path::Path;
 use tower_lsp::lsp_types::*;
 
 use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
 
 impl Workspace {
+    /// What the module in the file at `path` declares already as a
+    /// constructor called `name`, other than the variant `except`: a variant
+    /// of one of its custom types, or an alias of a record, whose name is the
+    /// record's constructor. A module cannot declare two constructors of one
+    /// name.
+    pub fn constructor_declared(
+        &self,
+        path: &Path,
+        name: &str,
+        except: Option<&str>,
+    ) -> Option<String> {
+        if except == Some(name) {
+            return None;
+        }
+        let module = self.find_module_by_path(path)?;
+        module.symbols.iter().find_map(|symbol| match symbol.kind {
+            SymbolKind::ENUM => symbol
+                .variants
+                .iter()
+                .any(|variant| variant.name == name)
+                .then(|| format!("the variant {} of {}", name, symbol.name)),
+            SymbolKind::STRUCT
+                if symbol.name == name
+                    && symbol.signature.as_deref().is_some_and(writes_record) =>
+            {
+                Some(format!("the record alias {}", name))
+            }
+            _ => None,
+        })
+    }
+
     /// Remove a variant from a custom type
     pub fn remove_variant(
         &self,
@@ -760,6 +792,12 @@ impl Workspace {
                 new_variant_name, type_name
             ));
         }
+        if let Some(declared) = self.constructor_declared(&path, new_variant_name, None) {
+            return super::PrepareAddVariantResult::error(&format!(
+                "Cannot add the variant '{}': the module declares {} already, and a module cannot declare two constructors of one name",
+                new_variant_name, declared
+            ));
+        }
 
         // Find all case expressions that match on this type by looking for pattern matches
         // on any of the existing variants
@@ -1243,9 +1281,41 @@ impl Workspace {
     }
 }
 
+/// Whether the declaration of a type alias, `type alias Note = { text : String }`,
+/// stands for a record that is not extensible, whose name is its constructor
+fn writes_record(declaration: &str) -> bool {
+    // Past a documentation comment, which may hold a `=` of its own
+    let head = declaration.find("type alias").unwrap_or(0);
+    let Some((_, body)) = declaration[head..].split_once('=') else {
+        return false;
+    };
+    let Some(inner) = body.trim_start().strip_prefix('{') else {
+        return false;
+    };
+    let inner = inner.trim_start();
+    let name_end = inner
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(inner.len());
+    !inner[name_end..].trim_start().starts_with('|')
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Workspace;
+    use super::{writes_record, Workspace};
+
+    #[test]
+    fn test_only_an_alias_of_a_record_that_is_not_extensible_writes_one() {
+        assert!(writes_record("type alias Note =\n    { text : String }"));
+        assert!(writes_record("type alias Empty = {}"));
+        assert!(writes_record(
+            "{-| A pause = a stop\n-}\ntype alias Pause =\n    { since : Int }"
+        ));
+        assert!(!writes_record(
+            "type alias Named a =\n    { a | name : String }"
+        ));
+        assert!(!writes_record("type alias Count =\n    Int"));
+        assert!(!writes_record("{-| = { -}\ntype alias Count = Int"));
+    }
 
     #[test]
     fn test_argument_count_counts_the_values_of_a_variant() {
