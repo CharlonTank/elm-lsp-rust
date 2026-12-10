@@ -19,6 +19,15 @@ Activate automatically when the user works with Elm code and needs to:
 
 The names below are the tools' own names. Your harness adds a prefix of its own, for example `mcp__plugin_elm-lsp-rust_elr__elm_definition` for the Claude Code plugin or `mcp__elm-lsp__elm_definition` for a server registered as `elm-lsp`.
 
+Over MCP the server lists seven tools:
+
+- `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant` and `elm_remove_field` find the declaration by its name. Call them first, without reading the file: `{ "file_path": "/path/to/Types.elm", "old_name": "email", "newName": "mail" }`. Pass `type_name` for a field that several type aliases of the file declare, `kind` for a name that is both a function and a field, and `line` with `character` for a local name or a use.
+- `elm_query` runs each read-only tool below as an action: `{ "action": "references", "params": { "file_path": "/path/to/File.elm", "line": 28, "character": 5 } }`.
+- `elm_edit` runs `format`, `apply_code_action`, `rename_file`, `move_file` and `generate_erd` the same way.
+- The action `help`, with `{ "action": "references" }` in its params, gives an action's arguments.
+
+Every tool of this page also stays callable by its own name.
+
 If your harness has no MCP client, run the same tools from a shell. Each argument becomes a flag, and `tools` lists them all:
 
 ```bash

@@ -27,11 +27,12 @@ const asRoot = process.getuid?.() === 0 && "permissions do not hold root back";
 test("tools lists every tool, and --json describes their arguments", async () => {
   const listing = await cli(["tools"]);
   assert.equal(listing.code, 0);
-  assert.equal(listing.stdout.trim().split("\n").length, 22);
+  assert.equal(listing.stdout.trim().split("\n").length, 23);
+  assert.match(listing.stdout, /^elm_rename\s+Rename a function, type, variant or record field across the project/m);
   assert.match(listing.stdout, /^elm_references\s+Find all references to a symbol across the project$/m);
 
   const described = JSON.parse((await cli(["tools", "--json"])).stdout);
-  assert.equal(described.length, 22);
+  assert.equal(described.length, 23);
   assert.deepEqual(
     described.find((tool) => tool.name === "elm_symbols"),
     {

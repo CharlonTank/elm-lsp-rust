@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod disjoint_set;
 pub mod document;
 pub mod inference;
+pub mod locate;
 pub mod module_header;
 pub mod parser;
 pub mod pattern_scope;

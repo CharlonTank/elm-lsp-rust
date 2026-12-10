@@ -143,6 +143,58 @@ function assertExpectedName(kind, expected, found, line, reason) {
   }
 }
 
+// The `line` and `character` fields of a tool that can also find the declaration by its name
+function optionalPosition(subject) {
+  return {
+    line: wholeNumber(`0-indexed line of the ${subject}; leave out to find its declaration by name`).optional(),
+    character: wholeNumber("0-indexed, in UTF-8 bytes").optional(),
+  };
+}
+
+// A letter, a digit or an underscore, which a name is made of
+const IN_A_NAME = /[\p{L}\p{N}_]/u;
+
+// Where `name` starts on a line of a file, in UTF-8 bytes: the first place that holds it as a whole name
+function columnOf(content, line, name) {
+  const text = content.split("\n")[line] ?? "";
+  for (let at = text.indexOf(name); at !== -1; at = text.indexOf(name, at + 1)) {
+    const before = text[at - 1] ?? "";
+    const after = text[at + name.length] ?? "";
+    if (!IN_A_NAME.test(before) && !IN_A_NAME.test(after)) return Buffer.byteLength(text.slice(0, at), "utf-8");
+  }
+  throw new ToolError(`'${name}' is not written on line ${line} (0-indexed). Pass its character, or leave line out to find its declaration`);
+}
+
+// The declaration of `name` in an open file, of one of `kinds`, and within the type `typeName` when one is given
+async function declarationOf({ client, uri, absPath }, name, kinds, typeName) {
+  const result = await client.executeCommand("elm.locate", [uri, name, kinds, typeName ?? null]);
+  if (!result?.declarations) throw new ToolError(result?.error ?? `Cannot read the declarations of ${absPath}`);
+  const found = result.declarations;
+  if (found.length === 1) return found[0];
+  const within = typeName ? ` in ${typeName}` : "";
+  if (found.length === 0) {
+    throw new ToolError(
+      `${absPath} declares no ${kinds.join(" or ")} '${name}'${within}. ` +
+        "For a name declared elsewhere, pass the file that declares it. For a local name or a use, pass its line and character"
+    );
+  }
+  const each = found.map((d) => `line ${d.line}, character ${d.character}: ${d.kind}${d.type ? ` of ${d.type}` : ""}`);
+  const owners = new Set(found.map((d) => d.type).filter(Boolean));
+  const hint = owners.size > 1 ? "Pass type_name" : new Set(found.map((d) => d.kind)).size > 1 ? "Pass kind" : "Pass line and character";
+  throw new ToolError(`${absPath} declares '${name}'${within} ${found.length} times (0-indexed): ${each.join("; ")}. ${hint}`);
+}
+
+// The position that a tool works at: the line and character given; a line alone, at the first place
+// on it where `name` is written; neither, at the declaration of `name` in the file
+async function placed(context, { line, character }, name, kinds, typeName) {
+  if (line === undefined) {
+    if (!name) throw new ToolError("Pass the line and character, or the name to find its declaration");
+    const found = await declarationOf(context, name, kinds, typeName);
+    return { line: found.line, character: found.character };
+  }
+  return { line, character: character ?? columnOf(context.content, line, name ?? "") };
+}
+
 // A new name is written into every file that uses the old one, so what is no name stops here.
 // The compiler takes a first letter of the right case, then letters of any script, the digits 0
 // to 9 and underscores. It keeps fourteen words for itself, and none of them names anything.
@@ -220,13 +272,15 @@ function renameTool({ kind, command, description, fileDescription }) {
     description,
     input: {
       file_path: elmFile(fileDescription),
-      ...position(`${kind} name`),
+      ...optionalPosition(`${kind} name`),
       old_name: z.string().describe(`Expected current ${kind} name (must match what's at the position)`),
       newName: z.string().describe(`The new name for the ${kind}`),
     },
     async run({ file_path, line, character, old_name, newName }) {
       assertName(kind, newName, kind === "function" ? "lower" : "upper");
-      const { client, uri, workspaceRoot } = await openElmFile(file_path);
+      const context = await openElmFile(file_path);
+      const { client, uri, workspaceRoot } = context;
+      ({ line, character } = await placed(context, { line, character }, old_name, [kind]));
 
       const result = await client.executeCommand(command, [uri, line, character, newName]);
       assertExpectedName(kind, old_name, result?.oldName, line, result?.error);
@@ -348,7 +402,7 @@ const turns = new Map();
  * A harness may send calls together, and an HTTP server has several clients.
  */
 export function runInTurn(tool, args) {
-  const root = projectOf(args);
+  const root = projectOf(tool.argumentsOf ? tool.argumentsOf(args) : args);
   if (root === null) return tool.run(args);
 
   const call = (turns.get(root) ?? Promise.resolve()).then(() => tool.run(args));
@@ -362,6 +416,12 @@ export function runInTurn(tool, args) {
   });
   return call;
 }
+
+// The kinds of names that elm_rename renames, each with a tool of its own
+const RENAMED_KINDS = ["function", "type", "variant", "field"];
+
+// A tool by its name
+const toolNamed = (name) => tools.find((tool) => tool.name === name);
 
 export const tools = [
   {
@@ -578,6 +638,41 @@ export const tools = [
     fileDescription: "Path to the Elm file containing the type definition",
   }),
 
+  {
+    name: "elm_rename",
+    title: "Rename",
+    readOnly: false,
+    description:
+      "Rename a function, type, variant or record field across the project, or a local name within the declaration that binds it. " +
+      "Finds the declaration of old_name in the file; pass kind or type_name where the file declares the name more than once, or line and character for a local name or a use",
+    input: {
+      file_path: elmFile("The Elm file that declares the name, or uses it at line"),
+      old_name: z.string(),
+      newName: z.string(),
+      kind: z.enum(RENAMED_KINDS).optional(),
+      type_name: z.string().optional().describe("For a field: its type alias"),
+      ...optionalPosition("name"),
+    },
+    async run(args) {
+      const { file_path, old_name, newName, type_name } = args;
+      let { kind, line, character } = args;
+      if (kind === undefined || line === undefined) {
+        const context = await openElmFile(file_path);
+        const upper = /^\p{Lu}/u.test(old_name);
+        if (line === undefined) {
+          const kinds = kind ? [kind] : type_name ? [upper ? "variant" : "field"] : upper ? ["type", "variant"] : ["function", "field"];
+          ({ line, character, kind } = await declarationOf(context, old_name, kinds, type_name));
+        } else {
+          // What the server sees there; a name it knows as none of them is a local name or the use of one
+          character ??= columnOf(context.content, line, old_name);
+          const seen = await context.client.executeCommand("elm.symbolKind", [context.uri, line, character]);
+          kind = RENAMED_KINDS.includes(seen?.kind) ? seen.kind : upper ? "type" : "function";
+        }
+      }
+      return toolNamed(`elm_rename_${kind}`).run({ file_path, line, character, old_name, newName, type_name });
+    },
+  },
+
   renameTool({
     kind: "function",
     command: "elm.renameFunction",
@@ -598,14 +693,16 @@ export const tools = [
       "Fails if position is not on a field, if the record has a field of the new name, or if a pattern's variable would take a name already in use where it is bound.",
     input: {
       file_path: elmFile(),
-      line: wholeNumber("Line number of the field (0-indexed)"),
-      character: column("Character position within the field name"),
+      ...optionalPosition("field name"),
       old_name: z.string().describe("Expected current field name (must match what's at the position)"),
       newName: z.string().describe("The new name for the field"),
+      type_name: z.string().optional().describe("The type alias that declares the field, where the file declares the name in several"),
     },
-    async run({ file_path, line, character, old_name, newName }) {
+    async run({ file_path, line, character, old_name, newName, type_name }) {
       assertName("field", newName, "lower");
-      const { client, uri, workspaceRoot } = await openElmFile(file_path);
+      const context = await openElmFile(file_path);
+      const { client, uri, workspaceRoot } = context;
+      ({ line, character } = await placed(context, { line, character }, old_name, ["field"], type_name));
 
       // prepareRename reports what sits at the position without changing anything
       const prepared = await client.prepareRename(uri, line, character);
@@ -634,6 +731,7 @@ export const tools = [
     name: "elm_move_function",
     title: "Move function",
     readOnly: false,
+    brief: "Move a top-level function to another module with the imports it relies on, and update every import and qualified use of it. Check the project with elm_query diagnostics afterwards",
     description:
       "Move a function from one module to another. Its uses in the other modules follow it: an import that lists it, as in " +
       "`import Utils exposing (greet)`, exposes it from the new module instead, a use by a qualified name, `Utils.greet` or `U.greet`, " +
@@ -645,11 +743,11 @@ export const tools = [
       "The move also reports success where a name in the function and one in the target shadow each other, which the compiler refuses, " +
       "as moving `f` into a module with `x f = f 0` does. Run elm_diagnostics on the project's entry module afterwards",
     input: {
-      file_path: elmFile("Path to the source file containing the function"),
-      line: wholeNumber("A line of the function, from its type signature to the end of its body (0-indexed)"),
-      character: wholeNumber("Character position on that line (0-indexed). Not needed: the function is found by its line").optional(),
-      function_name: z.string().describe("Expected function name (must match the function on that line)"),
-      target_module: z.string().describe('Path to the target module file (e.g., "src/Utils/Helpers.elm")'),
+      file_path: elmFile("The Elm file that declares the function"),
+      line: wholeNumber("0-indexed line of the function, from its signature to the end of its body; leave out to find it by name").optional(),
+      character: wholeNumber("Not needed").optional(),
+      function_name: z.string().describe("The function"),
+      target_module: z.string().describe("The Elm file to move it into"),
     },
     async run({ file_path, line, function_name, target_module }) {
       // Spelled as the disk spells it before anything is asked of it, as file_path is
@@ -660,7 +758,9 @@ export const tools = [
         throw new ToolError(`Target module does not exist: ${target_module}`);
       }
 
-      const { client, uri, absPath, content } = await openElmFile(file_path);
+      const context = await openElmFile(file_path);
+      const { client, uri, absPath, content } = context;
+      line ??= (await declarationOf(context, function_name, ["function"])).line;
       const symbols = (await client.getSymbols(uri)) ?? [];
       // In lines that the parser could not read, the symbols lack a function, or give its lines to another
       // one. A bracket that is left open can leave a whole file without a symbol.
@@ -736,14 +836,16 @@ export const tools = [
       "Check if a variant can be removed from a custom type. Returns variant info, usage count, and other variants for reference. Constructor usages will be replaced with Debug.todo.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
-      ...position("variant name"),
+      ...optionalPosition("variant name"),
       variant_name: z
         .string()
         .optional()
         .describe("Expected variant name (if provided, validates it matches what's at the position)"),
     },
     async run({ file_path, line, character, variant_name }) {
-      const { client, uri } = await openElmFile(file_path);
+      const context = await openElmFile(file_path);
+      const { client, uri } = context;
+      ({ line, character } = await placed(context, { line, character }, variant_name, ["variant"]));
 
       const result = await client.executeCommand("elm.prepareRemoveVariant", [uri, line, character]);
       if (!result || !result.success) {
@@ -802,15 +904,18 @@ export const tools = [
     name: "elm_remove_variant",
     title: "Remove variant",
     readOnly: false,
+    brief: "Remove a variant from a custom type: its branches go, and its other uses become Debug.todo",
     description:
       "Remove a variant from a custom type. Constructor usages are replaced with Debug.todo, pattern matches are removed.",
     input: {
-      file_path: elmFile("Path to the Elm file containing the type definition"),
-      ...position("variant name"),
-      variant_name: z.string().describe("Expected variant name (must match what's at the position)"),
+      file_path: elmFile("The Elm file that declares the type"),
+      ...optionalPosition("variant name"),
+      variant_name: z.string().describe("The variant"),
     },
     async run({ file_path, line, character, variant_name }) {
-      const { client, uri, workspaceRoot } = await openElmFile(file_path);
+      const context = await openElmFile(file_path);
+      const { client, uri, workspaceRoot } = context;
+      ({ line, character } = await placed(context, { line, character }, variant_name, ["variant"]));
 
       const result = await client.executeCommand("elm.removeVariant", [uri, line, character]);
       assertExpectedName("variant", variant_name, result?.variantName, line, result?.error);
@@ -946,14 +1051,17 @@ export const tools = [
       "Field accesses and the uses of a record pattern's variable will be replaced with Debug.todo, record patterns will have the field removed or become _ if it's the only field.",
     input: {
       file_path: elmFile("Path to the Elm file containing the type definition"),
-      ...position("field name"),
+      ...optionalPosition("field name"),
       field_name: z
         .string()
         .optional()
         .describe("Expected field name (if provided, validates it matches what's at the position)"),
+      type_name: z.string().optional().describe("The type alias that declares the field, where the file declares the name in several"),
     },
-    async run({ file_path, line, character, field_name }) {
-      const { client, uri } = await openElmFile(file_path);
+    async run({ file_path, line, character, field_name, type_name }) {
+      const context = await openElmFile(file_path);
+      const { client, uri } = context;
+      ({ line, character } = await placed(context, { line, character }, field_name, ["field"], type_name));
 
       const result = await client.executeCommand("elm.prepareRemoveField", [uri, line, character]);
       if (!result || !result.success) {
@@ -990,18 +1098,22 @@ export const tools = [
     name: "elm_remove_field",
     title: "Remove field",
     readOnly: false,
+    brief: "Remove a field of a record type alias from the alias and from every record, pattern and update of it",
     description:
       "Remove a field from a type alias. Field accesses and the uses of a record pattern's variable are replaced with Debug.todo, " +
       "record patterns have the field removed (or become _ if it's the only field), and record literals/updates have the field removed. " +
       "A call of the alias's record constructor loses the field's argument, and the constructor given as a value, as in `Decode.map2 Sketch`, becomes a function that takes that argument and leaves it, `(\\_ -> Sketch)`. " +
       "Names the extensible records `{ a | ... }` with the field that it left as they were, as their function is given records of its alias and of another type.",
     input: {
-      file_path: elmFile("Path to the Elm file containing the type definition"),
-      ...position("field name"),
-      field_name: z.string().describe("Expected field name (must match what's at the position)"),
+      file_path: elmFile("The Elm file that declares the type"),
+      ...optionalPosition("field name"),
+      field_name: z.string().describe("The field"),
+      type_name: z.string().optional().describe("The type alias that declares the field, where the file declares the name in several"),
     },
-    async run({ file_path, line, character, field_name }) {
-      const { client, uri, workspaceRoot } = await openElmFile(file_path);
+    async run({ file_path, line, character, field_name, type_name }) {
+      const context = await openElmFile(file_path);
+      const { client, uri, workspaceRoot } = context;
+      ({ line, character } = await placed(context, { line, character }, field_name, ["field"], type_name));
 
       const result = await client.executeCommand("elm.removeField", [uri, line, character]);
       assertExpectedName("field", field_name, result?.fieldName, line, result?.error);
@@ -1080,36 +1192,36 @@ export const tools = [
     name: "elm_add_variant",
     title: "Add variant",
     readOnly: false,
+    brief: "Add a variant to a custom type, with a branch in each case over it: Debug.todo by default, or the branches given after elm_query prepare_add_variant",
     description:
       "Add a new variant to a custom type. Adds the variant to the type definition and inserts branches in case expressions. " +
       "Use branches to provide code and imports for each case expression (indexed by prepare_add_variant output). " +
       "If branches is provided, it must have exactly the same count as casesNeedingBranch from prepare_add_variant. " +
       "Branch format: 'AddDebug' for Debug.todo, {AddCode: 'expr'} for code, {AddCodeWithImports: {imports: [...], code: 'expr'}} for code + imports.",
     input: {
-      file_path: elmFile("Path to the Elm file containing the type definition"),
-      type_name: z.string().describe("Name of the custom type (e.g., 'Color')"),
-      new_variant_name: z.string().describe("Name of the new variant to add (e.g., 'Purple')"),
+      file_path: elmFile("The Elm file that declares the type"),
+      type_name: z.string().describe("The custom type"),
+      new_variant_name: z.string().describe("The new variant"),
       variant_args: z
         .string()
         .optional()
-        .describe("Optional variant arguments (e.g., 'Int String' for 'Purple Int String')"),
+        .describe("Its arguments, as 'Int String'"),
       branches: z
         .array(
           z.union([
-            z.literal("AddDebug").describe("Insert Debug.todo for this branch"),
-            z.object({ AddCode: z.string() }).describe("Insert custom code expression"),
+            z.literal("AddDebug"),
+            z.object({ AddCode: z.string() }),
             z
               .object({
                 AddCodeWithImports: z.object({
-                  imports: z.array(z.string()).describe("Import statements (without 'import ' prefix)"),
-                  code: z.string().describe("Code expression"),
+                  imports: z.array(z.string()).describe("Without 'import '"),
+                  code: z.string(),
                 }),
-              })
-              .describe("Insert code with imports"),
+              }),
           ])
         )
         .optional()
-        .describe("Array of branch configs. Must match casesNeedingBranch count exactly."),
+        .describe('One per case that prepare_add_variant lists: "AddDebug" for Debug.todo, or the code'),
     },
     async run({ file_path, type_name, new_variant_name, variant_args, branches }) {
       // What the variant holds goes into variant_args, and a name with it in would be written as it is
@@ -1151,4 +1263,99 @@ export const tools = [
       return `Successfully: ${result.message}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s)`;
     },
   },
+];
+
+// The kind of value an argument takes: a string, a number, or JSON for the others
+export function valueKind(schema) {
+  const inner = schema instanceof z.ZodOptional ? schema.unwrap() : schema;
+  if (inner instanceof z.ZodString) return "string";
+  if (inner instanceof z.ZodNumber) return "number";
+  return "json";
+}
+
+// A tool's arguments, each with its kind, whether it is required and what it is
+export function describeParameters(tool) {
+  return Object.entries(tool.input).map(([name, schema]) => ({
+    name,
+    type: valueKind(schema),
+    required: !schema.isOptional(),
+    description: schema.description,
+  }));
+}
+
+// The tools that the MCP server lists, so that their definitions take little of a model's context.
+// The others stay callable by their names, and as actions of elm_query and elm_edit.
+export const LISTED = ["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm_edit"];
+
+// What a tool does and the arguments it takes, as an action
+function helpOf(tool) {
+  const parameters = describeParameters(tool).map(
+    ({ name, type, required, description }) => `  ${name} (${type}${required ? "" : ", optional"}): ${description}`
+  );
+  return [`${tool.name.replace(/^elm_/, "")}: ${tool.description}`, ...parameters].join("\n");
+}
+
+// A tool that runs other tools, its actions, with their arguments in params
+function dispatcher({ name, title, readOnly, brief, actions }) {
+  const byAction = new Map(actions.map((tool) => [tool.name.replace(/^elm_/, ""), tool]));
+  const names = [...byAction.keys()].join(", ");
+  const description = `${brief}. Actions: ${names}. The action help, with params {"action": "<action>"}, gives an action's params`;
+  // Another tool of that name: one that the server lists, or an action of the other dispatcher
+  const elsewhere = (action) => {
+    const tool = toolNamed(`elm_${action}`);
+    if (!tool) return "";
+    return LISTED.includes(tool.name) ? `. Call the tool ${tool.name}` : `. It is an action of ${readOnly ? "elm_edit" : "elm_query"}`;
+  };
+  return {
+    name,
+    title,
+    readOnly,
+    // The compiler of elm_diagnostics fetches the packages it does not have yet
+    openWorld: actions.some((tool) => tool.openWorld === true),
+    brief: description,
+    description,
+    input: {
+      action: z.string().describe("The action, or help"),
+      params: z.record(z.unknown()).optional().describe("The action's arguments, by name"),
+    },
+    // A call waits its turn among the calls for the project of the file in its params
+    argumentsOf: ({ params }) => params ?? {},
+    async run({ action, params = {} }) {
+      const bare = (given) => String(given).replace(/^elm_/, "");
+      if (bare(action) === "help") {
+        if (params.action === undefined) return [...byAction.values()].map(helpOf).join("\n\n");
+        const tool = byAction.get(bare(params.action)) ?? toolNamed(`elm_${bare(params.action)}`);
+        if (!tool) throw new ToolError(`Unknown action "${params.action}". Actions of ${name}: ${names}`);
+        return helpOf(tool);
+      }
+      const tool = byAction.get(bare(action));
+      if (!tool) throw new ToolError(`"${action}" is no action of ${name}${elsewhere(bare(action))}. Its actions: ${names}, help`);
+      const checked = z.object(tool.input).strict().safeParse(params);
+      if (!checked.success) {
+        const problems = checked.error.issues.map((issue) => `${issue.path.join(".") || "params"}: ${issue.message}`);
+        throw new ToolError(`Invalid params for ${bare(action)}: ${problems.join("; ")}\n\n${helpOf(tool)}`);
+      }
+      return tool.run(checked.data);
+    },
+  };
+}
+
+// The renames of each kind, which elm_rename makes
+const KIND_RENAMES = RENAMED_KINDS.map((kind) => `elm_rename_${kind}`);
+
+export const dispatchers = [
+  dispatcher({
+    name: "elm_query",
+    title: "Query",
+    readOnly: true,
+    brief: "Read an Elm project without changing it",
+    actions: tools.filter((tool) => tool.readOnly),
+  }),
+  dispatcher({
+    name: "elm_edit",
+    title: "Edit",
+    readOnly: false,
+    brief: "Change an Elm project in the ways the other tools do not",
+    actions: tools.filter((tool) => !tool.readOnly && !LISTED.includes(tool.name) && !KIND_RENAMES.includes(tool.name)),
+  }),
 ];

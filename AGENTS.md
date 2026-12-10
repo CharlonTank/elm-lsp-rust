@@ -47,6 +47,8 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 
 ## MCP Tools
 
+The server lists `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`, `elm_query` and `elm_edit` (`LISTED` in `mcp-wrapper/tools.mjs`). `elm_query` and `elm_edit` run the others as actions, and each of them stays callable by its name:
+
 `elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_format`, `elm_code_actions`, `elm_apply_code_action`, `elm_rename_function`, `elm_rename_type`, `elm_rename_variant`, `elm_rename_field`, `elm_move_function`, `elm_rename_file`, `elm_move_file`, `elm_notify_file_changed`, `elm_prepare_add_variant`, `elm_add_variant`, `elm_prepare_remove_variant`, `elm_remove_variant`, `elm_prepare_remove_field`, `elm_remove_field`, `elm_generate_erd`
 
 ## Release
