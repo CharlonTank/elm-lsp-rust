@@ -12,7 +12,7 @@ import { runChecks } from "./doctor.mjs";
 import { ToolError } from "./errors.mjs";
 import { findHarness, harnesses, installAt, renderMarkdown, renderText } from "./harnesses.mjs";
 import { serveOneCall, stopClients } from "./lsp-client.mjs";
-import { runInTurn, tools } from "./tools.mjs";
+import { describeParameters, runInTurn, tools, valueKind } from "./tools.mjs";
 import { allowProjectTools } from "./workspace.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,22 +42,6 @@ Exit status: 0 on success, 1 when the tool fails, 2 when the command line is wro
 class UsageError extends Error {}
 
 // How to read a command-line value for this field, as "string", "number" or "json".
-function valueKind(schema) {
-  const inner = schema instanceof z.ZodOptional ? schema.unwrap() : schema;
-  if (inner instanceof z.ZodString) return "string";
-  if (inner instanceof z.ZodNumber) return "number";
-  return "json";
-}
-
-function describeParameters(tool) {
-  return Object.entries(tool.input).map(([name, schema]) => ({
-    name,
-    type: valueKind(schema),
-    required: !schema.isOptional(),
-    description: schema.description,
-  }));
-}
-
 function findTool(name) {
   return tools.find((tool) => tool.name === name || tool.name === `elm_${name}`);
 }

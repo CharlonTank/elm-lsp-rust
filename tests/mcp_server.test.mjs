@@ -26,7 +26,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { PATH_ARGUMENTS, tools } from "../mcp-wrapper/tools.mjs";
+import { LISTED, PATH_ARGUMENTS, dispatchers, tools } from "../mcp-wrapper/tools.mjs";
 import {
   callTool,
   connect,
@@ -953,6 +953,114 @@ test("the entities of an ERD are the types that the imports of each module bring
   assert.doesNotMatch(erd, /legacyName/);
 });
 
+// A module that declares a field of one name in two type aliases
+const placesModule = [
+  "module Places exposing (City, Size(..), Town, size)",
+  "",
+  "",
+  "type alias City =",
+  "    { name : String",
+  "    }",
+  "",
+  "",
+  "type alias Town =",
+  "    { name : String",
+  "    }",
+  "",
+  "",
+  "type Size",
+  "    = Small",
+  "    | Large",
+  "",
+  "",
+  "size : City -> Size",
+  "size city =",
+  "    if String.length city.name > 10 then",
+  "        Large",
+  "",
+  "    else",
+  "        Small",
+  "",
+];
+
+test("the server lists a few tools, whose definitions take little context, and every other tool stays callable", async (t) => {
+  const project = copyFixture(t);
+  const client = await connect(t, { cwd: project });
+  // The definitions of the 22 tools that it listed before took 22,569 bytes
+  const listed = JSON.stringify(await client.listTools());
+  assert.ok(listed.length < 7500, `${listed.length} bytes`);
+  assert.ok(client.getInstructions().length < 800, client.getInstructions());
+  assert.match((await callTool(client, "elm_symbols", { file_path: join(project, "src/Types.elm") })).text, /Found 4 symbols/);
+});
+
+test("a refactoring finds the declaration of the name it is given", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Places.elm");
+  writeFileSync(file, placesModule.join("\n"));
+  const utils = join(project, "src/Utils.elm");
+  const client = await connect(t, { cwd: project });
+  const call = (tool, args) => callTool(client, tool, { file_path: file, ...args });
+  const text = () => readFileSync(file, "utf-8");
+
+  const assist = await callTool(client, "elm_rename", { file_path: utils, old_name: "helper", newName: "assist" });
+  assert.equal(assist.isError, false, assist.text);
+  assert.match(readFileSync(utils, "utf-8"), /\+\+ assist user\.name[^]*\nassist : String -> String\nassist name =\n/);
+
+  const twice = await call("elm_rename", { old_name: "name", newName: "title" });
+  assert.equal(twice.isError, true);
+  assert.match(twice.text, /declares 'name' 2 times \(0-indexed\): line 4, character 6: field of City; line 9, character 6: field of Town\. Pass type_name$/);
+  const title = await call("elm_rename", { old_name: "name", newName: "title", type_name: "Town" });
+  assert.equal(title.isError, false, title.text);
+  assert.match(text(), /type alias City =\n    \{ name : String\n[^]*type alias Town =\n    \{ title : String\n/);
+
+  const tiny = await call("elm_rename", { old_name: "Small", newName: "Tiny" });
+  assert.equal(tiny.isError, false, tiny.text);
+  assert.match(text(), /    = Tiny\n[^]*    else\n        Tiny\n/);
+
+  // A local name, by its line alone
+  const place = await call("elm_rename", { old_name: "city", newName: "place", line: 19 });
+  assert.match(place.text, /^Renamed local name "city" to "place"/);
+  assert.match(text(), /\nsize place =\n    if String\.length place\.name > 10 then\n/);
+
+  const nothing = await call("elm_rename", { old_name: "nothing", newName: "something" });
+  assert.match(nothing.text, /declares no function or field 'nothing'\. /);
+
+  const large = await call("elm_remove_variant", { variant_name: "Large" });
+  assert.equal(large.isError, false, large.text);
+  assert.match(text(), /\n    = Tiny\n\n\n[^]*\(Debug\.todo "FIXME: Variant Removal: Large"\)/);
+  assert.deepEqual(await call("elm_query", { action: "diagnostics", params: { file_path: file } }), { text: "No errors or warnings", isError: false });
+});
+
+test("elm_query and elm_edit run the other tools as their actions", async (t) => {
+  const project = copyFixture(t);
+  const utils = join(project, "src/Utils.elm");
+  const client = await connect(t, { cwd: project });
+  const query = (action, params) => callTool(client, "elm_query", { action, params });
+
+  assert.match((await query("definition", { file_path: utils, line: 12, character: 17 })).text, /\/src\/Utils\.elm:17:0$/);
+  const help = await query("help", { action: "references" });
+  assert.match(help.text, /^references: /);
+  assert.match(help.text, /\n  character \(number\): /);
+
+  const refused = [
+    ["format", { file_path: utils }, /^"format" is no action of elm_query\. It is an action of elm_edit\. Its actions: /],
+    ["rename", {}, /^"rename" is no action of elm_query\. Call the tool elm_rename\. /],
+    ["references", { file_path: utils, line: 12 }, /^Invalid params for references: character: Required\n\nreferences: /],
+    ["symbols", { file: utils }, /^Invalid params for symbols: .*Unrecognized key/],
+  ];
+  for (const [action, params, reason] of refused) {
+    const result = await query(action, params);
+    assert.equal(result.isError, true, action);
+    assert.match(result.text, reason, action);
+  }
+
+  const messy = join(project, "src/Messy.elm");
+  writeFileSync(messy, "module Messy exposing (x)\nx = 1\n");
+  const formatted = await callTool(client, "elm_edit", { action: "format", params: { file_path: messy } });
+  assert.equal(formatted.isError, false, formatted.text);
+  assert.equal(readFileSync(messy, "utf-8"), "module Messy exposing (x)\n\n\nx =\n    1\n");
+});
+
 // The code actions at a place of a file, and the result of applying one
 async function codeActions(client, file, line, character) {
   const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });
@@ -1209,9 +1317,9 @@ test("a position past the end of a line with non-ASCII text gets an answer", asy
 
 test("the server tells the client how to address files", async (t) => {
   const client = await connect(t, { cwd: tempDir(t) });
-  assert.match(client.getInstructions(), /absolute file paths/);
-  assert.match(client.getInstructions(), /0-indexed/);
-  assert.match(client.getInstructions(), /columns in results count UTF-8 bytes, and a column you count yourself has to count them too/);
+  assert.match(client.getInstructions(), /Pass absolute paths/);
+  assert.match(client.getInstructions(), /Lines and characters in arguments count from 0, columns in UTF-8 bytes; lines in results count from 1/);
+  assert.match(client.getInstructions(), /Compiler messages count lines and columns from 1, by characters/);
 });
 
 test("an option the server does not know stops it with the usage text", async () => {
@@ -3543,15 +3651,17 @@ test("--elm-projects-only with --http says why no server started", async (t) => 
 test("--elm-projects-only serves a project and a monorepo that holds one", async (t) => {
   const project = copyFixture(t);
   const inProject = await connect(t, { args: ["--elm-projects-only"], cwd: project });
-  assert.equal((await inProject.listTools()).tools.length, 22);
+  assert.equal((await inProject.listTools()).tools.length, LISTED.length);
 
   // elm.json one level down, as in repo/client/elm.json
   const monorepo = dirname(copyFixture(t, "client"));
   const inMonorepo = await connect(t, { args: ["--elm-projects-only"], cwd: monorepo });
-  assert.equal((await inMonorepo.listTools()).tools.length, 22);
+  assert.equal((await inMonorepo.listTools()).tools.length, LISTED.length);
 });
 
-const READ_ONLY_TOOLS = [
+// The tools that never write: the one that the server lists, and those that it runs as its actions
+const READ_ONLY_TOOLS = ["elm_query"];
+const READ_ONLY_ACTIONS = [
   "elm_code_actions",
   "elm_definition",
   "elm_diagnostics",
@@ -3568,17 +3678,25 @@ test("every tool names the file whose project its call belongs to", () => {
   for (const tool of tools) {
     assert.ok(PATH_ARGUMENTS.some((name) => name in tool.input), `${tool.name} takes none of ${PATH_ARGUMENTS.join(", ")}`);
   }
+  // A tool that runs others finds it in the arguments of the one it runs
+  for (const tool of dispatchers) {
+    assert.deepEqual(tool.argumentsOf({ action: "symbols", params: { file_path: "/p/src/A.elm" } }), { file_path: "/p/src/A.elm" }, tool.name);
+  }
+  assert.deepEqual(
+    tools.filter((tool) => tool.readOnly).map((tool) => tool.name).sort(),
+    READ_ONLY_ACTIONS
+  );
 });
 
 test("every tool tells the harness whether it writes", async (t) => {
   const client = await connect(t, { cwd: copyFixture(t) });
   const { tools } = await client.listTools();
 
-  assert.equal(tools.length, 22);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), [...LISTED].sort());
   for (const tool of tools) {
     assert.ok(tool.title, `${tool.name} has a title`);
-    // Only the compiler reaches the network, to fetch packages it does not have yet
-    assert.equal(tool.annotations.openWorldHint, tool.name === "elm_diagnostics", `${tool.name} and the network`);
+    // Only the compiler reaches the network, to fetch packages it does not have yet, and elm_query runs it
+    assert.equal(tool.annotations.openWorldHint, tool.name === "elm_query", `${tool.name} and the network`);
     assert.equal(
       tool.annotations.destructiveHint,
       !tool.annotations.readOnlyHint,

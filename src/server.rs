@@ -30,6 +30,8 @@ const CMD_ADD_VARIANT: &str = "elm.addVariant";
 const CMD_SYNC_WITH_DISK: &str = "elm.syncWithDisk";
 const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 const CMD_USED_IMPORTS: &str = "elm.usedImports";
+const CMD_LOCATE: &str = "elm.locate";
+const CMD_SYMBOL_KIND: &str = "elm.symbolKind";
 
 pub struct ElmLanguageServer {
     client: Client,
@@ -781,6 +783,8 @@ impl LanguageServer for ElmLanguageServer {
                         CMD_SYNC_WITH_DISK.to_string(),
                         CMD_UNREAD_RANGES.to_string(),
                         CMD_USED_IMPORTS.to_string(),
+                        CMD_LOCATE.to_string(),
+                        CMD_SYMBOL_KIND.to_string(),
                     ],
                     ..Default::default()
                 }),
@@ -2954,6 +2958,61 @@ impl LanguageServer for ElmLanguageServer {
                     Some(tree) => {
                         serde_json::json!({ "ranges": self.parser.unread_ranges(&tree) })
                     }
+                    None => serde_json::json!({ "error": format!("{} is not open", uri) }),
+                }))
+            }
+            CMD_LOCATE => {
+                // Expected arguments: [file_uri, name, kinds, type_name], of an open
+                // file. The reply has "declarations", those of `name` among
+                // `kinds` (all kinds when empty), within the type `type_name`
+                // when it is not null.
+                let argument =
+                    |index: usize| params.arguments.get(index).cloned().unwrap_or_default();
+                let read = |error: serde_json::Error| {
+                    tower_lsp::jsonrpc::Error::invalid_params(error.to_string())
+                };
+                let uri = Url::parse(&serde_json::from_value::<String>(argument(0)).map_err(read)?)
+                    .map_err(|e| {
+                        tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
+                    })?;
+                let name: String = serde_json::from_value(argument(1)).map_err(read)?;
+                let kinds: Vec<String> = serde_json::from_value::<Option<Vec<String>>>(argument(2))
+                    .map_err(read)?
+                    .unwrap_or_default();
+                let type_name: Option<String> =
+                    serde_json::from_value(argument(3)).map_err(read)?;
+
+                Ok(Some(match self.documents.get(&uri) {
+                    Some(doc) => match self.parser.parse(&doc.text) {
+                        Some(tree) => serde_json::json!({
+                            "declarations": crate::locate::declarations(&tree, &doc.text, &name, &kinds, type_name.as_deref())
+                        }),
+                        None => serde_json::json!({ "error": format!("Cannot parse {}", uri) }),
+                    },
+                    None => serde_json::json!({ "error": format!("{} is not open", uri) }),
+                }))
+            }
+            CMD_SYMBOL_KIND => {
+                // Expected arguments: [file_uri, line, character], of an open file.
+                // The reply has "kind": variant, field, type, function or unknown.
+                let argument =
+                    |index: usize| params.arguments.get(index).cloned().unwrap_or_default();
+                let read = |error: serde_json::Error| {
+                    tower_lsp::jsonrpc::Error::invalid_params(error.to_string())
+                };
+                let uri = Url::parse(&serde_json::from_value::<String>(argument(0)).map_err(read)?)
+                    .map_err(|e| {
+                        tower_lsp::jsonrpc::Error::invalid_params(format!("Invalid URI: {}", e))
+                    })?;
+                let position = Position {
+                    line: serde_json::from_value(argument(1)).map_err(read)?,
+                    character: serde_json::from_value(argument(2)).map_err(read)?,
+                };
+                let text = self.documents.get(&uri).map(|doc| doc.text.clone());
+                Ok(Some(match text {
+                    Some(text) => serde_json::json!({
+                        "kind": self.get_symbol_kind_at_position(&uri, position, &text)
+                    }),
                     None => serde_json::json!({ "error": format!("{} is not open", uri) }),
                 }))
             }

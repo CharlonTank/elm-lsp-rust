@@ -91,12 +91,12 @@ Append these to the arguments of `mcp-wrapper/index.mjs` in your harness's confi
 
 | Option | Effect |
 |--------|--------|
-| `--read-only` | Offers only the nine tools that never edit a source file |
+| `--read-only` | Offers only `elm_query`, whose nine actions never edit a source file |
 | `--project-tools` | Takes the compiler and `elm-format` from a project's `node_modules/.bin` when they are there. Only for projects you trust |
 | `--elm-projects-only` | Exits at once unless the working directory, or a direct child of it, holds an `elm.json`. The harness then lists the server as not connected |
 | `--http`, `--host`, `--port` | Serves over HTTP instead of stdio, see [Shared MCP server](#shared-mcp-server-manual-http). `--host` and `--port` need `--http` |
 
-Every tool carries MCP annotations. Nine are marked read-only: `elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_code_actions`, `elm_notify_file_changed` and the three `elm_prepare_*` previews. The rest are marked as writing to disk, so a harness that reads annotations asks before it runs them. Read-only means that a tool edits no source file. `elm_diagnostics` still runs the compiler, which writes its cache to `elm-stuff/` and downloads packages it does not have yet.
+Every tool carries MCP annotations. `elm_query` is marked read-only, and so are the nine tools it runs: `elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_code_actions`, `elm_notify_file_changed` and the three `elm_prepare_*` previews. The rest are marked as writing to disk, so a harness that reads annotations asks before it runs them. Read-only means that a tool edits no source file. `elm_diagnostics` still runs the compiler, which writes its cache to `elm-stuff/` and downloads packages it does not have yet.
 
 Diagnostics build a Lamdera project with `lamdera` and any other project with `elm`. The compiler and `elm-format` are found on `PATH`. With `--project-tools`, a copy in the project's `node_modules/.bin` wins, so a project gets the versions it pins. That also lets a repository choose the program these tools run, and a harness may call `elm_diagnostics` without asking first. Turn it on only for code you trust.
 
@@ -163,7 +163,23 @@ type Route = HomeRoute | AboutRoute | NewRoute
 - Replaces field access with `Debug.todo`
 - Takes the field's argument out of the record constructor's calls, `Sketch id size`, and makes the constructor given as a value, as in `Decode.map2 Sketch`, a function that leaves that argument: `(\_ -> Sketch)`
 
-## MCP tools (22 total)
+## MCP tools
+
+The server lists seven tools, whose definitions take about 7 KB of a model's context, against 23 KB for the 22 tools it listed up to 0.3.68:
+
+| Tool | Description |
+|------|-------------|
+| `elm_rename` | Rename a function, type, variant or record field across the project, or a local name |
+| `elm_move_function` | Move a top-level function to another module |
+| `elm_add_variant` | Add a variant to a custom type, with a branch in each case over it |
+| `elm_remove_variant` | Remove a variant, its branches and its uses |
+| `elm_remove_field` | Remove a field of a record type alias |
+| `elm_query` | Run a read-only tool below as an action: `{ "action": "references", "params": { ... } }` |
+| `elm_edit` | Run `elm_format`, `elm_apply_code_action`, `elm_rename_file`, `elm_move_file` or `elm_generate_erd` as an action |
+
+The refactoring tools find the declaration by its name in the file they are given, so an agent can call them without reading the file first. `line` and `character` stay optional: they pick a local name or a use, and `type_name` or `kind` tell apart a name that the file declares more than once, such as a field of two type aliases. The action `help`, with `{ "action": "<action>" }` in its params, gives an action's description and arguments.
+
+Each tool of the table below can still be called by its name, as over MCP before, and from the command line:
 
 | Tool | Description |
 |------|-------------|

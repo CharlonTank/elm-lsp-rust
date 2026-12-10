@@ -12,9 +12,10 @@ import { randomUUID } from "crypto";
 import { createServer as createHttpServer } from "http";
 import { join } from "path";
 import { existsSync, readdirSync, statSync } from "fs";
-import { RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
-import { runInTurn, tools } from "./tools.mjs";
-import { allowProjectTools } from "./workspace.mjs";
+import { z } from "zod";
+import { RUST_LSP_PATH, ensureClient, stopClients } from "./lsp-client.mjs";
+import { LISTED, dispatchers, runInTurn, tools } from "./tools.mjs";
+import { allowProjectTools, asSpelledOnDisk, findWorkspaceRoot } from "./workspace.mjs";
 
 const USAGE = `Usage: node index.mjs [options]
 
@@ -78,15 +79,13 @@ function parseArguments(argv, env) {
 
 // Sent to the client when it connects. Harnesses show it to the model.
 const INSTRUCTIONS =
-  "Code intelligence and refactoring for Elm projects. " +
-  "Pass absolute file paths, because a relative path resolves against the directory this server was started in, " +
-  "and that differs between harnesses. " +
-  "The one exception is target_path of elm_move_file, which starts at the project root when it is relative. " +
-  "Lines and characters in arguments are 0-indexed. Locations in results have 1-indexed lines. " +
-  "Refactoring tools write their edits to disk, so read a file again before you edit it further. " +
-  "On a line with non-ASCII text before the symbol, columns in results count UTF-8 bytes, and a column you count yourself has to count them too. " +
-  "Pass such a column to a tool as the result gave it. " +
-  "elm_diagnostics prints the compiler's own line and column, which count from 1 and by characters.";
+  "Refactoring and code intelligence for Elm projects. " +
+  "For a rename, a move of a function, or the addition or removal of a variant or a field, call its tool first: " +
+  "it finds the declaration by its name, so the file needs no reading or searching before, and one call updates every Elm file of the project. " +
+  "elm_query reads the project (definition, references, symbols, diagnostics, code actions, previews), elm_edit makes the other changes. " +
+  "Pass absolute paths. Lines and characters in arguments count from 0, columns in UTF-8 bytes; lines in results count from 1. " +
+  "Compiler messages count lines and columns from 1, by characters. " +
+  "The tools write their edits to disk: read a file again before you edit it yourself, and check the project with elm_query diagnostics.";
 
 // The tool calls that are running now. A refactoring among them has files left
 // to write, so the server does not leave before they are done.
@@ -99,21 +98,36 @@ async function callsDone() {
   }
 }
 
+// Run a tool with its checked arguments, in its project's turn, and answer with its text
+async function answer(tool, args) {
+  const call = runInTurn(tool, args);
+  runningCalls.add(call);
+  try {
+    return { content: [{ type: "text", text: await call }] };
+  } finally {
+    runningCalls.delete(call);
+  }
+}
+
 // Short name to avoid 64-char limit on tool names
 function createMcpServer({ readOnly }) {
   const server = new McpServer(
     { name: "elr", version: "0.3.0" },
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS }
   );
-  // The offered tools by name, as the SDK keeps them
-  const offered = new Map();
-  for (const tool of tools) {
+  // Every tool can be called by its name, one that writes unless the server is read-only. Only those of
+  // LISTED are listed, each with a short description: the definitions of all of them would take much
+  // of a model's context. The others are actions of elm_query and elm_edit as well.
+  const callable = new Map();
+  for (const tool of [...tools, ...dispatchers]) {
     if (readOnly && !tool.readOnly) continue;
-    const registered = server.registerTool(
+    callable.set(tool.name, { tool, inputSchema: z.object(tool.input) });
+    if (!LISTED.includes(tool.name)) continue;
+    server.registerTool(
       tool.name,
       {
         title: tool.title,
-        description: tool.description,
+        description: tool.brief ?? tool.description,
         inputSchema: tool.input,
         // Harnesses read these hints to decide which calls need the user's approval
         annotations: {
@@ -122,17 +136,8 @@ function createMcpServer({ readOnly }) {
           openWorldHint: tool.openWorld === true,
         },
       },
-      async (args) => {
-        const call = runInTurn(tool, args);
-        runningCalls.add(call);
-        try {
-          return { content: [{ type: "text", text: await call }] };
-        } finally {
-          runningCalls.delete(call);
-        }
-      }
+      (args) => answer(tool, args)
     );
-    offered.set(tool.name, registered);
   }
   // In place of the SDK's handler, which waits for its check of the arguments before it runs the
   // tool. That check takes longer for more arguments, so of two calls that arrive together the one
@@ -141,16 +146,16 @@ function createMcpServer({ readOnly }) {
   // throws is answered with the error message and isError set.
   server.server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     try {
-      const tool = offered.get(params.name);
-      if (!tool) throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`);
-      const checked = tool.inputSchema.safeParse(params.arguments);
+      const found = callable.get(params.name);
+      if (!found) throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`);
+      const checked = found.inputSchema.safeParse(params.arguments);
       if (!checked.success) {
         throw new McpError(
           ErrorCode.InvalidParams,
           `Input validation error: Invalid arguments for tool ${params.name}: ${checked.error.message}`
         );
       }
-      return await tool.handler(checked.data, extra);
+      return await answer(found.tool, checked.data);
     } catch (error) {
       return { content: [{ type: "text", text: error.message }], isError: true };
     }
@@ -158,20 +163,30 @@ function createMcpServer({ readOnly }) {
   return server;
 }
 
-// Check if current directory or any immediate subdirectory has elm.json
-// This handles monorepo layouts where elm.json is in a subdirectory (e.g. project/client/elm.json)
-function isElmProject() {
+// The current directory if it holds an elm.json, or else its first child that does, as in a
+// monorepo with project/client/elm.json. Null when none does.
+function elmProjectRoot() {
   const cwd = process.cwd();
-  if (existsSync(join(cwd, "elm.json"))) return true;
+  if (existsSync(join(cwd, "elm.json"))) return cwd;
   try {
     for (const entry of readdirSync(cwd)) {
       const sub = join(cwd, entry);
       if (statSync(sub).isDirectory() && existsSync(join(sub, "elm.json"))) {
-        return true;
+        return sub;
       }
     }
   } catch (_) {}
-  return false;
+  return null;
+}
+
+// Start the language server of the project the server was started in, if any, so that it has
+// indexed the project by the first call. The root is spelled as the tools spell it, so that they
+// find this language server.
+function warmUp() {
+  const found = elmProjectRoot();
+  if (found === null) return;
+  const root = findWorkspaceRoot(asSpelledOnDisk(join(found, "elm.json")));
+  if (root) ensureClient(root).catch(() => {});
 }
 
 function normalizeHeaderValue(value) {
@@ -369,7 +384,7 @@ async function main() {
   // Every tool finds its project from the file it is given, so the server can
   // start anywhere. The Claude Code plugin starts it in every project the user
   // opens, and passes this flag to keep the tools out of the ones without Elm.
-  if (flags.has("--elm-projects-only") && !isElmProject()) {
+  if (flags.has("--elm-projects-only") && elmProjectRoot() === null) {
     // Over stdio the harness started the server and is told nothing. A person starts the HTTP server.
     if (http) {
       console.error(
@@ -402,11 +417,13 @@ async function main() {
 
   if (http) {
     await startHttpServer({ host, port, serverOptions });
+    warmUp();
     return;
   }
 
   const server = createMcpServer(serverOptions);
   await server.connect(new StdioServerTransport());
+  warmUp();
   // A harness that is gone reads no answers. Writing one fails, and nobody is left to serve.
   process.stdout.on("error", () => callsOver().then(shutDown));
   // A harness ends a stdio server by closing its input. It may still be
