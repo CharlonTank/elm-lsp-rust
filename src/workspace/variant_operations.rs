@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 use tower_lsp::lsp_types::*;
 
-use super::{ExposingInfo, RemoveVariantResult, UsageType, VariantUsage, Workspace};
+use super::{RemoveVariantResult, UsageType, VariantUsage, Workspace};
 
 impl Workspace {
     /// Remove a variant from a custom type
     pub fn remove_variant(
         &self,
         uri: &Url,
-        _type_name: &str,
+        type_name: &str,
         variant_name: &str,
         _variant_index: usize,
         total_variants: usize,
@@ -25,11 +25,8 @@ impl Workspace {
             ));
         }
 
-        // Get the source module name for proper filtering
-        let source_module = self.get_module_name_from_uri(uri);
-
         // 2. Check for usages and separate by type
-        let usages = self.get_variant_usages(uri, variant_name, Some(&source_module));
+        let usages = self.get_variant_usages(uri, variant_name, type_name);
 
         // Constructor usages - will be replaced with Debug.todo
         let constructor_usages: Vec<_> = usages
@@ -268,302 +265,60 @@ impl Workspace {
         None
     }
 
-    /// Get usages of a variant and determine if they are blocking
-    /// source_module_name: The module where the variant is defined (e.g., "Router" for Router.RentReceipts)
+    /// The uses of the variant `variant_name` of the custom type `type_name`
+    /// that `source_uri` declares, as the index tells them by module: in its
+    /// own file, by a name qualified with its module or an alias of it, and
+    /// by a bare name where an import exposes it. Not a variant of that name
+    /// of another module, nor a use in an Evergreen migration, which is a
+    /// snapshot of the past.
     pub fn get_variant_usages(
         &self,
         source_uri: &Url,
         variant_name: &str,
-        source_module_name: Option<&str>,
+        type_name: &str,
     ) -> Vec<VariantUsage> {
-        let refs = self.find_references(variant_name, None);
-        let mut usages = Vec::new();
-
-        // Get the source module name if not provided
-        let source_module = source_module_name
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.get_module_name_from_uri(source_uri));
-
-        // Get the variant definition line to skip it
-        let source_path = source_uri.to_file_path().ok();
-        let source_content = source_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-
-        // Group references by file for efficient batch processing
-        let mut refs_by_file: HashMap<String, Vec<&super::SymbolReference>> = HashMap::new();
-        for r in &refs {
-            // Skip the definition itself
-            if r.is_definition {
+        let refs = match self.declared_module_name(source_uri) {
+            Some(module) => {
+                self.find_module_aware_references(variant_name, module, source_uri, Some(type_name))
+            }
+            None => self.find_references(variant_name, None),
+        };
+        let mut refs_by_file: HashMap<Url, Vec<Position>> = HashMap::new();
+        for r in refs {
+            if r.is_definition || r.uri.path().contains("/Evergreen/") {
                 continue;
             }
-
-            // Skip Evergreen migration files - they are historical snapshots
-            if r.uri.path().contains("/Evergreen/") {
-                continue;
-            }
-
-            // Skip the variant declaration in the type definition
-            if r.uri == *source_uri {
-                if let Some(ref content) = source_content {
-                    let lines: Vec<&str> = content.lines().collect();
-                    if let Some(line) = lines.get(r.range.start.line as usize) {
-                        let trimmed = line.trim();
-                        if (trimmed.starts_with('=') || trimmed.starts_with('|'))
-                            && trimmed.contains(variant_name)
-                        {
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            refs_by_file.entry(r.uri.to_string()).or_default().push(r);
+            refs_by_file.entry(r.uri).or_default().push(r.range.start);
         }
 
-        // Process each file once
-        for (uri_str, file_refs) in refs_by_file {
-            let uri = match Url::parse(&uri_str) {
-                Ok(u) => u,
-                Err(_) => continue,
+        let mut usages = Vec::new();
+        for (uri, positions) in refs_by_file {
+            let Some(content) = self.read_file_content(&uri) else {
+                continue;
             };
-
-            // Read content once per file
-            let content = match self.read_file_content(&uri) {
-                Some(c) => c,
-                None => continue,
+            let Some(tree) = self.parser.parse(&content) else {
+                continue;
             };
-
-            // Parse once per file
-            let tree = match self.parser.parse(&content) {
-                Some(t) => t,
-                None => continue,
-            };
-
-            let ref_module_name = self.get_module_name_from_uri(&uri);
-
-            // Get imports for this file to check if variant is imported from source module
-            let uri_path = uri.to_file_path().unwrap_or_default();
-            let file_imports = self
-                .find_module_by_path(&uri_path)
-                .map(|m| m.imports.clone())
-                .unwrap_or_default();
-
-            // Check if this file imports the variant from the source module
-            let imports_from_source = file_imports.iter().any(|import| {
-                if import.module_name == source_module {
-                    match &import.exposing {
-                        ExposingInfo::All => true,
-                        ExposingInfo::Explicit(exposed) => {
-                            // Check if variant is exposed directly or via type(..)
-                            exposed
-                                .iter()
-                                .any(|e| e == variant_name || e.contains("(..)"))
-                        }
-                    }
-                } else {
-                    false
-                }
-            });
-
-            // Check if this file has a LOCAL type definition with the same variant name
-            // This is important for shadowing: a local type shadows an imported type
-            let has_local_type_with_variant = self
-                .find_module_by_path(&uri_path)
-                .map(|m| {
-                    m.symbols.iter().any(|sym| {
-                        sym.kind == SymbolKind::ENUM
-                            && sym.variants.iter().any(|v| v.name == variant_name)
-                    })
-                })
-                .unwrap_or(false);
-
-            // Get the alias used for the source module (if any)
-            let source_module_alias = file_imports
-                .iter()
-                .find(|import| import.module_name == source_module)
-                .and_then(|import| import.alias.clone());
-
-            // Process all refs in this file with the cached tree
-            for r in file_refs {
-                let position = Position {
-                    line: r.range.start.line,
-                    character: r.range.start.character,
-                };
-
-                // Check if this reference is actually from the source module
-                let line = content.lines().nth(position.line as usize).unwrap_or("");
-                let col = position.character as usize;
-                let before_pos = if col > 0 && col <= line.len() {
-                    &line[..col]
-                } else {
-                    ""
-                };
-
-                let is_from_source_module = if uri == *source_uri {
-                    // Same file as definition - it's our variant
-                    true
-                } else if before_pos.ends_with('.') {
-                    // Qualified reference - extract the qualifier and check
-                    let qualifier = before_pos
-                        .trim_end_matches('.')
-                        .rsplit(|c: char| !c.is_alphanumeric() && c != '.')
-                        .next()
-                        .unwrap_or("");
-
-                    // Check if qualifier matches source module or its alias
-                    qualifier == source_module
-                        || qualifier == source_module.rsplit('.').next().unwrap_or(&source_module)
-                        || source_module_alias
-                            .as_ref()
-                            .map(|a| a == qualifier)
-                            .unwrap_or(false)
-                } else {
-                    // Unqualified reference - only valid if imported from source module
-                    // BUT if this file has a local type with the same variant, the local shadows the import
-                    imports_from_source && !has_local_type_with_variant
-                };
-
-                if !is_from_source_module {
-                    continue;
-                }
-
-                // Get context from cached content
+            let module_name = self.get_module_name_from_uri(&uri);
+            for position in positions {
                 let context = content
                     .lines()
-                    .nth(r.range.start.line as usize)
-                    .map(|l| l.trim().to_string())
+                    .nth(position.line as usize)
+                    .map(|line| line.trim().to_string())
                     .unwrap_or_default();
-
-                // Use helper to create usage (handles classification and skipping)
+                // The declaration of the variant is classified as one, and skipped
                 if let Some(usage) = self.create_variant_usage(
                     &tree,
                     &content,
                     position,
                     &uri,
-                    &ref_module_name,
+                    &module_name,
                     &context,
                 ) {
                     usages.push(usage);
                 }
             }
         }
-
-        // Supplemental grep-based search to catch references missed by the indexed search
-        // This is especially important for qualified references like Module.Variant
-        let existing_locations: std::collections::HashSet<(String, u32, u32)> = usages
-            .iter()
-            .map(|u| (u.uri.clone(), u.line, u.character))
-            .collect();
-
-        for (module, module_uri) in self.iter_non_evergreen_modules() {
-            let content = match std::fs::read_to_string(&module.path) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-
-            // Check if this module has a LOCAL type with the same variant name
-            let module_has_local_variant = module.symbols.iter().any(|sym| {
-                sym.kind == SymbolKind::ENUM && sym.variants.iter().any(|v| v.name == variant_name)
-            });
-
-            // For modules with local shadowing types, only search for qualified references
-            // For other modules, search for both qualified and unqualified
-            let patterns = if module_has_local_variant && module_uri != *source_uri {
-                // Only qualified references like Event.MeetOnline
-                vec![format!("{}.{}", source_module, variant_name)]
-            } else {
-                vec![
-                    variant_name.to_string(),
-                    format!("{}.{}", source_module, variant_name),
-                ]
-            };
-
-            // Parse once per file for efficiency
-            let tree = match self.parser.parse(&content) {
-                Some(t) => t,
-                None => continue,
-            };
-
-            for (line_num, line) in content.lines().enumerate() {
-                // Skip type definitions (lines starting with = or |)
-                let trimmed = line.trim();
-                if (trimmed.starts_with('=') || trimmed.starts_with('|'))
-                    && trimmed.contains(variant_name)
-                {
-                    continue;
-                }
-
-                // Skip import statements
-                if trimmed.starts_with("import ") {
-                    continue;
-                }
-
-                for pattern in &patterns {
-                    // Find all occurrences of the pattern on this line
-                    let mut search_start = 0;
-                    while let Some(rel_col) = line[search_start..].find(pattern.as_str()) {
-                        let col = search_start + rel_col;
-                        // Move past this match for next iteration, by its first
-                        // character, which can be more than one byte
-                        search_start = col + pattern.chars().next().map_or(1, char::len_utf8);
-
-                        // For qualified patterns, calculate where the variant name starts
-                        let variant_col = if pattern.contains('.') {
-                            col + pattern.rfind('.').map(|p| p + 1).unwrap_or(0)
-                        } else {
-                            col
-                        };
-
-                        // Skip if already in usages (check at variant position)
-                        let key = (module_uri.to_string(), line_num as u32, variant_col as u32);
-                        if existing_locations.contains(&key) {
-                            continue;
-                        }
-
-                        // Check if it's actually our variant (word boundary check)
-                        let after_match = col + pattern.len();
-                        let char_after = line[after_match..].chars().next();
-                        let is_word_boundary = char_after
-                            .map(|c| !c.is_alphanumeric() && c != '_')
-                            .unwrap_or(true);
-
-                        if !is_word_boundary {
-                            continue;
-                        }
-
-                        // Also check char before for word boundary (avoid matching inside another identifier)
-                        if col > 0 {
-                            let char_before = line[..col].chars().next_back();
-                            let is_start_boundary = char_before
-                                .map(|c| !c.is_alphanumeric() && c != '_')
-                                .unwrap_or(true);
-                            if !is_start_boundary {
-                                continue;
-                            }
-                        }
-
-                        let position = Position {
-                            line: line_num as u32,
-                            character: variant_col as u32,
-                        };
-
-                        // Use helper to create usage (handles classification and skipping)
-                        if let Some(usage) = self.create_variant_usage(
-                            &tree,
-                            &content,
-                            position,
-                            &module_uri,
-                            &module.module_name,
-                            trimmed,
-                        ) {
-                            usages.push(usage);
-                        }
-                    }
-                }
-            }
-        }
-
         usages
     }
 
@@ -1009,11 +764,10 @@ impl Workspace {
         // Find all case expressions that match on this type by looking for pattern matches
         // on any of the existing variants
         let mut case_expressions = Vec::new();
-        let source_module = module.module_name.clone();
 
         // Use the first variant to find all case expressions on this type
         if let Some(first_variant) = existing_variants.first() {
-            let usages = self.get_variant_usages(uri, first_variant, Some(&source_module));
+            let usages = self.get_variant_usages(uri, first_variant, type_name);
 
             for usage in usages {
                 if usage.usage_type == UsageType::PatternMatch {
