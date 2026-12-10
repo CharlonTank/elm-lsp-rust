@@ -808,6 +808,25 @@ test("a function that its old module still calls is not moved into a module that
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("a variant removal leaves the variants of that name of other modules", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Routine.elm"), ["module Routine exposing (..)", "", "", "type Status", "    = Active", "    | Stopped", "", "", "isLive : Status -> Bool", "isLive status =", "    case status of", "        Active ->", "            True", "", "        Stopped ->", "            False", ""].join("\n"));
+  writeFileSync(at("Grant.elm"), ["module Grant exposing (State(..))", "", "", "type State", "    = Active", "    | Revoked", ""].join("\n"));
+  // Uses takes the Active of Grant, and declares none of its own
+  const uses = ["module Uses exposing (label)", "", "import Grant exposing (State(..))", "", "", "label : State -> String", "label state =", "    case state of", "        Active ->", '            "active"', "", "        Revoked ->", '            "revoked"', ""];
+  writeFileSync(at("Uses.elm"), uses.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const removed = await callTool(client, "elm_remove_variant", { file_path: at("Routine.elm"), line: 4, character: 6, variant_name: "Active" });
+  assert.equal(removed.isError, false, removed.text);
+  assert.equal(readFileSync(at("Uses.elm"), "utf-8"), uses.join("\n"));
+  assert.doesNotMatch(readFileSync(at("Routine.elm"), "utf-8"), /Active/);
+  for (const name of ["Routine.elm", "Uses.elm"]) {
+    assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at(name) }), { text: "No errors or warnings", isError: false }, name);
+  }
+});
+
 test("the uses of a variant that starts with a letter outside ASCII are found", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src/Saison.elm");

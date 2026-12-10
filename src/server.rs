@@ -1873,8 +1873,7 @@ impl LanguageServer for ElmLanguageServer {
                     // Get all usages
                     let all_usages = if let Ok(ws) = self.workspace.read() {
                         if let Some(workspace) = ws.as_ref() {
-                            let module_name = workspace.get_module_name_from_uri(&uri);
-                            workspace.get_variant_usages(&uri, &variant.name, Some(&module_name))
+                            workspace.get_variant_usages(&uri, &variant.name, &type_name)
                         } else {
                             Vec::new()
                         }
