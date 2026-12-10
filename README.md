@@ -176,7 +176,7 @@ type Route = HomeRoute | AboutRoute | NewRoute
 | `elm_format` | Format file |
 | `elm_rename_variant` | Rename a variant |
 | `elm_rename_type` | Rename a type |
-| `elm_rename_function` | Rename a function |
+| `elm_rename_function` | Rename a function, or a local name within its declaration |
 | `elm_rename_field` | Rename a record field |
 | `elm_move_function` | Move function to module |
 | `elm_rename_file` | Rename an Elm file |

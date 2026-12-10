@@ -864,6 +864,44 @@ test("the references of a name that the file binds itself are the uses of that b
   }
 });
 
+test("a name that the file binds itself is renamed within the declaration that binds it, where the new name is free", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Names.elm"), namesModule.join("\n"));
+  writeFileSync(at("Local.elm"), localNames.join("\n"));
+  const file = at("Renames.elm");
+  writeFileSync(file, ["module Renames exposing (total)", "", "import List exposing (length)", "", "", "total : List Int -> Int", "total values =", "    let", "        double : Int -> Int", "        double n =", "            n * 2", "", "        bump n =", "            n + 1", "    in", "    List.sum (List.map (\\v -> bump (double v)) values) + length values", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+  const rename = (path, line, character, old_name, newName) => callTool(client, "elm_rename_function", { file_path: path, line, character, old_name, newName });
+
+  // A function of a let, with its annotation, from a use of it
+  const twice = await rename(file, 15, 36, "double", "twice");
+  assert.equal(twice.isError, false, twice.text);
+  assert.match(twice.text, /^Renamed local name "double" to "twice"/);
+  assert.match(readFileSync(file, "utf-8"), /\n        twice : Int -> Int\n        twice n =\n            n \* 2\n/);
+  assert.match(readFileSync(file, "utf-8"), /bump \(twice v\)/);
+
+  const refused = [
+    ["a name of the same let", [12, 8, "bump", "twice"], /`twice` is bound already at line 10/],
+    ["a parameter of the function around it", [15, 25, "v", "values"], /`values` is bound already at line 7/],
+    ["a name that an import brings, used where the parameter is seen", [6, 6, "values", "length"], /`length` is used at line 16/],
+  ];
+  for (const [what, [line, character, oldName, newName], reason] of refused) {
+    const result = await rename(file, line, character, oldName, newName);
+    assert.equal(result.isError, true, what);
+    assert.match(result.text, reason, what);
+  }
+  const field = await rename(at("Local.elm"), 9, 16, "by", "amount");
+  assert.equal(field.isError, true, field.text);
+  assert.match(field.text, /a field of a record pattern/);
+  assert.equal(readFileSync(at("Local.elm"), "utf-8"), localNames.join("\n"));
+
+  const numbers = await rename(file, 6, 6, "values", "numbers");
+  assert.equal(numbers.isError, false, numbers.text);
+  assert.match(readFileSync(file, "utf-8"), /\ntotal numbers =\n[^]*\) numbers\) \+ length numbers\n/);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
 // The code actions at a place of a file, and the result of applying one
 async function codeActions(client, file, line, character) {
   const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });

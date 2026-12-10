@@ -118,7 +118,7 @@ newName: "NewTypeName"
 ```
 
 #### elm_rename_function
-Rename a function across all files.
+Rename a function across all files. On a parameter, a name of a pattern or a function of a `let`, it renames that name, its uses within the declaration that binds it and the annotation of a `let` function. It refuses a new name that is bound where the old one is seen, or that is bound or used within its scope, since Elm forbids shadowing and the new name would hide the other value. A field of a record pattern, `{ by }`, takes the field's name and is not renamed this way.
 ```
 file_path: "/path/to/File.elm"
 line: 28
