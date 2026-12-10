@@ -933,12 +933,7 @@ export const tools = [
       const erdPath = join(workspaceRoot, "erd.mmd");
       writeFileSync(erdPath, result.mermaid, "utf-8");
 
-      let summary = `ERD saved to: ${erdPath}\n\n`;
-      summary += `**Entities:** ${result.entities} | **Relationships:** ${result.relationships}`;
-      if (result.warnings && result.warnings.length > 0) {
-        summary += `\n\n**Warnings:**\n${result.warnings.map((w) => `- ${w}`).join("\n")}`;
-      }
-      return summary;
+      return `ERD saved to: ${erdPath}\n\n**Entities:** ${result.entities} | **Relationships:** ${result.relationships}`;
     },
   },
 

@@ -2518,8 +2518,7 @@ impl LanguageServer for ElmLanguageServer {
                             "success": true,
                             "mermaid": mermaid,
                             "entities": result.entities.len(),
-                            "relationships": result.relationships.len(),
-                            "warnings": result.warnings
+                            "relationships": result.relationships.len()
                         })))
                     }
                     Err(e) => Ok(Some(serde_json::json!({

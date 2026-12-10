@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use tower_lsp::lsp_types::Url;
 
-use super::Workspace;
+use super::{GlobalSymbol, Workspace};
 
 // ============================================================================
 // ERD Types
@@ -55,8 +55,15 @@ pub struct ErdResult {
     pub entities: Vec<ErdEntity>,
     /// Relationships between entities
     pub relationships: Vec<ErdRelationship>,
-    /// Any warnings during generation
-    pub warnings: Vec<String>,
+}
+
+/// What the walk of the types of an ERD has found so far
+#[derive(Default)]
+struct ErdWalk {
+    /// The types walked already, qualified by their module
+    visited: HashSet<String>,
+    entities: Vec<ErdEntity>,
+    relationships: Vec<ErdRelationship>,
 }
 
 impl ErdResult {
@@ -148,154 +155,77 @@ impl ErdResult {
 impl Workspace {
     /// Generate an ERD for a given type name
     pub fn generate_erd(&self, type_name: &str, file_uri: &Url) -> Result<ErdResult, String> {
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut entities: Vec<ErdEntity> = Vec::new();
-        let mut relationships: Vec<ErdRelationship> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
+        let mut walk = ErdWalk::default();
+        if let Some(root) = self.erd_type(file_uri, type_name, true) {
+            self.collect_erd_entities(root, &mut walk);
+        }
 
-        // Find the starting module from the file URI
-        let starting_module = self.get_module_name_from_uri(file_uri);
-
-        // Start recursive collection
-        self.collect_erd_entities(
-            type_name,
-            &starting_module,
-            &mut visited,
-            &mut entities,
-            &mut relationships,
-            &mut warnings,
-        );
-
-        if entities.is_empty() {
+        if walk.entities.is_empty() {
             return Err(format!(
                 "Could not find type '{}' in module '{}'",
-                type_name, starting_module
+                type_name,
+                self.get_module_name_from_uri(file_uri)
             ));
         }
 
         Ok(ErdResult {
             root_type: type_name.to_string(),
-            entities,
-            relationships,
-            warnings,
+            entities: walk.entities,
+            relationships: walk.relationships,
         })
     }
 
-    /// Recursively collect ERD entities and relationships
-    fn collect_erd_entities(
-        &self,
-        type_name: &str,
-        module_hint: &str,
-        visited: &mut HashSet<String>,
-        entities: &mut Vec<ErdEntity>,
-        relationships: &mut Vec<ErdRelationship>,
-        warnings: &mut Vec<String>,
-    ) {
-        // Create qualified name for tracking
-        let qualified_name = format!("{}.{}", module_hint, type_name);
-
-        // Skip if already visited
-        if visited.contains(&qualified_name) {
-            return;
+    /// The type that `written` names in the file at `from`, as its imports
+    /// tell it. Where they do not, and `anywhere` holds, as for the entity of
+    /// an `Id UserId`, which the file need not import, the type of the
+    /// project of that name that has fields, the first by its module's name.
+    fn erd_type(&self, from: &Url, written: &str, anywhere: bool) -> Option<&GlobalSymbol> {
+        let (qualifier, name) = match written.rsplit_once('.') {
+            Some((qualifier, name)) => (Some(qualifier), name),
+            None => (None, written),
+        };
+        if self.is_erd_primitive_type(name) || self.is_erd_wrapper_type(name) {
+            return None;
         }
-
-        // Skip primitive types
-        if self.is_erd_primitive_type(type_name) {
-            return;
-        }
-
-        // Skip wrapper types
-        if self.is_erd_wrapper_type(type_name) {
-            return;
-        }
-
-        visited.insert(qualified_name.clone());
-
-        // Find the type alias across all modules
-        if let Some((module_name, fields)) = self.find_type_alias_fields(type_name, module_hint) {
-            // Create entity
-            let entity = ErdEntity {
-                name: type_name.to_string(),
-                module: module_name.clone(),
-                fields: fields.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
-            };
-            entities.push(entity);
-
-            // Process each field for relationships
-            for (field_name, field_type_str) in &fields {
-                self.process_erd_field(
-                    type_name,
-                    field_name,
-                    field_type_str,
-                    &module_name,
-                    visited,
-                    entities,
-                    relationships,
-                    warnings,
-                );
+        self.resolve_definition(from, qualifier, name).or_else(|| {
+            if !anywhere {
+                return None;
             }
-        }
+            let mut candidates: Vec<&GlobalSymbol> = self.symbols.get(name)?.iter().collect();
+            candidates.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+            candidates
+                .into_iter()
+                .find(|symbol| self.erd_fields(symbol).is_some())
+        })
     }
 
-    /// Find a type (alias or custom type with record) and return its fields
-    fn find_type_alias_fields(
-        &self,
-        type_name: &str,
-        module_hint: &str,
-    ) -> Option<(String, Vec<(String, String)>)> {
-        // Collect all URIs first to avoid borrowing issues
-        let uris: Vec<String> = self
-            .type_checker
-            .indexed_files()
-            .map(|s| s.to_string())
-            .collect();
+    /// The fields of the record of a type: of a type alias of a record, or of
+    /// the only variant of a custom type, `type Foo = Foo { ... }`
+    fn erd_fields(&self, symbol: &GlobalSymbol) -> Option<Vec<(String, String)>> {
+        let uri = symbol.definition_uri.as_str();
+        let tree = self.type_checker.get_tree(uri)?;
+        let source = self.type_checker.get_source(uri)?;
+        self.find_type_fields_in_tree(tree, source, &symbol.name)
+    }
 
-        // First try to find in the hinted module
-        for uri in &uris {
-            let tree = match self.type_checker.get_tree(uri) {
-                Some(t) => t,
-                None => continue,
-            };
-            let source = match self.type_checker.get_source(uri) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let module_name = self.get_module_name_from_source(source, tree);
-
-            // Check if this is the module we're looking for (or any module if no hint)
-            let is_target_module = module_name == module_hint
-                || module_name.ends_with(&format!(".{}", module_hint))
-                || module_hint.is_empty();
-
-            if !is_target_module {
-                continue;
-            }
-
-            if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
-                return Some((module_name, fields));
+    /// Recursively collect ERD entities and relationships
+    fn collect_erd_entities(&self, symbol: &GlobalSymbol, walk: &mut ErdWalk) {
+        if !walk
+            .visited
+            .insert(format!("{}.{}", symbol.module_name, symbol.name))
+        {
+            return;
+        }
+        if let Some(fields) = self.erd_fields(symbol) {
+            walk.entities.push(ErdEntity {
+                name: symbol.name.clone(),
+                module: symbol.module_name.clone(),
+                fields: fields.clone(),
+            });
+            for (field_name, field_type_str) in &fields {
+                self.process_erd_field(symbol, field_name, field_type_str, walk);
             }
         }
-
-        // If not found in hinted module, search all modules
-        for uri in &uris {
-            let tree = match self.type_checker.get_tree(uri) {
-                Some(t) => t,
-                None => continue,
-            };
-            let source = match self.type_checker.get_source(uri) {
-                Some(s) => s,
-                None => continue,
-            };
-
-            let module_name = self.get_module_name_from_source(source, tree);
-
-            if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
-                return Some((module_name, fields));
-            }
-        }
-
-        None
     }
 
     /// Find fields for a type in a parsed tree - handles both type aliases and custom types with record constructors
@@ -424,96 +354,42 @@ impl Workspace {
         fields
     }
 
-    /// Get module name from source code (used by ERD)
-    fn get_module_name_from_source(&self, source: &str, tree: &tree_sitter::Tree) -> String {
-        let mut cursor = tree.root_node().walk();
-        for child in tree.root_node().children(&mut cursor) {
-            if child.kind() == "module_declaration" {
-                if let Some(name) = child.child_by_field_name("name").or_else(|| {
-                    child
-                        .children(&mut child.walk())
-                        .find(|c| c.kind() == "upper_case_qid")
-                }) {
-                    if let Ok(text) = name.utf8_text(source.as_bytes()) {
-                        return text.to_string();
-                    }
-                }
-            }
-        }
-        "Main".to_string()
-    }
-
-    /// Process a field type for ERD relationships
+    /// The relationship that a field of `parent` makes to the entity of its
+    /// type, and that entity's own: an `Id XxxId` field refers to `Xxx`, and a
+    /// field of a type other than a primitive or a wrapper to that type, as the
+    /// imports of the module of `parent` tell it, where that type has fields
     fn process_erd_field(
         &self,
-        parent_type: &str,
+        parent: &GlobalSymbol,
         field_name: &str,
         field_type_str: &str,
-        current_module: &str,
-        visited: &mut HashSet<String>,
-        entities: &mut Vec<ErdEntity>,
-        relationships: &mut Vec<ErdRelationship>,
-        warnings: &mut Vec<String>,
+        walk: &mut ErdWalk,
     ) {
-        // Detect container and cardinality
         let (cardinality, inner_type) = self.detect_erd_cardinality(field_type_str);
-
-        // Check for Id foreign key pattern: "Id XxxId" -> relationship to "Xxx"
-        if let Some(target_entity) = self.extract_id_fk_target(&inner_type) {
-            // Skip self-references via "id" field (primary key, not FK)
-            if field_name == "id" && target_entity == parent_type {
-                return;
-            }
-
-            relationships.push(ErdRelationship {
-                from: parent_type.to_string(),
-                to: target_entity.clone(),
-                field_name: field_name.to_string(),
-                cardinality,
-            });
-
-            // Recursively process the target entity
-            self.collect_erd_entities(
-                &target_entity,
-                current_module,
-                visited,
-                entities,
-                relationships,
-                warnings,
-            );
+        let (written, anywhere) = match self.extract_id_fk_target(&inner_type) {
+            // The primary key of the entity, not a reference to another
+            Some(target) if field_name == "id" && target == parent.name => return,
+            Some(target) => (target, true),
+            None => match self.extract_erd_entity_type(&inner_type) {
+                Some(written) => (written, false),
+                None => return,
+            },
+        };
+        // A type without fields is no entity, and the diagram, which tells the
+        // entities by their names, would draw the field to another of its name
+        let Some(target) = self
+            .erd_type(&parent.definition_uri, &written, anywhere)
+            .filter(|target| self.erd_fields(target).is_some())
+        else {
             return;
-        }
-
-        // Extract the entity type name from inner_type
-        if let Some(entity_name) = self.extract_erd_entity_type(&inner_type) {
-            // Skip primitive types
-            if self.is_erd_primitive_type(&entity_name) {
-                return;
-            }
-
-            // Skip wrapper types
-            if self.is_erd_wrapper_type(&entity_name) {
-                return;
-            }
-
-            // Add relationship
-            relationships.push(ErdRelationship {
-                from: parent_type.to_string(),
-                to: entity_name.clone(),
-                field_name: field_name.to_string(),
-                cardinality,
-            });
-
-            // Recursively process the entity type
-            self.collect_erd_entities(
-                &entity_name,
-                current_module,
-                visited,
-                entities,
-                relationships,
-                warnings,
-            );
-        }
+        };
+        walk.relationships.push(ErdRelationship {
+            from: parent.name.clone(),
+            to: target.name.clone(),
+            field_name: field_name.to_string(),
+            cardinality,
+        });
+        self.collect_erd_entities(target, walk);
     }
 
     /// Extract FK target from "Id XxxId" pattern -> "Xxx"
@@ -629,7 +505,8 @@ impl Workspace {
         trimmed.to_string()
     }
 
-    /// Extract entity type name from a type expression
+    /// The name of the type that a type expression applies, as it is written:
+    /// `Group.Event` of `(Group.Event)` or of `Group.Event String`
     fn extract_erd_entity_type(&self, type_str: &str) -> Option<String> {
         let trimmed = type_str.trim();
 
@@ -641,12 +518,12 @@ impl Workspace {
         // Get the first identifier (type name)
         let first_word = trimmed.split_whitespace().next()?;
 
-        // Handle qualified names like "Group.Event"
+        // A qualified name, as "Group.Event", keeps its qualifier
         let type_name = first_word.rsplit('.').next()?;
 
         // Must start with uppercase (Elm type convention)
         if type_name.chars().next()?.is_uppercase() {
-            Some(type_name.to_string())
+            Some(first_word.to_string())
         } else {
             None
         }

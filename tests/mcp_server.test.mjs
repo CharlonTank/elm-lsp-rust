@@ -927,6 +927,32 @@ test("a bare name that every module imports means the core's, not that of a modu
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
 });
 
+test("the entities of an ERD are the types that the imports of each module bring", async (t) => {
+  const project = copyFixture(t);
+  const write = (path, lines) => {
+    mkdirSync(dirname(join(project, "src", path)), { recursive: true });
+    writeFileSync(join(project, "src", path), lines.join("\n"));
+  };
+  write("Model.elm", ["module Model exposing (BackendModel)", "", "import Dict exposing (Dict)", "import Id exposing (AccountId, Id)", "import Profile exposing (Profile)", "", "", "type alias BackendModel =", "    { profiles : Dict String Profile", "    , admin : Id AccountId", "    }", ""]);
+  // A field of a custom type, which another module's record of the same name must not stand for
+  write("Profile.elm", ["module Profile exposing (Profile)", "", "", "type alias Profile =", "    { nickname : String", "    , status : Status", "    }", "", "", "type Status", "    = Open", "    | Closed", ""]);
+  // A module whose name ends like that of the model, which declares a type of the same name
+  write("Old/Model.elm", ["module Old.Model exposing (Profile)", "", "", "type alias Profile =", "    { legacyName : String", "    }", ""]);
+  write("Id.elm", ["module Id exposing (AccountId, Id)", "", "", "type Id a", "    = Id String", "", "", "type AccountId", "    = AccountId", ""]);
+  // The entity of an `Id AccountId`, which the model does not import
+  write("Account.elm", ["module Account exposing (Account)", "", "", "type alias Account =", "    { email : String", "    , status : Status", "    }", "", "", "type alias Status =", "    { since : Int", "    }", ""]);
+  const client = await connect(t, { cwd: project });
+
+  const result = await callTool(client, "elm_generate_erd", { file_path: join(project, "src", "Model.elm"), type_name: "BackendModel" });
+  assert.equal(result.isError, false, result.text);
+  const erd = readFileSync(join(project, "erd.mmd"), "utf-8");
+  assert.match(erd, /\n    Profile \{\n        String nickname\n        Status status\n    \}\n/);
+  assert.match(erd, /\n    Account \{\n        String email\n        Status status\n    \}\n/);
+  assert.match(erd, /\n    Account \|\|--\|\| Status : "1:1 status"\n/);
+  assert.doesNotMatch(erd, /Profile \|\|--\|\| Status/);
+  assert.doesNotMatch(erd, /legacyName/);
+});
+
 // The code actions at a place of a file, and the result of applying one
 async function codeActions(client, file, line, character) {
   const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });
