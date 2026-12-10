@@ -2016,7 +2016,9 @@ impl Workspace {
     /// tells it. Of the modules that declare the name, a qualified name means
     /// the module that the qualifier names. A bare one means the file's own
     /// module, or else a module whose import exposes it by name, or else one
-    /// whose import exposes everything. None where none of them declares it.
+    /// whose import exposes everything. The imports that every module has,
+    /// as `Basics` with all it exposes and `Platform.Cmd` as `Cmd`, come after
+    /// the file's own. None where none of them declares it.
     pub fn resolve_definition(
         &self,
         uri: &Url,
@@ -2030,7 +2032,13 @@ impl Workspace {
             .collect();
         let declared_in = |module: &str| declared.iter().copied().find(|s| s.module_name == module);
         let file = self.get_module_at_uri(uri);
-        let imports = file.map_or(&[][..], |file| file.imports.as_slice());
+        // The file's imports, then those that every module has without writing them
+        let defaults = crate::module_header::default_imports();
+        let imports: Vec<&ImportInfo> = file
+            .map_or(&[][..], |file| file.imports.as_slice())
+            .iter()
+            .chain(&defaults)
+            .collect();
 
         if let Some(qualifier) = qualifier {
             let aliased: Vec<&str> = imports
@@ -2045,6 +2053,16 @@ impl Workspace {
         }
 
         let own = file.and_then(|file| declared_in(&file.module_name));
+        // What a module exposes, for a module whose import exposes everything
+        let exposes = |module: &str| {
+            self.exposing_of(module).is_some_and(|exposing| {
+                if name.starts_with(char::is_uppercase) {
+                    exposing.exposes_type(name)
+                } else {
+                    exposing.exposes_value(name)
+                }
+            })
+        };
         let exposing = |by_name: bool| {
             imports
                 .iter()
@@ -2057,7 +2075,8 @@ impl Workspace {
                                 .any(|n| n == name || n.strip_suffix("(..)") == Some(name))
                     }
                 })
-                .find_map(|import| declared_in(&import.module_name))
+                .filter_map(|import| declared_in(&import.module_name))
+                .find(|symbol| by_name || exposes(&symbol.module_name))
         };
         own.or_else(|| exposing(true)).or_else(|| exposing(false))
     }

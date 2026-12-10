@@ -902,6 +902,31 @@ test("a name that the file binds itself is renamed within the declaration that b
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
 });
 
+test("a bare name that every module imports means the core's, not that of a module the file does not import", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Numbers.elm"), ["module Numbers exposing (identity, toFloat)", "", "", "identity : Int -> Int", "identity n =", "    n", "", "", "toFloat : Int -> Float", "toFloat _ =", "    0", ""].join("\n"));
+  // Of two modules that the file imports with all they expose, the one that exposes `step`
+  writeFileSync(at("Inner.elm"), ["module Inner exposing (shown)", "", "", "shown : Int", "shown =", "    step", "", "", "step : Int", "step =", "    1", ""].join("\n"));
+  writeFileSync(at("Outer.elm"), ["module Outer exposing (step)", "", "", "step : Int", "step =", "    2", ""].join("\n"));
+  const file = at("Core.elm");
+  writeFileSync(file, ["module Core exposing (half, none, stepped)", "", "import Inner exposing (..)", "import Outer exposing (..)", "", "", "half : Int -> Float", "half n =", "    toFloat (identity n) / 2", "", "", "none : Cmd msg", "none =", "    Cmd.none", "", "", "stepped : Int", "stepped =", "    step + shown", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  // Each place, a line and a column from 0, with the end of the path of the module that declares the name
+  const places = [
+    ["toFloat", [8, 4], /\/elm\/core\/[\d.]+\/src\/Basics\.elm:\d+:0$/],
+    ["identity", [8, 13], /\/elm\/core\/[\d.]+\/src\/Basics\.elm:\d+:0$/],
+    ["Cmd.none", [13, 8], /\/elm\/core\/[\d.]+\/src\/Platform\/Cmd\.elm:\d+:0$/],
+    ["step", [18, 4], /\/src\/Outer\.elm:5:0$/],
+  ];
+  for (const [what, [line, character], module] of places) {
+    const found = await callTool(client, "elm_definition", { file_path: file, line, character });
+    assert.match(found.text, module, what);
+  }
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
 // The code actions at a place of a file, and the result of applying one
 async function codeActions(client, file, line, character) {
   const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });

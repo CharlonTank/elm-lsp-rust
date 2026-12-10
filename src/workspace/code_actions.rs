@@ -263,7 +263,7 @@ impl Workspace {
 
     /// What the module named `module` exposes: one of the project's, or one
     /// of a package's
-    fn exposing_of(&self, module: &str) -> Option<ExposingInfo> {
+    pub(super) fn exposing_of(&self, module: &str) -> Option<ExposingInfo> {
         if let Some(found) = self.modules.get(module) {
             return Some(found.exposing.clone());
         }
