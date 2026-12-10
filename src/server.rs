@@ -2214,6 +2214,23 @@ impl LanguageServer for ElmLanguageServer {
                     // This IS a variant - proceed with rename using the variant's definition range
                     let old_name = variant.name.clone();
                     let variant_range = variant.range;
+                    let declared = self.workspace.read().ok().and_then(|ws| {
+                        ws.as_ref()?.constructor_declared(
+                            &uri.to_file_path().ok()?,
+                            &new_name,
+                            Some(&old_name),
+                        )
+                    });
+                    if let Some(declared) = declared {
+                        return Ok(Some(serde_json::json!({
+                            "success": false,
+                            "oldName": old_name,
+                            "error": format!(
+                                "Cannot rename the variant '{}' to '{}': the module declares {} already, and a module cannot declare two constructors of one name",
+                                old_name, new_name, declared
+                            )
+                        })));
+                    }
 
                     // Use rename_variant_by_range with the variant's definition range directly
                     match self.rename_variant_by_range(

@@ -808,6 +808,32 @@ test("a function that its old module still calls is not moved into a module that
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("a variant is not added nor renamed to a constructor that its module declares already", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src", "Routine.elm");
+  const routine = ["module Routine exposing (..)", "", "", "{-| A pause = a stop", "-}", "type alias Pause =", "    { since : Int }", "", "", "type alias Named a =", "    { a | name : String }", "", "", "type Mode", "    = Manual", "    | Automatic", "", "", "type Status", "    = Active", "    | Stopped", ""];
+  writeFileSync(file, routine.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  const refused = [
+    ["elm_add_variant", { file_path: file, type_name: "Status", new_variant_name: "Manual" }, /declares the variant Manual of Mode already/],
+    ["elm_add_variant", { file_path: file, type_name: "Status", new_variant_name: "Pause" }, /declares the record alias Pause already/],
+    ["elm_rename_variant", { file_path: file, line: 19, character: 6, old_name: "Active", newName: "Automatic" }, /declares the variant Automatic of Mode already/],
+    ["elm_rename_variant", { file_path: file, line: 19, character: 6, old_name: "Active", newName: "Pause" }, /declares the record alias Pause already/],
+  ];
+  for (const [tool, args, reason] of refused) {
+    const result = await callTool(client, tool, args);
+    assert.equal(result.isError, true, `${tool} ${JSON.stringify(args)}: ${result.text}`);
+    assert.match(result.text, reason);
+  }
+  assert.equal(readFileSync(file, "utf-8"), routine.join("\n"));
+
+  // An extensible record has no constructor, and a variant keeps its own name
+  const added = await callTool(client, "elm_add_variant", { file_path: file, type_name: "Status", new_variant_name: "Named" });
+  assert.equal(added.isError, false, added.text);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
 test("a variant removal leaves the variants of that name of other modules", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
