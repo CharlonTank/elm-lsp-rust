@@ -1009,6 +1009,20 @@ impl LanguageServer for ElmLanguageServer {
             }
         }
 
+        // A name that the file binds itself: a parameter, a name of a pattern
+        // or a function of a `let`, which no other module's name may stand for
+        let local = self
+            .workspace
+            .read()
+            .ok()
+            .and_then(|ws| ws.as_ref()?.local_definition(uri, position));
+        if let Some(range) = local {
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: uri.clone(),
+                range,
+            })));
+        }
+
         // Try local document symbols (top-level declarations)
         if let Some(doc) = self.documents.get(uri) {
             if let Some(symbol) = doc.get_symbol_at_position(position) {

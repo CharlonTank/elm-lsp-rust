@@ -808,6 +808,32 @@ test("a function that its old module still calls is not moved into a module that
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+test("the definition of a name that the file binds itself is its binding, whatever another module declares", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Names.elm"), ["module Names exposing (by, count, item, label, step)", "", "", "label : String", "label =", '    ", "', "", "", "by : Int", "by =", "    1", "", "", "item : Int", "item =", "    2", "", "", "step : Int -> Int", "step n =", "    n", "", "", "count : Int", "count =", "    3", ""].join("\n"));
+  const file = at("Local.elm");
+  writeFileSync(file, ["module Local exposing (describe)", "", "import Names", "", "", "describe : String -> { by : Int } -> List Int -> String", "describe label { by } items =", "    let", "        step n =", "            n + by", "    in", "    items", "        |> List.map (\\item -> step item)", "        |> List.map", "            (\\n ->", "                case Just n of", "                    Just count ->", "                        String.fromInt count", "", "                    Nothing ->", "                        label", "            )", "        |> String.join Names.label", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  // Each place is a use and the binding it stands for, a line and a column from 0
+  const uses = [
+    ["a parameter", [20, 24], [6, 9]],
+    ["a parameter where it is bound", [6, 9], [6, 9]],
+    ["a field of a record pattern", [9, 16], [6, 17]],
+    ["a function of a let", [12, 30], [8, 8]],
+    ["a parameter of a lambda", [12, 35], [12, 22]],
+    ["a name of a case pattern", [17, 39], [16, 25]],
+  ];
+  for (const [what, [line, character], [boundLine, boundColumn]] of uses) {
+    const found = await callTool(client, "elm_definition", { file_path: file, line, character });
+    assert.equal(found.text, `Definition at ${file}:${boundLine + 1}:${boundColumn}`, what);
+  }
+  const qualified = await callTool(client, "elm_definition", { file_path: file, line: 22, character: 29 });
+  assert.equal(qualified.text, `Definition at ${at("Names.elm")}:5:0`);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
 // The code actions at a place of a file, and the result of applying one
 async function codeActions(client, file, line, character) {
   const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });
