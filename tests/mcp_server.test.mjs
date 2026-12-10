@@ -808,12 +808,16 @@ test("a function that its old module still calls is not moved into a module that
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+// A module that declares names, and one that binds the same names itself
+const namesModule = ["module Names exposing (by, count, item, label, step)", "", "", "label : String", "label =", '    ", "', "", "", "by : Int", "by =", "    1", "", "", "item : Int", "item =", "    2", "", "", "step : Int -> Int", "step n =", "    n", "", "", "count : Int", "count =", "    3", ""];
+const localNames = ["module Local exposing (describe)", "", "import Names", "", "", "describe : String -> { by : Int } -> List Int -> String", "describe label { by } items =", "    let", "        step n =", "            n + by", "    in", "    items", "        |> List.map (\\item -> step item)", "        |> List.map", "            (\\n ->", "                case Just n of", "                    Just count ->", "                        String.fromInt count", "", "                    Nothing ->", "                        label", "            )", "        |> String.join Names.label", ""];
+
 test("the definition of a name that the file binds itself is its binding, whatever another module declares", async (t) => {
   const project = copyFixture(t);
   const at = (name) => join(project, "src", name);
-  writeFileSync(at("Names.elm"), ["module Names exposing (by, count, item, label, step)", "", "", "label : String", "label =", '    ", "', "", "", "by : Int", "by =", "    1", "", "", "item : Int", "item =", "    2", "", "", "step : Int -> Int", "step n =", "    n", "", "", "count : Int", "count =", "    3", ""].join("\n"));
+  writeFileSync(at("Names.elm"), namesModule.join("\n"));
   const file = at("Local.elm");
-  writeFileSync(file, ["module Local exposing (describe)", "", "import Names", "", "", "describe : String -> { by : Int } -> List Int -> String", "describe label { by } items =", "    let", "        step n =", "            n + by", "    in", "    items", "        |> List.map (\\item -> step item)", "        |> List.map", "            (\\n ->", "                case Just n of", "                    Just count ->", "                        String.fromInt count", "", "                    Nothing ->", "                        label", "            )", "        |> String.join Names.label", ""].join("\n"));
+  writeFileSync(file, localNames.join("\n"));
   const client = await connect(t, { cwd: project });
 
   // Each place is a use and the binding it stands for, a line and a column from 0
@@ -832,6 +836,32 @@ test("the definition of a name that the file binds itself is its binding, whatev
   const qualified = await callTool(client, "elm_definition", { file_path: file, line: 22, character: 29 });
   assert.equal(qualified.text, `Definition at ${at("Names.elm")}:5:0`);
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("the references of a name that the file binds itself are the uses of that binding", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Names.elm"), namesModule.join("\n"));
+  const file = at("Local.elm");
+  writeFileSync(file, localNames.join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  // Each place is a use, and the places of its binding and of the uses of it, a line and a column from 0
+  const uses = [
+    ["a parameter", [20, 24], [[6, 9], [20, 24]]],
+    ["a field of a record pattern", [9, 16], [[6, 17], [9, 16]]],
+    ["a function of a let", [12, 30], [[8, 8], [12, 30]]],
+    ["a parameter of a lambda", [12, 35], [[12, 22], [12, 35]]],
+    ["a name of a case pattern", [17, 39], [[16, 25], [17, 39]]],
+    ["the parameter of a lambda, not of the function of a let that has the same name", [15, 26], [[14, 14], [15, 26]]],
+    ["the parameter of a function of a let, where it is bound", [8, 13], [[8, 13], [9, 12]]],
+    ["a parameter used after the let", [11, 4], [[6, 22], [11, 4]]],
+  ];
+  for (const [what, [line, character], places] of uses) {
+    const found = await callTool(client, "elm_references", { file_path: file, line, character });
+    const expected = [`Found ${places.length} references:`, ...places.map(([l, c]) => `${file}:${l + 1}:${c}`)].join("\n");
+    assert.equal(found.text, expected, what);
+  }
 });
 
 // The code actions at a place of a file, and the result of applying one
