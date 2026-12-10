@@ -21,9 +21,4 @@ symlinkSync(SCRIPT, hook);
 // Git runs a hook only when it may be executed, whatever the checkout kept of the mode
 chmodSync(SCRIPT, 0o755);
 
-console.log(`✅ Pre-commit hook installed: ${hook} -> ${SCRIPT}
-
-The hook will:
-  - Run all tests before each commit
-  - Update tests/COVERAGE.md with test results
-  - Block commits if tests fail`);
+console.log(`Installed ${hook} -> ${SCRIPT}. It runs every suite before each commit and stops the commit when one fails.`);

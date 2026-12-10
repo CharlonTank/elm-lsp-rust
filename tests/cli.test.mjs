@@ -27,12 +27,11 @@ const asRoot = process.getuid?.() === 0 && "permissions do not hold root back";
 test("tools lists every tool, and --json describes their arguments", async () => {
   const listing = await cli(["tools"]);
   assert.equal(listing.code, 0);
-  assert.equal(listing.stdout.trim().split("\n").length, 23);
-  assert.match(listing.stdout, /^elm_rename\s+Rename a function, type, variant or record field across the project/m);
-  assert.match(listing.stdout, /^elm_references\s+Find all references to a symbol across the project$/m);
+  assert.equal(listing.stdout.trim().split("\n").length, 22);
+  assert.match(listing.stdout, /^elm_references\s+Find all references to a symbol across the project\. For a record field/m);
 
   const described = JSON.parse((await cli(["tools", "--json"])).stdout);
-  assert.equal(described.length, 23);
+  assert.equal(described.length, 22);
   assert.deepEqual(
     described.find((tool) => tool.name === "elm_symbols"),
     {
@@ -66,11 +65,13 @@ test("a tool runs with flags, prints its result and exits", async (t) => {
     code: 0,
     stdout:
       [
-        "Found 5 references:",
+        // The declaration is one of them
+        "Found 6 references:",
         `${project}/src/Main.elm:6:23`,
         `${project}/src/Main.elm:51:36`,
         `${project}/src/Utils.elm:1:23`,
         `${project}/src/Utils.elm:6:0`,
+        `${project}/src/Utils.elm:7:0`,
         `${project}/src/Utils.elm:18:4`,
       ].join("\n") + "\n",
     stderr: "",
@@ -110,6 +111,13 @@ test("--args passes arguments that flags cannot express", async (t) => {
   ]);
   assert.equal(again.code, 0, again.stderr);
   assert.match(readFileSync(main, "utf-8"), /Clear ->\n\s+Debug\.todo/);
+
+  // A count of branches that does not fit changes nothing, and the answer lists the cases that need one
+  const text = readFileSync(main, "utf-8");
+  const miscounted = await cli(["elm_add_variant", "--args", JSON.stringify({ ...args, new_variant_name: "Halve", branches: ["AddDebug", "AddDebug"] })]);
+  assert.equal(miscounted.code, 1);
+  assert.match(miscounted.stderr, /^Cannot add variant 'Halve' to type 'Msg'\nReason: Wrong number of branches: got 2 but exactly 1 .*\n\nPrepare info \(casesNeedingBranch: 1\):\n  \[0\] Main: /);
+  assert.equal(readFileSync(main, "utf-8"), text);
 });
 
 test("a tool that fails exits 1 with one line on stderr", async (t) => {

@@ -1,28 +1,46 @@
 #!/usr/bin/env node
-// The git pre-commit hook that scripts/install-hooks.mjs installs. It runs
-// every suite through tests/run_all_tests.mjs, which writes tests/COVERAGE.md
-// anew, stages that file when it changed, and stops the commit when a test
-// fails.
+// Git pre-commit hook installed by scripts/install-hooks.mjs. Runs every test
+// suite in the committing checkout and stops the commit when any suite fails.
 
-import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 
-// Node runs the script that the hook links to, so this is the clone's scripts directory
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const COVERAGE = join(ROOT, "tests", "COVERAGE.md");
+const ROOT = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf-8" }).trim();
+
+// Git sets these variables for the committing repository. Tests create scratch repositories of their own.
+const localEnvVars = execFileSync("git", ["rev-parse", "--local-env-vars"], { encoding: "utf-8" })
+  .split(/\r?\n/)
+  .map((line) => line.trim())
+  .filter(Boolean);
+const env = { ...process.env };
+for (const key of localEnvVars) delete env[key];
+
+const nodeTests = readdirSync(join(ROOT, "tests"))
+  .filter((file) => file.endsWith(".test.mjs"))
+  .sort()
+  .map((file) => join("tests", file));
+
+const steps = [
+  ["cargo", ["build", "--release", "--locked"]],
+  ["cargo", ["test", "--release", "--locked"]],
+  [process.execPath, ["tests/run_tests.mjs"]],
+  [process.execPath, ["tests/test_meetdown_comprehensive.mjs"]],
+  [process.execPath, ["--test", ...nodeTests]],
+];
 
 console.log("Running elm-lsp-rust test suite...\n");
-const tests = spawnSync(process.execPath, [join(ROOT, "tests", "run_all_tests.mjs")], { stdio: "inherit" });
-if (tests.status !== 0) {
-  console.error("\n❌ Tests failed! Commit aborted.\n\nFix the failing tests before committing.");
-  process.exit(1);
+for (const [command, args] of steps) {
+  const { status, error } = spawnSync(command, args, { cwd: ROOT, env, stdio: "inherit" });
+  if (error) {
+    const why = error.code === "ENOENT" ? "it is not on PATH" : error.message;
+    console.error(`\n${command} ${args.join(" ")} could not be started: ${why}.\nTests failed! Commit aborted.`);
+    process.exit(1);
+  }
+  if (status !== 0) {
+    console.error("\nTests failed! Commit aborted.");
+    process.exit(status ?? 1);
+  }
 }
 
-const git = (...args) => spawnSync("git", args, { cwd: ROOT, encoding: "utf-8" });
-if (git("diff", "--name-only", "--", COVERAGE).stdout.trim() !== "") {
-  git("add", "--", COVERAGE);
-  console.log("\n📝 Updated and staged tests/COVERAGE.md");
-}
-
-console.log("\n✅ All tests passed! Proceeding with commit.");
+console.log("\nAll tests passed! Proceeding with commit.");

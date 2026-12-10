@@ -2,9 +2,6 @@
   "name": "elm-lsp-rust-tests",
   "version": "1.0.0",
   "type": "module",
-  "scripts": {
-    "test": "node run_tests.mjs && node --test *.test.mjs"
-  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0"
   }

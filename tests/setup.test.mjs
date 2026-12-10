@@ -41,7 +41,6 @@ function installation(t) {
       execFile(process.execPath, [script], { env: { PATH: `${bin}:/usr/bin:/bin`, ...env } }, (error, _stdout, stderr) => {
         const log = existsSync(calls) ? readFileSync(calls, "utf-8").trim().split("\n") : [];
         rmSync(calls, { force: true });
-        // What the setup wrote to stderr, where it wrote anything
         resolve({ code: error ? error.code : 0, calls: log, ...(stderr && { stderr }) });
       });
     });
