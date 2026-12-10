@@ -1074,6 +1074,23 @@ impl LanguageServer for ElmLanguageServer {
             String::new()
         };
 
+        // A name that the file binds within a declaration: its uses lie there
+        let local = self
+            .workspace
+            .read()
+            .ok()
+            .and_then(|ws| ws.as_ref()?.local_references(uri, position));
+        if let Some(places) = local {
+            let locations = places
+                .into_iter()
+                .map(|range| Location {
+                    uri: uri.clone(),
+                    range,
+                })
+                .collect();
+            return Ok(Some(locations));
+        }
+
         // Try to classify the symbol at position for type-aware finding
         let symbol = if let Ok(ws) = self.workspace.read() {
             if let Some(workspace) = ws.as_ref() {
