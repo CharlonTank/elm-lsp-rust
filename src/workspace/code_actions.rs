@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, HashMap};
 use tower_lsp::lsp_types::{Position, Range, SymbolKind, TextEdit, Url};
 use tree_sitter::{Node, Point, Tree};
 
+use super::bindings::{binding_of, node_at};
 use super::used_imports::{listed, qualifies, use_of, Role};
 use super::variant_operations::writes_record;
 use super::{ExposingInfo, Workspace};
-use crate::binder::BoundSymbolKind;
 use crate::module_header;
 
 /// A change to one file that a code action makes
@@ -82,9 +82,11 @@ impl Workspace {
                     .collect()
             }
             None => {
-                if binds(tree, source, written, &used.name)
-                    || self.brings(&imports, &used.name, used.role)
-                {
+                let bound = self
+                    .type_checker
+                    .get_symbol_links(uri.as_str())
+                    .is_none_or(|links| binding_of(links, source, written, &used.name).is_some());
+                if bound || self.brings(&imports, &used.name, used.role) {
                     return Vec::new();
                 }
                 self.providers(&used.name, used.role, &own)
@@ -282,70 +284,9 @@ fn exposes_item(exposing: &ExposingInfo, item: &str) -> bool {
     }
 }
 
-/// The smallest node at `point`: the one that starts there, rather than the
-/// one that ends there, as `(` ends where `Circle` starts in `(Circle 1)`
-fn node_at(root: Node, point: Point) -> Node {
-    let mut node = root;
-    loop {
-        let mut cursor = node.walk();
-        let children: Vec<Node> = node.children(&mut cursor).collect();
-        let within = children
-            .iter()
-            .find(|child| child.start_position() <= point && point < child.end_position())
-            .or_else(|| children.iter().find(|child| child.end_position() == point));
-        match within {
-            Some(child) => node = *child,
-            None => return node,
-        }
-    }
-}
-
 /// Whether the file at `uri` is an Evergreen migration, a snapshot of the past
 fn is_evergreen(uri: &Url) -> bool {
     uri.path().contains("/Evergreen/")
-}
-
-/// Whether the file binds `name` around `node`: a declaration of its own, a
-/// parameter, a name of a pattern or a function of a `let`. Not the name of
-/// a module or the alias of one, which `import AgencyCalendar as Calendar`
-/// binds and which is no type nor value.
-fn binds(tree: &Tree, source: &str, node: Node, name: &str) -> bool {
-    let links = crate::binder::bind_tree(source, tree);
-    std::iter::successors(Some(node), |node| node.parent()).any(|around| {
-        let bound = links
-            .get_all_symbols(around.id(), name)
-            .iter()
-            .any(|symbol| symbol.kind != BoundSymbolKind::Import);
-        // The binder leaves out the parameters of a function
-        let parameter = around.kind() == "value_declaration"
-            && around
-                .child_by_field_name("functionDeclarationLeft")
-                .is_some_and(|left| {
-                    let mut cursor = left.walk();
-                    let parameters: Vec<Node> = left.named_children(&mut cursor).skip(1).collect();
-                    parameters
-                        .into_iter()
-                        .any(|parameter| pattern_binds(parameter, source, name))
-                });
-        bound || parameter
-    })
-}
-
-/// Whether the pattern `pattern` binds `name`
-fn pattern_binds(pattern: Node, source: &str, name: &str) -> bool {
-    let binding = pattern.kind() == "lower_pattern"
-        || (pattern.kind() == "lower_case_identifier"
-            && pattern
-                .parent()
-                .is_some_and(|parent| parent.kind() == "record_pattern"));
-    if binding {
-        return &source[pattern.byte_range()] == name;
-    }
-    let mut cursor = pattern.walk();
-    let children: Vec<Node> = pattern.children(&mut cursor).collect();
-    children
-        .into_iter()
-        .any(|child| pattern_binds(child, source, name))
 }
 
 /// The edit that adds `item` to the import of `module` that the file writes

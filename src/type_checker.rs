@@ -1160,6 +1160,12 @@ impl TypeChecker {
         self.file(uri).and_then(IndexedFile::tree)
     }
 
+    /// The bindings of a file, by the node that holds them, built once from
+    /// its cached tree
+    pub fn get_symbol_links(&self, uri: &str) -> Option<&SymbolLinks> {
+        self.file(uri).and_then(IndexedFile::symbol_links)
+    }
+
     /// Get the cached source for a file
     pub fn get_source(&self, uri: &str) -> Option<&str> {
         self.file(uri).map(|file| file.source.as_str())

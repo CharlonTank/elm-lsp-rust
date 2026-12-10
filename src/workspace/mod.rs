@@ -15,6 +15,7 @@ pub use crate::module_header::{ExposingInfo, ImportInfo};
 use crate::parser::ElmParser;
 use crate::type_checker::TypeChecker;
 
+mod bindings;
 mod code_actions;
 mod erd;
 mod field_operations;
