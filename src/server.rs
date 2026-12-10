@@ -1986,25 +1986,7 @@ impl LanguageServer for ElmLanguageServer {
                             if result.success {
                                 // Return the changes for the caller to apply
                                 // (instead of trying to apply via workspace/applyEdit which may not be supported)
-                                let changes_json = if let Some(ref changes) = result.changes {
-                                    let mut changes_map = serde_json::Map::new();
-                                    for (uri, edits) in changes {
-                                        let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                            serde_json::json!({
-                                                "range": {
-                                                    "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                    "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                                },
-                                                "newText": edit.new_text
-                                            })
-                                        }).collect();
-                                        changes_map
-                                            .insert(uri.to_string(), serde_json::json!(edits_json));
-                                    }
-                                    Some(serde_json::Value::Object(changes_map))
-                                } else {
-                                    None
-                                };
+                                let changes_json = result.changes.as_ref().map(edits_to_json);
 
                                 Ok(Some(serde_json::json!({
                                     "success": true,
@@ -2071,22 +2053,7 @@ impl LanguageServer for ElmLanguageServer {
                 match rename_result {
                     Ok(result) => {
                         // Convert changes to JSON
-                        let changes_json = {
-                            let mut changes_map = serde_json::Map::new();
-                            for (uri, edits) in &result.changes {
-                                let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                    serde_json::json!({
-                                        "range": {
-                                            "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                            "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                        },
-                                        "newText": edit.new_text
-                                    })
-                                }).collect();
-                                changes_map.insert(uri.to_string(), serde_json::json!(edits_json));
-                            }
-                            serde_json::Value::Object(changes_map)
-                        };
+                        let changes_json = edits_to_json(&result.changes);
 
                         Ok(Some(serde_json::json!({
                             "success": true,
@@ -2139,22 +2106,7 @@ impl LanguageServer for ElmLanguageServer {
                 match move_result {
                     Ok(result) => {
                         // Convert changes to JSON
-                        let changes_json = {
-                            let mut changes_map = serde_json::Map::new();
-                            for (uri, edits) in &result.changes {
-                                let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                    serde_json::json!({
-                                        "range": {
-                                            "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                            "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                        },
-                                        "newText": edit.new_text
-                                    })
-                                }).collect();
-                                changes_map.insert(uri.to_string(), serde_json::json!(edits_json));
-                            }
-                            serde_json::Value::Object(changes_map)
-                        };
+                        let changes_json = edits_to_json(&result.changes);
 
                         Ok(Some(serde_json::json!({
                             "success": true,
@@ -2245,27 +2197,13 @@ impl LanguageServer for ElmLanguageServer {
                         Ok(Some(edit)) => {
                             // Convert WorkspaceEdit to JSON
                             if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
                                 Ok(Some(serde_json::json!({
                                     "success": true,
                                     "oldName": old_name,
                                     "newName": new_name,
                                     "typeName": type_name,
                                     "symbolKind": "variant",
-                                    "changes": serde_json::Value::Object(changes_json)
+                                    "changes": edits_to_json(&changes)
                                 })))
                             } else {
                                 Ok(Some(serde_json::json!({
@@ -2350,26 +2288,12 @@ impl LanguageServer for ElmLanguageServer {
                     match self.rename_symbol_by_name(&uri, &old_name, &new_name) {
                         Ok(Some(edit)) => {
                             if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
                                 Ok(Some(serde_json::json!({
                                     "success": true,
                                     "oldName": old_name,
                                     "newName": new_name,
                                     "symbolKind": "type",
-                                    "changes": serde_json::Value::Object(changes_json)
+                                    "changes": edits_to_json(&changes)
                                 })))
                             } else {
                                 Ok(Some(serde_json::json!({
@@ -2433,6 +2357,30 @@ impl LanguageServer for ElmLanguageServer {
 
                 let position = Position { line, character };
 
+                // A name that the file binds within a declaration: a parameter, a name
+                // of a pattern or a function of a `let`
+                let local = self
+                    .workspace
+                    .read()
+                    .ok()
+                    .and_then(|ws| ws.as_ref()?.rename_local(&uri, position, &new_name));
+                if let Some(local) = local {
+                    return Ok(Some(match local.edits {
+                        Ok(edits) => serde_json::json!({
+                            "success": true,
+                            "oldName": local.old_name,
+                            "newName": new_name,
+                            "symbolKind": "local",
+                            "changes": edits_to_json(&std::collections::HashMap::from([(uri, edits)]))
+                        }),
+                        Err(reason) => serde_json::json!({
+                            "success": false,
+                            "oldName": local.old_name,
+                            "error": reason
+                        }),
+                    }));
+                }
+
                 // First, verify this is a function
                 if let Some((func_name, _def_range)) = self.get_function_at_position(&uri, position)
                 {
@@ -2443,26 +2391,12 @@ impl LanguageServer for ElmLanguageServer {
                     match self.rename_symbol_by_name(&uri, &old_name, &new_name) {
                         Ok(Some(edit)) => {
                             if let Some(changes) = edit.changes {
-                                let mut changes_json = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_json
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
                                 Ok(Some(serde_json::json!({
                                     "success": true,
                                     "oldName": old_name,
                                     "newName": new_name,
                                     "symbolKind": "function",
-                                    "changes": serde_json::Value::Object(changes_json)
+                                    "changes": edits_to_json(&changes)
                                 })))
                             } else {
                                 Ok(Some(serde_json::json!({
@@ -2759,25 +2693,7 @@ impl LanguageServer for ElmLanguageServer {
                         Ok(result) => {
                             if result.success {
                                 // Return the changes for the caller to apply
-                                let changes_json = if let Some(ref changes) = result.changes {
-                                    let mut changes_map = serde_json::Map::new();
-                                    for (uri, edits) in changes {
-                                        let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                            serde_json::json!({
-                                                "range": {
-                                                    "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                    "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                                },
-                                                "newText": edit.new_text
-                                            })
-                                        }).collect();
-                                        changes_map
-                                            .insert(uri.to_string(), serde_json::json!(edits_json));
-                                    }
-                                    Some(serde_json::Value::Object(changes_map))
-                                } else {
-                                    None
-                                };
+                                let changes_json = result.changes.as_ref().map(edits_to_json);
 
                                 Ok(Some(serde_json::json!({
                                     "success": true,
@@ -2926,25 +2842,7 @@ impl LanguageServer for ElmLanguageServer {
                     Ok(add_result) => {
                         if add_result.success {
                             // Return the changes for the caller to apply
-                            let changes_json = if let Some(ref changes) = add_result.changes {
-                                let mut changes_map = serde_json::Map::new();
-                                for (uri, edits) in changes {
-                                    let edits_json: Vec<serde_json::Value> = edits.iter().map(|edit| {
-                                        serde_json::json!({
-                                            "range": {
-                                                "start": { "line": edit.range.start.line, "character": edit.range.start.character },
-                                                "end": { "line": edit.range.end.line, "character": edit.range.end.character }
-                                            },
-                                            "newText": edit.new_text
-                                        })
-                                    }).collect();
-                                    changes_map
-                                        .insert(uri.to_string(), serde_json::json!(edits_json));
-                                }
-                                Some(serde_json::Value::Object(changes_map))
-                            } else {
-                                None
-                            };
+                            let changes_json = add_result.changes.as_ref().map(edits_to_json);
 
                             Ok(Some(serde_json::json!({
                                 "success": true,
@@ -3171,4 +3069,10 @@ impl LanguageServer for ElmLanguageServer {
             new_text: formatted,
         }]))
     }
+}
+
+/// The changes of a workspace edit as the commands give them: each file's
+/// URI with its edits
+fn edits_to_json(changes: &std::collections::HashMap<Url, Vec<TextEdit>>) -> serde_json::Value {
+    serde_json::to_value(changes).unwrap_or_default()
 }

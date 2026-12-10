@@ -239,8 +239,9 @@ function renameTool({ kind, command, description, fileDescription }) {
 
       const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
       const owner = kind === "variant" ? ` in type ${result.typeName}` : "";
+      const what = result.symbolKind === "local" ? "local name" : kind;
       return (
-        `Renamed ${kind} "${result.oldName}" to "${result.newName}"${owner}\n` +
+        `Renamed ${what} "${result.oldName}" to "${result.newName}"${owner}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s):\n${summary}`
       );
     },
@@ -580,7 +581,10 @@ export const tools = [
   renameTool({
     kind: "function",
     command: "elm.renameFunction",
-    description: "Rename a function across the entire project. Fails if position is not on a function definition.",
+    description:
+      "Rename a function across the entire project. Fails if position is not on a function definition. " +
+      "On a parameter, a name of a pattern or a function of a `let`, renames it and its uses within the declaration that binds it, " +
+      "and refuses a new name that is bound or used where the old one is seen.",
     fileDescription: "Path to the Elm file containing the function",
   }),
 
