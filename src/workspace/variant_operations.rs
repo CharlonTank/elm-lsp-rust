@@ -976,10 +976,10 @@ impl Workspace {
                 // Find the pattern in this branch
                 let mut branch_cursor = child.walk();
                 for branch_child in child.children(&mut branch_cursor) {
-                    if branch_child.kind() == "pattern" {
-                        if Self::is_wildcard_pattern(&branch_child, content) {
-                            return true;
-                        }
+                    if branch_child.kind() == "pattern"
+                        && Self::is_wildcard_pattern(&branch_child, content)
+                    {
+                        return true;
                     }
                 }
             }
