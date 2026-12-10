@@ -808,6 +808,72 @@ test("a function that its old module still calls is not moved into a module that
   assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: at("Target.elm") }), { text: "No errors or warnings", isError: false });
 });
 
+// The code actions at a place of a file, and the result of applying one
+async function codeActions(client, file, line, character) {
+  const { text } = await callTool(client, "elm_code_actions", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character });
+  return text === "No code actions available" ? [] : text.split("\n").slice(1).map((title) => title.slice(2));
+}
+
+async function applyCodeAction(client, file, line, character, title) {
+  return callTool(client, "elm_apply_code_action", { file_path: file, start_line: line, start_char: character, end_line: line, end_char: character, action_title: title });
+}
+
+const shapes = ["module Shapes exposing (Shape(..), area, radius)", "", "", "type Shape", "    = Circle Float", "    | Square Float", "", "", "area : Shape -> Float", "area shape =", "    case shape of", "        Circle r ->", "            3 * r * r", "", "        Square side ->", "            side * side", "", "", "radius : Shape -> Float", "radius shape =", "    case shape of", "        Circle r ->", "            r", "", "        Square side ->", "            side / 2", "", "", "unlisted : Float", "unlisted =", "    0", ""];
+
+test("a code action imports a name that nothing in the file brings, after the module's header", async (t) => {
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", name);
+  writeFileSync(at("Shapes.elm"), shapes.join("\n"));
+  const file = at("Use.elm");
+  writeFileSync(file, ["module Use exposing", "    ( total", "    , twice", "    )", "", "{-| Sums of shapes", "-}", "", "", "total : Float", "total =", "    area (Circle 1)", "", "", "twice : Float -> Float", "twice radius =", "    radius * 2", "", "", "half : Float -> Float", "half size =", "    size / 2", "", "", "type Mode", "    = Fast", "    | Slow", ""].join("\n"));
+  const hiding = at("Hiding.elm");
+  writeFileSync(hiding, ["module Hiding exposing (zero)", "", "", "zero : Float", "zero =", "    unlisted", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  // Nothing brings a name that its module does not expose
+  assert.deepEqual(await codeActions(client, hiding, 5, 4), []);
+  assert.deepEqual(await codeActions(client, file, 11, 4), ["Import area from Shapes"]);
+  const area = await applyCodeAction(client, file, 11, 4, "Import area from Shapes");
+  assert.equal(area.isError, false, area.text);
+  assert.match(readFileSync(file, "utf-8"), /\n-}\n\nimport Shapes exposing \(area\)\n\n\ntotal : Float\n/);
+
+  // A variant comes with its type, by the import that the file has already
+  assert.deepEqual(await codeActions(client, file, 13, 10), ["Import Shape(..) from Shapes"]);
+  const circle = await applyCodeAction(client, file, 13, 10, "Import Shape(..) from Shapes");
+  assert.equal(circle.isError, false, circle.text);
+  assert.match(readFileSync(file, "utf-8"), /\nimport Shapes exposing \(area, Shape\(\.\.\)\)\n/);
+
+  // A parameter is no name to import, and a declaration of the module that it exposes is no name to expose
+  assert.deepEqual(await codeActions(client, file, 18, 4), []);
+  assert.deepEqual(await codeActions(client, file, 17, 0), []);
+  assert.deepEqual(await codeActions(client, file, 26, 5), ["Expose Mode", "Expose Mode(..)"]);
+  assert.deepEqual(await codeActions(client, file, 22, 0), ["Expose half"]);
+  const half = await applyCodeAction(client, file, 22, 0, "Expose half");
+  assert.equal(half.isError, false, half.text);
+  assert.match(readFileSync(file, "utf-8"), /^module Use exposing\n    \( total\n    , twice, half\n    \)\n/);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
+test("a code action imports the module of a qualified name, under the alias that the name is written with", async (t) => {
+  const project = copyFixture(t);
+  const at = (...names) => join(project, "src", ...names);
+  writeFileSync(at("Shapes.elm"), shapes.join("\n"));
+  mkdirSync(at("Lib"));
+  writeFileSync(at("Lib", "Geo.elm"), ["module Lib.Geo exposing (double)", "", "", "double : Float -> Float", "double x =", "    x * 2", ""].join("\n"));
+  const file = at("Qualified.elm");
+  writeFileSync(file, ["module Qualified exposing (total)", "", "", "total : Float", "total =", "    Geo.double (Shapes.area (Shapes.Circle 1))", ""].join("\n"));
+  const client = await connect(t, { cwd: project });
+
+  assert.deepEqual(await codeActions(client, file, 5, 23), ["Import Shapes"]);
+  const shapesImport = await applyCodeAction(client, file, 5, 23, "Import Shapes");
+  assert.equal(shapesImport.isError, false, shapesImport.text);
+  assert.deepEqual(await codeActions(client, file, 7, 4), ["Import Lib.Geo as Geo"]);
+  const geo = await applyCodeAction(client, file, 7, 4, "Import Lib.Geo as Geo");
+  assert.equal(geo.isError, false, geo.text);
+  assert.match(readFileSync(file, "utf-8"), /^module Qualified exposing \(total\)\n\nimport Shapes\nimport Lib.Geo as Geo\n\n\ntotal : Float\n/);
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: file }), { text: "No errors or warnings", isError: false });
+});
+
 test("a variant is not added nor renamed to a constructor that its module declares already", async (t) => {
   const project = copyFixture(t);
   const file = join(project, "src", "Routine.elm");

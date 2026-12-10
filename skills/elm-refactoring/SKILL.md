@@ -64,7 +64,10 @@ file_path: "/path/to/File.elm"
 ```
 
 #### elm_code_actions
-Get available code actions for a range.
+Get the code actions at the start of a range.
+- On a bare name that nothing in the file brings (no binding, declaration or import), "Import name from Module" for each module that exposes it. The name goes into the file's import of that module, or a new import goes after the last one. A variant comes with its type, as `Type(..)`.
+- On `Q.name` where no import is called `Q`, "Import Q", or "Import Some.Q as Q" for a module whose name ends in `.Q`.
+- On the name of a declaration that its module does not expose, "Expose name"; for a custom type, "Expose Type" and "Expose Type(..)".
 ```
 file_path: "/path/to/File.elm"
 start_line: 28

@@ -1521,70 +1521,41 @@ impl LanguageServer for ElmLanguageServer {
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = &params.text_document.uri;
-        let range = params.range;
-        let mut actions = Vec::new();
+        let position = params.range.start;
         self.refuse_a_waiting_file(uri)?;
 
-        // Get word at start of range
-        if let Some(word) = self.get_word_at_position(uri, range.start) {
-            // Check if it's an undefined symbol that could be imported
-            if let Ok(ws) = self.workspace.read() {
-                if let Some(workspace) = ws.as_ref() {
-                    let symbols = workspace.get_symbols(&word);
-                    for sym in symbols {
-                        // Create "Add import" action
-                        let import_line =
-                            format!("import {} exposing ({})\n", sym.module_name, sym.name);
-
-                        let edit = TextEdit {
-                            range: Range {
-                                start: Position {
-                                    line: 2,
-                                    character: 0,
-                                }, // After module declaration
-                                end: Position {
-                                    line: 2,
-                                    character: 0,
-                                },
-                            },
-                            new_text: import_line,
-                        };
-
-                        let mut changes = std::collections::HashMap::new();
-                        changes.insert(uri.clone(), vec![edit]);
-
-                        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                            title: format!("Import {} from {}", sym.name, sym.module_name),
-                            kind: Some(CodeActionKind::QUICKFIX),
-                            edit: Some(WorkspaceEdit {
-                                changes: Some(changes),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }));
-                    }
-                }
-            }
-        }
-
-        // Check if cursor is on a function that could be exposed
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.get_symbol_at_position(range.start) {
-                if symbol.kind == SymbolKind::FUNCTION {
-                    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: format!("Expose {}", symbol.name),
-                        kind: Some(CodeActionKind::REFACTOR),
+        let fixes = match self.workspace.read() {
+            Ok(ws) => ws.as_ref().map_or_else(Vec::new, |workspace| {
+                let imports = workspace.import_fixes(uri, position);
+                let exposes = workspace.expose_fixes(uri, position);
+                imports
+                    .into_iter()
+                    .map(|fix| (fix, CodeActionKind::QUICKFIX))
+                    .chain(
+                        exposes
+                            .into_iter()
+                            .map(|fix| (fix, CodeActionKind::REFACTOR)),
+                    )
+                    .collect()
+            }),
+            Err(_) => Vec::new(),
+        };
+        let actions: Vec<CodeActionOrCommand> = fixes
+            .into_iter()
+            .map(|(fix, kind)| {
+                let changes = std::collections::HashMap::from([(uri.clone(), vec![fix.edit])]);
+                CodeActionOrCommand::CodeAction(CodeAction {
+                    title: fix.title,
+                    kind: Some(kind),
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(changes),
                         ..Default::default()
-                    }));
-                }
-            }
-        }
-
-        if actions.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(actions))
-        }
+                    }),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        Ok((!actions.is_empty()).then_some(actions))
     }
 
     async fn execute_command(

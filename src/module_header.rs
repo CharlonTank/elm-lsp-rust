@@ -106,6 +106,32 @@ pub fn exposing(tree: &Tree, source: &str) -> ExposingInfo {
     })
 }
 
+/// The imports that every module has without writing them
+pub fn default_imports() -> Vec<ImportInfo> {
+    let import = |module: &str, alias: Option<&str>, items: &[&str]| ImportInfo {
+        module_name: module.to_string(),
+        alias: alias.map(str::to_string),
+        exposing: ExposingInfo::Explicit(items.iter().map(|item| item.to_string()).collect()),
+    };
+    vec![
+        ImportInfo {
+            module_name: "Basics".to_string(),
+            alias: None,
+            exposing: ExposingInfo::All,
+        },
+        import("List", None, &["List", "(::)"]),
+        import("Maybe", None, &["Maybe(..)"]),
+        import("Result", None, &["Result(..)"]),
+        import("String", None, &["String"]),
+        import("Char", None, &["Char"]),
+        import("Tuple", None, &[]),
+        import("Debug", None, &[]),
+        import("Platform", None, &["Program"]),
+        import("Platform.Cmd", Some("Cmd"), &["Cmd"]),
+        import("Platform.Sub", Some("Sub"), &["Sub"]),
+    ]
+}
+
 /// The imports of the module, in the order it writes them
 pub fn imports(tree: &Tree, source: &str) -> Vec<ImportInfo> {
     let mut imports = Vec::new();

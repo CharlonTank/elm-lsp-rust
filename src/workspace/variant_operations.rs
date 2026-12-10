@@ -1283,7 +1283,7 @@ impl Workspace {
 
 /// Whether the declaration of a type alias, `type alias Note = { text : String }`,
 /// stands for a record that is not extensible, whose name is its constructor
-fn writes_record(declaration: &str) -> bool {
+pub(super) fn writes_record(declaration: &str) -> bool {
     // Past a documentation comment, which may hold a `=` of its own
     let head = declaration.find("type alias").unwrap_or(0);
     let Some((_, body)) = declaration[head..].split_once('=') else {
