@@ -2119,27 +2119,17 @@ async function main() {
   // ===== TEST 43: Code actions at function =====
   startTest(43, "Code actions at function definition");
   {
-    const file = join(MEETDOWN, "src/Event.elm");
+    const file = join(MEETDOWN, "src/Address.elm");
     await client.openFile(file);
+    const lines = readFileSync(file, "utf-8").split("\n");
+    const declaration = (name) => lines.findIndex((line) => line.startsWith(`${name} `) && !line.startsWith(`${name} :`));
+    const titles = async (name) => ((await client.codeActions(file, declaration(name), 0, declaration(name), 0)) || []).map((action) => action.title);
 
-    // Find a function definition
-    const content = readFileSync(file, "utf-8");
-    const lines = content.split("\n");
-
-    for (let i = 0; i < lines.length; i++) {
-      // Look for function definition (name starting at column 0, followed by arguments)
-      if (/^[a-z]\w*\s+[=:]/.test(lines[i])) {
-        const result = await client.codeActions(file, i, 0, i, 10);
-        if (result) {
-          logTest("Code actions returned", true);
-          console.log(`     → ${result.length || 0} code actions at line ${i + 1}`);
-          if (result.length > 0) {
-            console.log(`     → Actions: ${result.map(a => a.title).join(", ")}`);
-          }
-          break;
-        }
-      }
-    }
+    // A declaration of the module is no name to import, from it or from the other modules that declare a toString
+    const exposed = await titles("toString");
+    logTest("No code action at an exposed function", exposed.length === 0, JSON.stringify(exposed));
+    const unexposed = await titles("minLength");
+    logTest("Expose offered for a function the module does not expose", JSON.stringify(unexposed) === JSON.stringify(["Expose minLength"]), JSON.stringify(unexposed));
     console.log();
   }
 

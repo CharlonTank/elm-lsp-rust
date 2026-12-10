@@ -136,7 +136,7 @@ When the harness closes the server's input, the server answers the requests it h
 | **Document Symbols** | List all symbols in a file |
 | **Diagnostics** | Compiler errors via `elm make` / `lamdera make` |
 | **Formatting** | Via `elm-format` |
-| **Code Actions** | Quick fixes and refactorings |
+| **Code Actions** | Import a name that nothing brings, expose a declaration |
 | **Move Function** | Move function to another module with import updates |
 | **File Rename/Move** | Rename or move Elm files with module/import updates |
 | **Add Variant** | Add variant to custom type with auto case branch updates |
@@ -171,7 +171,7 @@ type Route = HomeRoute | AboutRoute | NewRoute
 | `elm_references` | Find all references |
 | `elm_symbols` | List file symbols |
 | `elm_diagnostics` | Get compiler errors for a file and what it imports |
-| `elm_code_actions` | Get available actions |
+| `elm_code_actions` | Imports for a name nothing brings, exposing for a declaration |
 | `elm_apply_code_action` | Apply a code action |
 | `elm_format` | Format file |
 | `elm_rename_variant` | Rename a variant |

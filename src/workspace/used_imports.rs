@@ -45,7 +45,7 @@ pub struct UsedNames {
 
 /// What a name stands for where it is written
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Role {
+pub(super) enum Role {
     Value,
     /// A variant, or the constructor of a record that a type alias names
     Constructor,
@@ -55,16 +55,16 @@ enum Role {
 
 /// A name that the stretch uses, with the module or alias written before it
 #[derive(Debug)]
-struct Use {
+pub(super) struct Use {
     /// The module or alias written before the name, with the place of it and its dot
-    qualifier: Option<(String, Written)>,
-    name: String,
-    role: Role,
+    pub(super) qualifier: Option<(String, Written)>,
+    pub(super) name: String,
+    pub(super) role: Role,
 }
 
 /// What a module declares at its top
 #[derive(Debug, Default)]
-struct Declarations {
+pub(super) struct Declarations {
     /// Functions, values and ports
     values: HashSet<String>,
     /// Each custom type with its variants
@@ -127,9 +127,92 @@ impl Declarations {
         declarations
     }
 
+    /// What a module of the core that every module imports exposes, where
+    /// the index does not know the core: `Basics`, which every module
+    /// imports with all it exposes, and the custom types that `Maybe` and
+    /// `Result` give with their variants
+    fn core(module: &str) -> Option<Self> {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let set = |list: &[&str]| names(list).into_iter().collect::<HashSet<_>>();
+        let types = |types: &[(&str, &[&str])]| {
+            types
+                .iter()
+                .map(|(name, variants)| (name.to_string(), names(variants)))
+                .collect()
+        };
+        match module {
+            "Basics" => Some(Declarations {
+                values: set(&[
+                    "toFloat",
+                    "round",
+                    "floor",
+                    "ceiling",
+                    "truncate",
+                    "max",
+                    "min",
+                    "compare",
+                    "not",
+                    "xor",
+                    "modBy",
+                    "remainderBy",
+                    "negate",
+                    "abs",
+                    "clamp",
+                    "sqrt",
+                    "logBase",
+                    "e",
+                    "pi",
+                    "cos",
+                    "sin",
+                    "tan",
+                    "acos",
+                    "asin",
+                    "atan",
+                    "atan2",
+                    "degrees",
+                    "radians",
+                    "turns",
+                    "toPolar",
+                    "fromPolar",
+                    "isNaN",
+                    "isInfinite",
+                    "identity",
+                    "always",
+                    "never",
+                ]),
+                types: types(&[
+                    ("Int", &[]),
+                    ("Float", &[]),
+                    ("Order", &["LT", "EQ", "GT"]),
+                    ("Bool", &["True", "False"]),
+                    ("Never", &[]),
+                ]),
+                aliases: HashSet::new(),
+                operators: set(&[
+                    "(+)", "(-)", "(*)", "(/)", "(//)", "(^)", "(==)", "(/=)", "(<)", "(>)",
+                    "(<=)", "(>=)", "(&&)", "(||)", "(++)", "(<|)", "(|>)", "(<<)", "(>>)",
+                ]),
+            }),
+            "Maybe" => Some(Declarations {
+                types: types(&[("Maybe", &["Just", "Nothing"])]),
+                ..Declarations::default()
+            }),
+            "Result" => Some(Declarations {
+                types: types(&[("Result", &["Ok", "Err"])]),
+                ..Declarations::default()
+            }),
+            _ => None,
+        }
+    }
+
     /// The item of an exposing list that brings `name`, used as `role`,
     /// from this module, if the module declares it
-    fn item_for(&self, name: &str, role: Role) -> Option<String> {
+    pub(super) fn item_for(&self, name: &str, role: Role) -> Option<String> {
         match role {
             Role::Value => self.values.contains(name).then(|| name.to_string()),
             Role::Operator => self.operators.contains(name).then(|| name.to_string()),
@@ -151,33 +234,7 @@ fn collect<'a>(node: Node<'a>, source: &str, uses: &mut Vec<Use>, bound: &mut Ha
     let text = |node: Node| source[node.byte_range()].to_string();
     match node.kind() {
         "value_qid" | "upper_case_qid" => {
-            let Some(last) = node.named_child(node.named_child_count().saturating_sub(1)) else {
-                return;
-            };
-            let written = &source[node.start_byte()..last.start_byte()];
-            let qualifier = written.trim_end_matches('.');
-            let role = match node.kind() {
-                "value_qid" => Role::Value,
-                _ if node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "type_ref") =>
-                {
-                    Role::Type
-                }
-                _ => Role::Constructor,
-            };
-            // A qualified name has no space in it, so it lies on one line
-            let start = node.start_position();
-            let place = Written {
-                line: start.row,
-                start: start.column,
-                end: start.column + written.len(),
-            };
-            uses.push(Use {
-                qualifier: (!qualifier.is_empty()).then(|| (qualifier.to_string(), place)),
-                name: text(last),
-                role,
-            });
+            uses.extend(use_of(node, source));
             return;
         }
         "operator_identifier" => {
@@ -219,8 +276,38 @@ fn collect<'a>(node: Node<'a>, source: &str, uses: &mut Vec<Use>, bound: &mut Ha
     }
 }
 
+/// The use that a `value_qid` or an `upper_case_qid` writes: a name, with the
+/// module or alias written before it, if any
+pub(super) fn use_of(node: Node, source: &str) -> Option<Use> {
+    let last = node.named_child(node.named_child_count().checked_sub(1)?)?;
+    let written = &source[node.start_byte()..last.start_byte()];
+    let qualifier = written.trim_end_matches('.');
+    let role = match node.kind() {
+        "value_qid" => Role::Value,
+        _ if node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "type_ref") =>
+        {
+            Role::Type
+        }
+        _ => Role::Constructor,
+    };
+    // A qualified name has no space in it, so it lies on one line
+    let start = node.start_position();
+    let place = Written {
+        line: start.row,
+        start: start.column,
+        end: start.column + written.len(),
+    };
+    Some(Use {
+        qualifier: (!qualifier.is_empty()).then(|| (qualifier.to_string(), place)),
+        name: source[last.byte_range()].to_string(),
+        role,
+    })
+}
+
 /// Whether `import` lets a file write `qualifier.name`
-fn qualifies(import: &ImportInfo, qualifier: &str) -> bool {
+pub(super) fn qualifies(import: &ImportInfo, qualifier: &str) -> bool {
     match &import.alias {
         Some(alias) => alias == qualifier,
         None => import.module_name == qualifier,
@@ -366,15 +453,19 @@ impl Workspace {
     }
 
     /// What the module named `module` declares, if the index knows the
-    /// module: one of the project's, or one of a package's
-    fn declarations_of(&self, module: &str) -> Option<Declarations> {
+    /// module: one of the project's, or one of a package's. What a module of
+    /// the core that every module imports exposes, where the index does not
+    /// know the core.
+    pub(super) fn declarations_of(&self, module: &str) -> Option<Declarations> {
         if let Some(found) = self.modules.get(module) {
             let uri = tower_lsp::lsp_types::Url::from_file_path(&found.path).ok()?;
             let tree = self.type_checker.get_tree(uri.as_str())?;
             let source = self.type_checker.get_source(uri.as_str())?;
             return Some(Declarations::of(tree, source));
         }
-        let path = self.external_modules.get(module)?;
+        let Some(path) = self.external_modules.get(module) else {
+            return Declarations::core(module);
+        };
         let source = std::fs::read_to_string(path).ok()?;
         let tree = self.parser.parse(&source)?;
         Some(Declarations::of(&tree, &source))
@@ -401,7 +492,7 @@ fn fewest(items: BTreeSet<String>) -> BTreeSet<String> {
 /// `role`. A variant comes with the type that the list exposes with its
 /// variants and that declares it, or, where the module is unknown, with each
 /// type that the list exposes so.
-fn listed(
+pub(super) fn listed(
     items: &[String],
     name: &str,
     role: Role,

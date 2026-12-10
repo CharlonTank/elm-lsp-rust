@@ -512,7 +512,10 @@ export const tools = [
     name: "elm_code_actions",
     title: "List code actions",
     readOnly: true,
-    description: "Get available code actions for a range in an Elm file",
+    description:
+      "Get the code actions at the start of a range in an Elm file. On a name that nothing in the file brings, the imports that would bring it: " +
+      '"Import name from Module", which adds it to the import of the module or writes a new import after the last one, or "Import Module as Q" for Q.name. ' +
+      'On the name of a declaration that its module does not expose, "Expose name".',
     input: { file_path: elmFile(), ...rangeFields },
     async run({ file_path, start_line, start_char, end_line, end_char }) {
       const { client, uri } = await openElmFile(file_path);

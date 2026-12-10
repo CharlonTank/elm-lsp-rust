@@ -15,6 +15,7 @@ pub use crate::module_header::{ExposingInfo, ImportInfo};
 use crate::parser::ElmParser;
 use crate::type_checker::TypeChecker;
 
+mod code_actions;
 mod erd;
 mod field_operations;
 mod file_operations;
@@ -2583,7 +2584,7 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    fn create_test_workspace() -> (TempDir, Workspace) {
+    pub(super) fn create_test_workspace() -> (TempDir, Workspace) {
         let temp_dir = TempDir::new().unwrap();
         let src_dir = temp_dir.path().join("src");
         fs::create_dir_all(&src_dir).unwrap();
