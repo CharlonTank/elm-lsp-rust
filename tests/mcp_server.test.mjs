@@ -2903,6 +2903,95 @@ test("--read-only exposes only read-only elm_query and blocks write tools", asyn
     params: { file: join(project, "src/TestRemoveVariant.elm"), type: "Status", variant: "Pending", dry_run: true },
   });
   assert.equal(preview.isError, false, preview.text);
+
+  // Direct legacy tool names: read-only tools still work, write tools stay blocked
+  const directSymbols = await client.callTool({ name: "elm_symbols", arguments: { file_path: join(project, "src/Types.elm") } });
+  assert.equal(directSymbols.isError ?? false, false);
+  assert.match(directSymbols.content[0].text, /Found 4 symbols/);
+
+  const directPrepRemoveField = await client.callTool({
+    name: "elm_prepare_remove_field",
+    arguments: { file_path: join(project, "src/Types.elm"), field_name: "name", type_name: "User" },
+  });
+  assert.equal(directPrepRemoveField.isError ?? false, false, directPrepRemoveField.content[0].text);
+  assert.match(directPrepRemoveField.content[0].text, /\*\*Field:\*\* name/);
+
+  for (const writeTool of ["elm_format", "elm_rename_field", "elm_rename_function", "elm_apply_code_action", "elm_rename_file", "elm_generate_erd"]) {
+    const blocked = await client.callTool({ name: writeTool, arguments: { file_path: join(project, "src/Types.elm") } });
+    assert.equal(blocked.isError, true, `${writeTool} should be blocked in --read-only`);
+    assert.match(blocked.content[0].text, /disabled in --read-only mode/);
+  }
+});
+
+test("all 22 legacy elm_* tools remain callable by name without expanding tools/list", async (t) => {
+  const project = copyFixture(t);
+  const client = await connect(t, { cwd: project });
+  const types = join(project, "src/Types.elm");
+  const utils = join(project, "src/Utils.elm");
+  const main = join(project, "src/Main.elm");
+  const variants = join(project, "src/TestRemoveVariant.elm");
+
+  // tools/list stays at the 7 minimal tools
+  const { tools: listed } = await client.listTools();
+  assert.equal(listed.length, 7);
+
+  const raw = async (name, args) => {
+    const res = await client.callTool({ name, arguments: args });
+    return { text: res.content?.[0]?.text ?? "", isError: res.isError === true };
+  };
+
+  // Read-only legacy tools called directly by name
+  assert.equal((await raw("elm_symbols", { file_path: types })).isError, false);
+  assert.match((await raw("elm_definition", { file_path: main, line: 30, character: 13 })).text, /Types\.elm:12:0/);
+  assert.match((await raw("elm_references", { file_path: utils, line: 6, character: 0 })).text, /Found \d+ references/);
+  assert.equal((await raw("elm_diagnostics", { file_path: main })).isError, false);
+  assert.equal(
+    (await raw("elm_code_actions", { file_path: main, start_line: 0, start_char: 0, end_line: 0, end_char: 0 })).isError,
+    false
+  );
+  assert.equal((await raw("elm_prepare_add_variant", { file_path: variants, type_name: "Status", new_variant_name: "Paused" })).isError, false);
+  assert.equal((await raw("elm_prepare_remove_variant", { file_path: variants, variant_name: "Active" })).isError, false);
+  assert.equal((await raw("elm_prepare_remove_field", { file_path: types, field_name: "name", type_name: "User" })).isError, false);
+  assert.equal((await raw("elm_notify_file_changed", { old_path: utils, new_path: utils })).isError, false);
+
+  // Write legacy tools called directly by name (including 0.3.69 canonical params like type_name & omitted line/char)
+  const renamedField = await raw("elm_rename_field", {
+    file_path: types,
+    old_name: "name",
+    newName: "fullName",
+    type_name: "User",
+  });
+  assert.equal(renamedField.isError, false, renamedField.text);
+  assert.match(renamedField.text, /Renamed field "name" to "fullName"/);
+
+  const renamedFn = await raw("elm_rename_function", { file_path: utils, old_name: "helper", newName: "assist" });
+  assert.equal(renamedFn.isError, false, renamedFn.text);
+
+  const renamedType = await raw("elm_rename_type", { file_path: types, old_name: "Guest", newName: "Visitor" });
+  assert.equal(renamedType.isError, false, renamedType.text);
+
+  const renamedVariant = await raw("elm_rename_variant", { file_path: variants, old_name: "Inactive", newName: "Disabled" });
+  assert.equal(renamedVariant.isError, false, renamedVariant.text);
+
+  assert.equal((await raw("elm_format", { file_path: types })).isError, false);
+  assert.equal((await raw("elm_generate_erd", { file_path: types, type_name: "User" })).isError, false);
+
+  // apply_code_action, rename_file, and move_file are routed directly by name (not rejected as "not found")
+  const applyRes = await raw("elm_apply_code_action", {
+    file_path: main,
+    start_line: 0,
+    start_char: 0,
+    end_line: 0,
+    end_char: 0,
+    action_title: "NoSuchAction",
+  });
+  assert.doesNotMatch(applyRes.text, /Tool elm_apply_code_action not found/);
+
+  const renamedFile = await raw("elm_rename_file", { file_path: utils, new_name: "Helpers.elm" });
+  assert.equal(renamedFile.isError, false, renamedFile.text);
+
+  const movedFile = await raw("elm_move_file", { file_path: join(project, "src/Helpers.elm"), target_path: "src/Sub/Helpers.elm" });
+  assert.equal(movedFile.isError, false, movedFile.text);
 });
 
 test("a request that cannot be carried out is a tool error", async (t) => {

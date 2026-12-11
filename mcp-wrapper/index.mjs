@@ -387,6 +387,11 @@ function resolveToolCall(name, rawArgs) {
     }
     rawAction = action;
     p = { ...rest, ...(params && typeof params === "object" && !Array.isArray(params) ? params : {}) };
+  } else if (TOOLS_BY_NAME.has(name)) {
+    // Keep all 22+ individual elm_* tools callable by name (as in 0.3.69) so open sessions
+    // do not break on upgrade, while tools/list stays at the 7 minimal tools.
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
+    return { kind: "tool", action: name, tool: TOOLS_BY_NAME.get(name), schema: SCHEMAS_BY_NAME.get(name), p: rawArgs };
   } else {
     throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found.`);
   }
@@ -495,7 +500,8 @@ function createMcpServer({ readOnly }) {
 
       let call;
       if (needsScan) {
-        const container = typeof p.type === "string" && p.type.trim() ? p.type.trim() : undefined;
+        const rawContainer = p.type ?? p.type_name;
+        const container = typeof rawContainer === "string" && rawContainer.trim() ? rawContainer.trim() : undefined;
         call = runInTurn(
           {
             run: async () => {
