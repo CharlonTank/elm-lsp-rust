@@ -246,12 +246,24 @@ export function indexOfColumn(line, column) {
   return index;
 }
 
+// The text with the edits of the language server, which do not overlap. They are made from the
+// last one up, so that each keeps its place.
+export function withEdits(content, edits) {
+  const lines = content.split("\n");
+  const sorted = [...edits].sort((a, b) => b.range.start.line - a.range.start.line || b.range.start.character - a.range.start.character);
+  for (const { range, newText } of sorted) {
+    const { start, end } = range;
+    const [first, last] = [lines[start.line] || "", lines[end.line] || ""];
+    lines[start.line] = first.slice(0, indexOfColumn(first, start.character)) + newText + last.slice(indexOfColumn(last, end.character));
+    lines.splice(start.line + 1, end.line - start.line);
+  }
+  return lines.join("\n");
+}
+
 // Write the text edits of an LSP WorkspaceEdit to disk and tell the language
 // server about the new contents. Returns one { path, edits } entry per file.
 // Every file is read before the first is written.
 export async function applyWorkspaceEdit(changes, client, workspaceRoot) {
-  const applied = [];
-  const edited = [];
   const perFile = editsByPath(changes);
 
   // A change that names a file outside the project is not one to carry out in
@@ -266,37 +278,11 @@ export async function applyWorkspaceEdit(changes, client, workspaceRoot) {
     );
   }
 
-  for (const [filePath, edits] of perFile) {
-    const lines = readForEdit(filePath).split("\n");
-
-    // Apply bottom to top, right to left, so earlier edits keep their positions.
-    const sortedEdits = [...edits].sort((a, b) => {
-      if (a.range.start.line !== b.range.start.line) {
-        return b.range.start.line - a.range.start.line;
-      }
-      return b.range.start.character - a.range.start.character;
-    });
-
-    for (const edit of sortedEdits) {
-      const { start, end } = edit.range;
-      const [first, last] = [lines[start.line] || "", lines[end.line] || ""];
-      const before = first.substring(0, indexOfColumn(first, start.character));
-      const after = last.substring(indexOfColumn(last, end.character));
-
-      lines[start.line] = before + edit.newText + after;
-      if (end.line > start.line) {
-        lines.splice(start.line + 1, end.line - start.line);
-      }
-    }
-
-    applied.push({ path: filePath, edits: edits.length });
-    edited.push([filePath, lines.join("\n")]);
-  }
-
+  const edited = perFile.map(([filePath, edits]) => [filePath, withEdits(readForEdit(filePath), edits)]);
   writeEdited(edited);
   for (const [filePath, content] of edited) {
     await client.notifyFileChanged(toFileUri(filePath), content);
   }
 
-  return applied;
+  return perFile.map(([filePath, edits]) => ({ path: filePath, edits: edits.length }));
 }

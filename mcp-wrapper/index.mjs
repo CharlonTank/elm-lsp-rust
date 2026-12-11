@@ -1,21 +1,23 @@
 #!/usr/bin/env node
 /**
- * MCP wrapper for Rust Elm LSP
- * Serves the Elm tools to any MCP client, over stdio or HTTP
+ * Minimal-context MCP wrapper for Rust Elm LSP.
+ * Exposes 5 direct refactoring tools + read-only `elm_query` + `elm_edit`
+ * (or `elm_query` only with --read-only), backed by tools.mjs, over stdio or streamable HTTP.
  */
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { createServer as createHttpServer } from "http";
-import { join } from "path";
-import { existsSync, readdirSync, statSync } from "fs";
+import { join, resolve } from "path";
 import { z } from "zod";
-import { RUST_LSP_PATH, ensureClient, stopClients } from "./lsp-client.mjs";
-import { LISTED, dispatchers, runInTurn, tools } from "./tools.mjs";
-import { allowProjectTools, asSpelledOnDisk, findWorkspaceRoot } from "./workspace.mjs";
+import { ToolError } from "./errors.mjs";
+import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
+import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
+import { allowProjectTools, asSpelledOnDisk } from "./workspace.mjs";
 
 const USAGE = `Usage: node index.mjs [options]
 
@@ -25,7 +27,7 @@ Serves the Elm tools over MCP.
   --http               Serve over streamable HTTP at /mcp
   --host <host>        HTTP bind address (default 127.0.0.1, or MCP_HOST)
   --port <port>        HTTP port (default 3333, or MCP_PORT)
-  --read-only          Offer only the tools that never edit a source file
+  --read-only          Offer only the read-only actions
   --project-tools      Take the compiler and elm-format from a project's node_modules/.bin
                        when they are there. Only for projects you trust: it lets a
                        repository choose the program that diagnostics and formatting run
@@ -35,14 +37,250 @@ Serves the Elm tools over MCP.
 const FLAGS = ["--stdio", "--http", "--read-only", "--project-tools", "--elm-projects-only", "--help", "-h"];
 const OPTIONS_WITH_VALUE = ["--host", "--port"];
 
+const QUERY_SCHEMA = {
+  type: "object",
+  properties: { action: { type: "string" }, params: { type: "object" } },
+  required: ["action"],
+};
+
+const INSTRUCTIONS =
+  "Call elm_rename, elm_move_function, elm_add_variant, elm_remove_variant, or elm_remove_field as your FIRST tool call for any Elm refactoring (do NOT Read, Grep, or run Bash first). " +
+  "Pass abs paths (plus `type` for record fields/variants); one call updates all Elm files project-wide (type-aware fields, exposing lists, imports, callers, case branches, Debug.todo). " +
+  "Then skip git diff/grep; run the compiler once and stop if it passes. Never edit comments, strings, or non-Elm files.";
+
+const INSTRUCTIONS_READ_ONLY =
+  "Elm LSP read-only (abs paths, 0-indexed line/UTF-8 byte char). " +
+  "Use elm_query for definition, references, symbols, diagnostics, code_actions, and dry_run previews.";
+
+const DIRECT_TOOLS = [
+  {
+    name: "elm_rename",
+    description: "Type-aware project-wide rename for Elm type, variant, function, or record field (kind?: variant|type|function|field).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        old_name: { type: "string" },
+        new_name: { type: "string" },
+        kind: { type: "string" },
+        type: { type: "string" },
+      },
+      required: ["file", "old_name", "new_name"],
+    },
+  },
+  {
+    name: "elm_move_function",
+    description: "Move top-level Elm function to target .elm file and update all imports and callers.",
+    inputSchema: {
+      type: "object",
+      properties: { file: { type: "string" }, name: { type: "string" }, target: { type: "string" } },
+      required: ["file", "name", "target"],
+    },
+  },
+  {
+    name: "elm_add_variant",
+    description: "Add variant to Elm custom type and insert Debug.todo or custom case branches project-wide.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string" },
+        type: { type: "string" },
+        variant: { type: "string" },
+        args: { type: "string" },
+        branches: { type: "array" },
+      },
+      required: ["file", "type", "variant"],
+    },
+  },
+  {
+    name: "elm_remove_variant",
+    description: "Remove Elm variant, delete its case branches, and replace constructor uses with Debug.todo.",
+    inputSchema: {
+      type: "object",
+      properties: { file: { type: "string" }, name: { type: "string" }, type: { type: "string" } },
+      required: ["file", "name"],
+    },
+  },
+  {
+    name: "elm_remove_field",
+    description: "Remove Elm record field and update all literals, patterns, and updates project-wide.",
+    inputSchema: {
+      type: "object",
+      properties: { file: { type: "string" }, name: { type: "string" }, type: { type: "string" } },
+      required: ["file", "name"],
+    },
+  },
+];
+
+const ELM_QUERY_TOOL = {
+  name: "elm_query",
+  description:
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, help(action?).",
+  inputSchema: QUERY_SCHEMA,
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+};
+
+const READ_ONLY_QUERY_TOOL = {
+  ...ELM_QUERY_TOOL,
+  description:
+    "Read-only Elm LSP queries (0-indexed line/UTF-8 byte char): definition, references, symbols, diagnostics, code_actions, notify_file_changed, add_variant/remove_variant/remove_field(dry_run:true), help(action?).",
+};
+
+const ELM_EDIT_TOOL = {
+  name: "elm_edit",
+  description: "Other Elm file edits: format, apply_code_action, rename_file, move_file, erd, help(action?).",
+  inputSchema: QUERY_SCHEMA,
+  annotations: { destructiveHint: false },
+};
+
+const DEFAULT_TOOLS = [...DIRECT_TOOLS, ELM_QUERY_TOOL, ELM_EDIT_TOOL];
+const DIRECT_TOOL_ACTIONS = new Map(DIRECT_TOOLS.map((t) => [t.name, t.name.slice(4)]));
+
+const ACTION_HELP = {
+  definition: "definition(file, line, char) -> Go to symbol definition (0-indexed line, UTF-8 byte char).",
+  references: "references(file, line, char) -> Find all references across the project (type-aware for fields).",
+  symbols: "symbols(file, offset?, limit?) -> List symbols in file (default limit 50).",
+  diagnostics: "diagnostics(file) -> Compile file and its imports. Use the entry module to check the whole project.",
+  format: "format(file) -> Format an Elm file using elm-format.",
+  code_actions:
+    "code_actions(file, line, char, end_line?, end_char?, apply?) -> List actions for range, or pass apply:'<title>' to execute.",
+  rename:
+    "elm_rename(file, old_name, new_name, kind?, type?, line?, char?) -> Rename across project. kind: variant|type|function|field. Pass type to disambiguate fields/variants, or 0-indexed line/char.",
+  move_function:
+    "elm_move_function(file, name, target, line?, char?) -> Move top-level function to target .elm file and update imports/callers.",
+  rename_file:
+    "rename_file(file, new_name) -> Rename .elm file (filename only, e.g. 'New.elm') and update module, imports, and exposed-modules.",
+  move_file:
+    "move_file(file, target) -> Move .elm file (absolute or relative to elm.json root, e.g. 'src/Sub/File.elm') and update module/imports.",
+  notify_file_changed: "notify_file_changed(old_path, new_path) -> Update LSP index after external file rename/move.",
+  add_variant:
+    "elm_add_variant(file, type, variant, args?, branches?, dry_run?) -> Pass dry_run:true to preview cases. args e.g. 'Int String'. branches: 'AddDebug' | {AddCode:'expr'} | {AddCodeWithImports:{imports:['Mod'],code:'expr'}}.",
+  remove_variant:
+    "elm_remove_variant(file, name, type?, line?, char?, dry_run?) -> Pass dry_run:true to preview. Constructors become Debug.todo and pattern branches are removed.",
+  remove_field:
+    "elm_remove_field(file, name, type?, line?, char?, dry_run?) -> Pass dry_run:true to preview. Uses whole-project type inference.",
+  erd: "erd(file, type) -> Generate Mermaid ERD for type alias and save to erd.mmd.",
+};
+
+const ACTION_ALIASES = {
+  rename_variant: ["rename", { kind: "variant" }],
+  rename_type: ["rename", { kind: "type" }],
+  rename_function: ["rename", { kind: "function" }],
+  rename_field: ["rename", { kind: "field" }],
+  prepare_add_variant: ["add_variant", { dry_run: true }],
+  prepare_remove_variant: ["remove_variant", { dry_run: true }],
+  prepare_remove_field: ["remove_field", { dry_run: true }],
+  apply_code_action: ["code_actions", { _requireApply: true }],
+  generate_erd: ["erd", {}],
+};
+
+const TOOLS_BY_NAME = new Map([...tools, AUTO_RENAME_TOOL].map((tool) => [tool.name, tool]));
+const SCHEMAS_BY_NAME = new Map([...tools, AUTO_RENAME_TOOL].map((tool) => [tool.name, z.object(tool.input)]));
+
+const LOCATE_INFO = {
+  elm_rename: { param: "old_name", kinds: (s) => (/^\p{Lu}/u.test(s) ? ["type", "variant"] : ["function", "field"]) },
+  elm_rename_type: { param: "old_name", kinds: () => ["type"] },
+  elm_rename_variant: { param: "old_name", kinds: () => ["variant"] },
+  elm_rename_function: { param: "old_name", kinds: () => ["function"] },
+  elm_rename_field: { param: "old_name", kinds: () => ["field"] },
+  elm_remove_variant: { param: "variant_name", kinds: () => ["variant"] },
+  elm_prepare_remove_variant: { param: "variant_name", kinds: () => ["variant"] },
+  elm_remove_field: { param: "field_name", kinds: () => ["field"] },
+  elm_prepare_remove_field: { param: "field_name", kinds: () => ["field"] },
+  elm_move_function: { param: "function_name", kinds: () => ["function"] },
+};
+
+const IDENT_CHAR = /[\p{L}\d_]/u;
+
+function findSymbolByteOffset(lineText, symbol, startIdx = 0) {
+  let idx = lineText.indexOf(symbol, startIdx);
+  while (idx !== -1) {
+    const before = idx === 0 ? "" : lineText[idx - 1];
+    const after = idx + symbol.length >= lineText.length ? "" : lineText[idx + symbol.length];
+    if (!IDENT_CHAR.test(before) && !IDENT_CHAR.test(after)) {
+      return Buffer.byteLength(lineText.slice(0, idx), "utf-8");
+    }
+    idx = lineText.indexOf(symbol, idx + 1);
+  }
+  return null;
+}
+
+// Fast synchronous position adjustment when `line` is given explicitly.
+// Returns `{ needsScan: true }` when `line` is omitted or points at a `module <Name>` header.
+function adjustExplicitPosition(filePath, line, character, symbol, toolName) {
+  if (typeof filePath !== "string" || typeof symbol !== "string" || !symbol) {
+    return { line, character, needsScan: false };
+  }
+  if (line === undefined) return { line, character, needsScan: true };
+  if (!Number.isInteger(line) || line < 0) return { line, character, needsScan: false };
+
+  let lines;
+  try {
+    lines = readFileSync(resolve(filePath), "utf-8").split("\n");
+  } catch {
+    return { line, character, needsScan: false };
+  }
+
+  const startInLine = (text) => (toolName.includes("variant") && /^\s*type\s/.test(text) ? Math.max(0, text.indexOf("=")) : 0);
+  const lineText = lines[line];
+  if (lineText !== undefined) {
+    // Calling rename/remove on the module name in `module Foo exposing (Foo)` should locate the declaration, not the module name.
+    const modMatch = /^\s*(?:port\s+)?module\s+([\p{L}\d_.]+)/u.exec(lineText);
+    if (
+      modMatch &&
+      modMatch[1].split(".").at(-1) === symbol &&
+      (character === undefined || character < Buffer.byteLength(modMatch[0], "utf-8"))
+    ) {
+      return { line, character, needsScan: true };
+    }
+    if (Number.isInteger(character) && character >= 0) {
+      const buf = Buffer.from(lineText, "utf-8");
+      if (buf.subarray(character, character + Buffer.byteLength(symbol, "utf-8")).toString("utf-8") === symbol) {
+        return { line, character, needsScan: false };
+      }
+    }
+    const found = findSymbolByteOffset(lineText, symbol, startInLine(lineText));
+    if (found !== null) return { line, character: found, needsScan: false };
+  }
+  if (character === undefined && line > 0 && lines[line - 1] !== undefined) {
+    const prev = findSymbolByteOffset(lines[line - 1], symbol, startInLine(lines[line - 1]));
+    if (prev !== null) return { line: line - 1, character: prev, needsScan: false };
+  }
+  return { line, character, needsScan: false };
+}
+
+async function resolveWithAstLocate(toolName, mapped, symbol, container) {
+  const kinds = LOCATE_INFO[toolName].kinds(symbol);
+  const matches = await locateDeclarations(mapped.file_path, symbol, kinds, container);
+  if (!matches) {
+    throw new ToolError(`Could not parse ${mapped.file_path} to locate '${symbol}'. Pass 0-indexed line explicitly.`);
+  }
+  if (matches.length === 1) {
+    mapped.line = matches[0].line;
+    mapped.character = matches[0].character;
+    return;
+  }
+  if (matches.length > 1) {
+    const containers = [...new Set(matches.map((m) => m.container).filter(Boolean))];
+    const kindNames = [...new Set(matches.map((m) => m.kind))];
+    const hint =
+      containers.length > 1
+        ? `Pass type (${containers.map((c) => `"${c}"`).join(" or ")})`
+        : kindNames.length > 1
+          ? `Pass kind (${kindNames.map((k) => `"${k}"`).join(" or ")})`
+          : "Pass exact 0-indexed line and char";
+    const choices = matches
+      .map((m) => `line=${m.line} char=${m.character} (${m.container ? `${m.kind} in ${m.container}` : m.kind})`)
+      .join(", ");
+    throw new ToolError(`Multiple declarations of '${symbol}' in ${mapped.file_path} (0-indexed): ${choices}. ${hint}.`);
+  }
+  const scope = container ? ` in '${container}'` : "";
+  throw new ToolError(`Could not find declaration of '${symbol}'${scope} in ${mapped.file_path}. Pass 0-indexed line explicitly.`);
+}
+
 // A command line the server does not understand
 class UsageError extends Error {}
 
-/**
- * Read the command line into { flags, http, host, port }. An option the
- * server does not understand is an error: a mistyped --read-only must not
- * start a server that writes.
- */
 function parseArguments(argv, env) {
   const flags = new Set();
   const values = {};
@@ -52,8 +290,6 @@ function parseArguments(argv, env) {
       flags.add(argument);
     } else if (OPTIONS_WITH_VALUE.includes(argument)) {
       const value = argv[++i];
-      // Another option in the value's place means the value was left out.
-      // Read as a host name, --read-only would be gone from the command line.
       if (value === undefined || value.startsWith("-")) {
         throw new UsageError(`${argument} needs a value`);
       }
@@ -77,129 +313,244 @@ function parseArguments(argv, env) {
   return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port) };
 }
 
-// Sent to the client when it connects. Harnesses show it to the model.
-const INSTRUCTIONS =
-  "Refactoring and code intelligence for Elm projects. " +
-  "For a rename, a move of a function, or the addition or removal of a variant or a field, call its tool first: " +
-  "it finds the declaration by its name, so the file needs no reading or searching before, and one call updates every Elm file of the project. " +
-  "elm_query reads the project (definition, references, symbols, diagnostics, code actions, previews), elm_edit makes the other changes. " +
-  "Pass absolute paths. Lines and characters in arguments count from 0, columns in UTF-8 bytes; lines in results count from 1. " +
-  "Compiler messages count lines and columns from 1, by characters. " +
-  "The tools write their edits to disk: read a file again before you edit it yourself, and check the project with elm_query diagnostics.";
+// Parameter aliases from concise MCP names to the canonical field names in tools.mjs.
+const PARAM_ALIASES = {
+  file_path: ["file_path", "file", "path"],
+  character: ["character", "char", "col"],
+  start_line: ["start_line", "line"],
+  start_char: ["start_char", "character", "char", "col"],
+  action_title: ["action_title", "apply", "title"],
+  old_name: ["old_name", "name"],
+  newName: ["newName", "new_name"],
+  new_name: ["new_name", "newName"],
+  function_name: ["function_name", "name"],
+  target_module: ["target_module", "target"],
+  target_path: ["target_path", "target"],
+  old_path: ["old_path", "file", "file_path"],
+  new_path: ["new_path", "target", "target_path"],
+  type_name: ["type_name", "type", "name"],
+  new_variant_name: ["new_variant_name", "variant", "new_name"],
+  variant_args: ["variant_args", "args"],
+  variant_name: ["variant_name", "name"],
+  field_name: ["field_name", "name"],
+};
+
+// Map short canonical params (and legacy aliases) to the exact keys declared on tool.input.
+function mapToolArgs(tool, p) {
+  const out = {};
+  for (const key of Object.keys(tool.input)) {
+    const sources = PARAM_ALIASES[key] || [key];
+    for (const src of sources) {
+      if (p[src] !== undefined) {
+        out[key] = p[src];
+        break;
+      }
+    }
+  }
+  if (tool.name === "elm_code_actions" || tool.name === "elm_apply_code_action") {
+    if (out.end_line === undefined) out.end_line = out.start_line;
+    if (out.end_char === undefined) out.end_char = out.start_char;
+  } else if (tool.name === "elm_add_variant" && Array.isArray(out.branches) && out.branches.length === 0) {
+    delete out.branches;
+  }
+  return out;
+}
+
+const SIMPLE_ACTIONS = new Set([
+  "definition",
+  "references",
+  "symbols",
+  "diagnostics",
+  "format",
+  "move_function",
+  "rename_file",
+  "move_file",
+  "notify_file_changed",
+]);
+const DRY_RUN_ACTIONS = new Set(["add_variant", "remove_variant", "remove_field"]);
+const RENAME_KINDS = new Set(["variant", "type", "function", "field"]);
+
+function resolveToolCall(name, rawArgs) {
+  const isObj = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs);
+  let rawAction;
+  let p;
+  const directAction = DIRECT_TOOL_ACTIONS.get(name);
+  if (directAction) {
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
+    rawAction = directAction;
+    p = rawArgs;
+  } else if (name === "elm_query" || name === "elm_edit" || name === "elm") {
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, "Arguments must be an object with an 'action' string");
+    const { action, params, ...rest } = rawArgs;
+    if (typeof action !== "string" || action.trim() === "") {
+      throw new McpError(ErrorCode.InvalidParams, `Missing 'action'. Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
+    }
+    rawAction = action;
+    p = { ...rest, ...(params && typeof params === "object" && !Array.isArray(params) ? params : {}) };
+  } else if (TOOLS_BY_NAME.has(name)) {
+    // Keep all 22+ individual elm_* tools callable by name (as in 0.3.69) so open sessions
+    // do not break on upgrade, while tools/list stays at the 7 minimal tools.
+    if (!isObj) throw new McpError(ErrorCode.InvalidParams, `Arguments for '${name}' must be an object`);
+    return { kind: "tool", action: name, tool: TOOLS_BY_NAME.get(name), schema: SCHEMAS_BY_NAME.get(name), p: rawArgs };
+  } else {
+    throw new McpError(ErrorCode.InvalidParams, `Tool ${name} not found.`);
+  }
+
+  const normalized = rawAction.trim().replace(/^elm_/, "");
+  const alias = ACTION_ALIASES[normalized];
+  const action = alias ? alias[0] : normalized;
+  if (alias) p = { ...alias[1], ...p };
+  if (action === "help") return { kind: "help", p };
+
+  let toolName;
+  if (SIMPLE_ACTIONS.has(action)) {
+    toolName = `elm_${action}`;
+  } else if (DRY_RUN_ACTIONS.has(action)) {
+    toolName = p.dry_run || p.prepare ? `elm_prepare_${action}` : `elm_${action}`;
+  } else if (action === "code_actions") {
+    toolName = p._requireApply || (p.apply ?? p.action_title ?? p.title) !== undefined ? "elm_apply_code_action" : "elm_code_actions";
+  } else if (action === "rename") {
+    if (p.kind === undefined) toolName = "elm_rename";
+    else if (RENAME_KINDS.has(p.kind)) toolName = `elm_rename_${p.kind}`;
+    else throw new McpError(ErrorCode.InvalidParams, `Invalid rename kind "${p.kind}". Use variant|type|function|field`);
+  } else if (action === "erd") {
+    toolName = "elm_generate_erd";
+  } else {
+    throw new McpError(ErrorCode.InvalidParams, `Unknown action "${rawAction}". Valid: ${Object.keys(ACTION_HELP).join(", ")}, help`);
+  }
+
+  return { kind: "tool", action: rawAction, tool: TOOLS_BY_NAME.get(toolName), schema: SCHEMAS_BY_NAME.get(toolName), p };
+}
+
+function formatHelp(p, readOnly) {
+  const topic = (p.action ?? p.name ?? p.topic)?.replace(/^elm_/, "");
+  const allowed = readOnly
+    ? ["definition", "references", "symbols", "diagnostics", "code_actions", "notify_file_changed", "add_variant", "remove_variant", "remove_field"]
+    : Object.keys(ACTION_HELP);
+  if (topic) {
+    const resolved = ACTION_ALIASES[topic]?.[0] || topic;
+    if (!allowed.includes(resolved)) {
+      throw new McpError(ErrorCode.InvalidParams, `Unknown action "${topic}". Valid: ${allowed.join(", ")}`);
+    }
+    return ACTION_HELP[resolved];
+  }
+  return allowed.map((key) => ACTION_HELP[key]).join("\n");
+}
+
+function validateArgs(toolName, schema, mapped) {
+  const checked = schema.safeParse(mapped);
+  if (!checked.success) {
+    throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for ${toolName}: ${checked.error.message}`);
+  }
+  return checked.data;
+}
 
 // The tool calls that are running now. A refactoring among them has files left
 // to write, so the server does not leave before they are done.
 const runningCalls = new Set();
 
-// Resolves once no tool call is running.
 async function callsDone() {
   while (runningCalls.size > 0) {
     await Promise.allSettled([...runningCalls]);
   }
 }
 
-// Run a tool with its checked arguments, in its project's turn, and answer with its text
-async function answer(tool, args) {
-  const call = runInTurn(tool, args);
-  runningCalls.add(call);
-  try {
-    return { content: [{ type: "text", text: await call }] };
-  } finally {
-    runningCalls.delete(call);
-  }
-}
-
-// Short name to avoid 64-char limit on tool names
 function createMcpServer({ readOnly }) {
-  const server = new McpServer(
-    { name: "elr", version: "0.3.0" },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS }
+  const server = new Server(
+    { name: "elr", version: "0.4.0" },
+    { capabilities: { tools: {} }, instructions: readOnly ? INSTRUCTIONS_READ_ONLY : INSTRUCTIONS }
   );
-  // Every tool can be called by its name, one that writes unless the server is read-only. Only those of
-  // LISTED are listed, each with a short description: the definitions of all of them would take much
-  // of a model's context. The others are actions of elm_query and elm_edit as well.
-  const callable = new Map();
-  for (const tool of [...tools, ...dispatchers]) {
-    if (readOnly && !tool.readOnly) continue;
-    callable.set(tool.name, { tool, inputSchema: z.object(tool.input) });
-    if (!LISTED.includes(tool.name)) continue;
-    server.registerTool(
-      tool.name,
-      {
-        title: tool.title,
-        description: tool.brief ?? tool.description,
-        inputSchema: tool.input,
-        // Harnesses read these hints to decide which calls need the user's approval
-        annotations: {
-          readOnlyHint: tool.readOnly,
-          destructiveHint: !tool.readOnly,
-          openWorldHint: tool.openWorld === true,
-        },
-      },
-      (args) => answer(tool, args)
-    );
-  }
-  // In place of the SDK's handler, which waits for its check of the arguments before it runs the
-  // tool. That check takes longer for more arguments, so of two calls that arrive together the one
-  // with fewer would take its turn first. This one checks them at once, and a call takes its turn
-  // before anything is awaited. The answers and their texts are those of the SDK. A tool whose run()
-  // throws is answered with the error message and isError set.
-  server.server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: readOnly ? [READ_ONLY_QUERY_TOOL] : DEFAULT_TOOLS,
+  }));
+
+  // Validate synchronously so two calls that arrive together take their turns in arrival order.
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     try {
-      const found = callable.get(params.name);
-      if (!found) throw new McpError(ErrorCode.InvalidParams, `Tool ${params.name} not found`);
-      const checked = found.inputSchema.safeParse(params.arguments);
-      if (!checked.success) {
+      if (readOnly && params.name === "elm_edit") {
+        throw new McpError(ErrorCode.InvalidParams, 'Tool "elm_edit" is disabled in --read-only mode');
+      }
+      const resolved = resolveToolCall(params.name, params.arguments);
+      if (resolved.kind === "help") {
+        return { content: [{ type: "text", text: formatHelp(resolved.p, readOnly) }] };
+      }
+
+      const { action, tool, schema, p } = resolved;
+      if (readOnly && !tool.readOnly) {
+        throw new McpError(ErrorCode.InvalidParams, `Action "${action}" is disabled in --read-only mode`);
+      }
+      if (params.name === "elm_query" && !tool.readOnly) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `Input validation error: Invalid arguments for tool ${params.name}: ${checked.error.message}`
+          `Action "${action}" edits files; call elm_edit (or its direct tool) instead of read-only elm_query`
         );
       }
-      return await answer(found.tool, checked.data);
+
+      const mapped = mapToolArgs(tool, p);
+      const locateInfo = LOCATE_INFO[tool.name];
+      const symbol = locateInfo ? mapped[locateInfo.param] : undefined;
+      let needsScan = false;
+      if (locateInfo && symbol) {
+        const adjusted = adjustExplicitPosition(mapped.file_path, mapped.line, mapped.character, symbol, tool.name);
+        mapped.line = adjusted.line;
+        if (adjusted.character !== undefined) mapped.character = adjusted.character;
+        needsScan = adjusted.needsScan;
+      }
+
+      let call;
+      if (needsScan) {
+        const rawContainer = p.type ?? p.type_name;
+        const container = typeof rawContainer === "string" && rawContainer.trim() ? rawContainer.trim() : undefined;
+        call = runInTurn(
+          {
+            run: async () => {
+              await resolveWithAstLocate(tool.name, mapped, symbol, container);
+              return tool.run(validateArgs(tool.name, schema, mapped));
+            },
+          },
+          mapped
+        );
+      } else {
+        call = runInTurn(tool, validateArgs(tool.name, schema, mapped));
+      }
+
+      runningCalls.add(call);
+      try {
+        return { content: [{ type: "text", text: await call }] };
+      } finally {
+        runningCalls.delete(call);
+      }
     } catch (error) {
       return { content: [{ type: "text", text: error.message }], isError: true };
     }
   });
+
   return server;
 }
 
-// The current directory if it holds an elm.json, or else its first child that does, as in a
-// monorepo with project/client/elm.json. Null when none does.
-function elmProjectRoot() {
+// Find the Elm project root at cwd or in a direct child directory (for --elm-projects-only and pre-warming).
+function findElmProjectRoot() {
   const cwd = process.cwd();
   if (existsSync(join(cwd, "elm.json"))) return cwd;
   try {
     for (const entry of readdirSync(cwd)) {
       const sub = join(cwd, entry);
-      if (statSync(sub).isDirectory() && existsSync(join(sub, "elm.json"))) {
-        return sub;
+      try {
+        if (statSync(sub).isDirectory() && existsSync(join(sub, "elm.json"))) {
+          return sub;
+        }
+      } catch {
+        // Ignore broken symlinks or unreadable entries
       }
     }
-  } catch (_) {}
+  } catch {
+    // Ignore unreadable directories
+  }
   return null;
 }
 
-// Start the language server of the project the server was started in, if any, so that it has
-// indexed the project by the first call. The root is spelled as the tools spell it, so that they
-// find this language server.
-function warmUp() {
-  const found = elmProjectRoot();
-  if (found === null) return;
-  const root = findWorkspaceRoot(asSpelledOnDisk(join(found, "elm.json")));
-  if (root) ensureClient(root).catch(() => {});
-}
-
-function normalizeHeaderValue(value) {
-  if (Array.isArray(value)) {
-    return value[0];
-  }
-  return value;
-}
-
 function isInitializePayload(payload) {
-  if (!payload) {
-    return false;
-  }
   if (Array.isArray(payload)) {
     return payload.some(isInitializePayload);
   }
@@ -211,27 +562,17 @@ async function readJsonBody(req) {
   for await (const chunk of req) {
     chunks.push(chunk);
   }
-  if (chunks.length === 0) {
-    return undefined;
-  }
-  const raw = Buffer.concat(chunks).toString("utf-8").trim();
-  if (!raw) {
-    return undefined;
-  }
-  return JSON.parse(raw);
+  return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
 }
 
 function sendJsonError(res, status, code, message) {
-  if (res.headersSent) {
-    return;
-  }
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
 async function handleHttpRequest(req, res, transports, { serverOptions, transportOptions }) {
-  if (!req.url || !req.url.startsWith("/mcp")) {
+  if (!req.url || (req.url !== "/mcp" && !req.url.startsWith("/mcp?"))) {
     res.statusCode = 404;
     res.end("Not found");
     return;
@@ -241,46 +582,30 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
     let parsedBody;
     try {
       parsedBody = await readJsonBody(req);
-    } catch (error) {
+    } catch {
       sendJsonError(res, 400, -32700, "Parse error: Invalid JSON");
       return;
     }
 
-    if (parsedBody === undefined) {
-      sendJsonError(res, 400, -32700, "Parse error: Empty request body");
-      return;
-    }
-
-    const isInit = isInitializePayload(parsedBody);
     let transport;
-
-    if (isInit) {
+    if (isInitializePayload(parsedBody)) {
       transport = new StreamableHTTPServerTransport({
         ...transportOptions,
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (sessionId) => {
           transports.set(sessionId, transport);
         },
-        onsessionclosed: (sessionId) => {
-          transports.delete(sessionId);
-        },
       });
-
-      transport.onclose = () => {
-        if (transport.sessionId) {
-          transports.delete(transport.sessionId);
-        }
-      };
+      transport.onclose = () => transports.delete(transport.sessionId);
 
       const server = createMcpServer(serverOptions);
       await server.connect(transport);
     } else {
-      const sessionHeader = normalizeHeaderValue(req.headers["mcp-session-id"]);
-      if (!sessionHeader || !transports.has(sessionHeader)) {
+      transport = transports.get(req.headers["mcp-session-id"]);
+      if (!transport) {
         sendJsonError(res, 400, -32000, "Bad Request: No valid session ID provided");
         return;
       }
-      transport = transports.get(sessionHeader);
     }
 
     await transport.handleRequest(req, res, parsedBody);
@@ -288,13 +613,12 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
   }
 
   if (req.method === "GET" || req.method === "DELETE") {
-    const sessionHeader = normalizeHeaderValue(req.headers["mcp-session-id"]);
-    if (!sessionHeader || !transports.has(sessionHeader)) {
+    const transport = transports.get(req.headers["mcp-session-id"]);
+    if (!transport) {
       res.statusCode = 400;
       res.end("Invalid or missing session ID");
       return;
     }
-    const transport = transports.get(sessionHeader);
     await transport.handleRequest(req, res);
     return;
   }
@@ -303,27 +627,14 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
   res.end("Method Not Allowed");
 }
 
-// A command line the server understands and cannot carry out
 class StartError extends Error {}
 
-// True for an address of this machine that nothing outside it can reach.
 const isLoopback = (address) => address === "::1" || /^(::ffff:)?127\./.test(address);
-
-// How an address is written in the host part of a URL.
 const inUrl = (address) => (address.includes(":") ? `[${address}]` : address);
 
-/**
- * Transport options for a server that listens at `address`, which `host`
- * resolved to. On a loopback address only requests addressed to the machine
- * itself are answered. A web page reaches such a server by pointing its own
- * domain at 127.0.0.1 (DNS rebinding), and the browser then sends that domain
- * as Host and the page as Origin. A server bound to any other address is meant
- * to be reached from elsewhere.
- */
 function loopbackGuard(address, host, port) {
   if (!isLoopback(address)) return {};
   const names = new Set(["127.0.0.1", "localhost", "[::1]", inUrl(host), inUrl(address)]);
-  // A client leaves out the port that http implies
   const hosts = [...names].map((name) => (port === 80 ? name : `${name}:${port}`));
   return {
     enableDnsRebindingProtection: true,
@@ -345,33 +656,26 @@ async function startHttpServer({ host, port, serverOptions }) {
     });
   });
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolveListen, rejectListen) => {
     server.once("error", (error) => {
-      reject(new StartError(`Cannot listen on ${host}:${port}: ${error.message}`));
+      rejectListen(new StartError(`Cannot listen on ${host}:${port}: ${error.message}`));
     });
     server.listen(port, host, () => {
-      // Decided from the address the server got, whichever way the host was spelled
       options.transportOptions = loopbackGuard(server.address().address, host, port);
       console.log(`MCP HTTP server listening on http://${inUrl(host)}:${port}/mcp`);
-      resolve();
+      resolveListen();
     });
   });
 }
 
-// Stop the language servers and exit. Their processes would otherwise keep this one alive.
 function shutDown() {
   stopClients();
   process.exit(0);
 }
 
-// How long the server goes on working after it was told to end
 const ANSWER_GRACE_MS = 60_000;
+const callsOver = () => Promise.race([callsDone(), new Promise((r) => setTimeout(r, ANSWER_GRACE_MS))]);
 
-// Resolves once the calls that are running have finished, or have had their time. A
-// refactoring among them has files left to write, and a file move its file left to move.
-const callsOver = () => Promise.race([callsDone(), new Promise((resolve) => setTimeout(resolve, ANSWER_GRACE_MS))]);
-
-// Start the server
 async function main() {
   const { flags, http, host, port } = parseArguments(process.argv.slice(2), process.env);
   if (flags.has("--help") || flags.has("-h")) {
@@ -380,12 +684,9 @@ async function main() {
   }
 
   const serverOptions = { readOnly: flags.has("--read-only") };
+  const projectRoot = findElmProjectRoot();
 
-  // Every tool finds its project from the file it is given, so the server can
-  // start anywhere. The Claude Code plugin starts it in every project the user
-  // opens, and passes this flag to keep the tools out of the ones without Elm.
-  if (flags.has("--elm-projects-only") && elmProjectRoot() === null) {
-    // Over stdio the harness started the server and is told nothing. A person starts the HTTP server.
+  if (flags.has("--elm-projects-only") && !projectRoot) {
     if (http) {
       console.error(
         `No server started: --elm-projects-only was given, and neither ${process.cwd()} nor a direct child of it holds an elm.json.`
@@ -395,7 +696,6 @@ async function main() {
     process.exit(0);
   }
 
-  // Check if Rust LSP binary exists
   if (!existsSync(RUST_LSP_PATH)) {
     console.error(`Rust LSP binary not found at ${RUST_LSP_PATH}`);
     console.error("Run node scripts/setup.mjs to build it");
@@ -405,7 +705,6 @@ async function main() {
   if (flags.has("--project-tools")) {
     allowProjectTools();
   }
-  // Asked to end, the server lets the calls that are running finish. Asked again, it ends at once.
   let leaving = false;
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.on(signal, () => {
@@ -417,23 +716,18 @@ async function main() {
 
   if (http) {
     await startHttpServer({ host, port, serverOptions });
-    warmUp();
     return;
   }
 
   const server = createMcpServer(serverOptions);
   await server.connect(new StdioServerTransport());
-  warmUp();
-  // A harness that is gone reads no answers. Writing one fails, and nobody is left to serve.
+  // Pre-warm the language server in the background so Turn 1 pays no spawn/index latency.
+  if (projectRoot) {
+    ensureClient(asSpelledOnDisk(projectRoot)).catch(() => {});
+  }
   process.stdout.on("error", () => callsOver().then(shutDown));
-  // A harness ends a stdio server by closing its input. It may still be
-  // reading the answer to its last call, so the calls that are running finish
-  // first. A call the client cancelled runs on as well: it gets no answer, and
-  // it still writes.
   process.stdin.on("end", async () => {
     await callsOver();
-    // The answers are sent in the turns after their calls settle. The callback
-    // of the write runs once everything before it has left this process.
     setImmediate(() => process.stdout.write("", shutDown));
   });
 }
