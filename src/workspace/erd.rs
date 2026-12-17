@@ -236,8 +236,8 @@ impl Workspace {
 
         // First: resolve via `from_uri`'s own module & imports
         if let Some(sym) = self.find_definition_from(from_uri, qualifier, type_name) {
-            if let Some((tree, source)) = self.parsed.get(sym.definition_uri.as_str()) {
-                if let Some(fields) = self.find_type_fields_in_tree(tree, source, type_name) {
+            if let Some((tree, source)) = self.parse_uri(sym.definition_uri.as_str()) {
+                if let Some(fields) = self.find_type_fields_in_tree(&tree, &source, type_name) {
                     return Some((sym.definition_uri.clone(), sym.module_name.clone(), fields));
                 }
             }
@@ -250,21 +250,31 @@ impl Workspace {
             return None;
         }
 
-        // Fallback for `Id XxxId` or root lookup: prefer the file's module, then all modules
+        // Fallback for `Id XxxId` or root lookup: prefer the file's module, then all modules,
+        // sorted deterministically by module name so HashMap iteration order never varies output.
         let module_hint = self.get_module_name_from_uri(from_uri);
         let nested = format!(".{}", module_hint);
-        self.modules
+        let mut candidates: Vec<(bool, &super::ElmModule)> = self
+            .modules
             .values()
-            .filter(|module| {
-                module.module_name == module_hint || module.module_name.ends_with(&nested)
+            .filter(|module| module.symbols.iter().any(|s| s.name == type_name))
+            .map(|module| {
+                let is_hint =
+                    module.module_name == module_hint || module.module_name.ends_with(&nested);
+                (!is_hint, module)
             })
-            .chain(self.modules.values())
-            .find_map(|module| {
-                let uri = Url::from_file_path(&module.path).ok()?;
-                let (tree, source) = self.parsed.get(uri.as_str())?;
-                let fields = self.find_type_fields_in_tree(tree, source, type_name)?;
-                Some((uri, module.module_name.clone(), fields))
-            })
+            .collect();
+        candidates.sort_by(|(a_other, a_mod), (b_other, b_mod)| {
+            a_other
+                .cmp(b_other)
+                .then_with(|| a_mod.module_name.cmp(&b_mod.module_name))
+        });
+        candidates.into_iter().find_map(|(_, module)| {
+            let uri = Url::from_file_path(&module.path).ok()?;
+            let (tree, source) = self.parse_uri(uri.as_str())?;
+            let fields = self.find_type_fields_in_tree(&tree, &source, type_name)?;
+            Some((uri, module.module_name.clone(), fields))
+        })
     }
 
     /// Find fields for a type in a parsed tree - handles both type aliases and custom types with record constructors
@@ -575,5 +585,28 @@ mod tests {
             item.fields,
             vec![("rightField".to_string(), "String".to_string())]
         );
+    }
+
+    #[test]
+    fn erd_fallback_resolution_is_deterministic_across_modules() {
+        // When `Model` is looked up from a file that does not declare it, fallback
+        // resolves deterministically by sorted module name rather than HashMap order.
+        let zebra = "module Zebra exposing (Model)\n\ntype alias Model = { z : Int }\n";
+        let alpha = "module Alpha exposing (Model)\n\ntype alias Model = { a : String }\n";
+        let page = "module Page exposing (other)\n\nother : Int\nother = 1\n";
+        let (dir, workspace) = project(&[
+            ("Zebra.elm", zebra),
+            ("Alpha.elm", alpha),
+            ("Page.elm", page),
+        ]);
+        let page_uri = uri_of(&dir, "Page.elm");
+        for _ in 0..5 {
+            let erd = workspace.generate_erd("Model", &page_uri).unwrap();
+            let model = erd.entities.iter().find(|e| e.name == "Model").unwrap();
+            assert_eq!(
+                model.fields,
+                vec![("a".to_string(), "String".to_string())]
+            );
+        }
     }
 }

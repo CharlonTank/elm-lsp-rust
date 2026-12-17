@@ -4,14 +4,17 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tower_lsp::lsp_types::*;
 use walkdir::WalkDir;
 
 use crate::document::ElmSymbol;
+use crate::elm_scan::{scan_elm_file, ScannedFile};
 use crate::field_inference::PackageCache;
-use crate::parser::{child_of_kind, range_of, ElmParser};
+use crate::parallel::in_parallel;
+use crate::parser::{child_of_kind, range_of, ElmParser, TreeCache};
+use symbol_table::SymbolTable;
 
 mod bindings;
 mod code_actions;
@@ -20,6 +23,7 @@ mod field_operations;
 mod file_operations;
 mod move_function;
 mod resolve;
+mod symbol_table;
 #[cfg(test)]
 mod test_support;
 mod types;
@@ -75,6 +79,39 @@ fn compiler_version(compiler: &str) -> Option<String> {
         .insert(compiler.to_string(), version.clone());
     version
 }
+
+/// Indexed metadata of a source file (obtained by fast scanning or tree-sitter fallback).
+pub struct Parsed {
+    pub module_name: Option<String>,
+    pub imports: Vec<ImportInfo>,
+    pub exposing: ExposingInfo,
+    pub symbols: Vec<ElmSymbol>,
+    /// Optional syntax tree when a tree-sitter fallback ran (never retained across the whole index).
+    pub tree: Option<Arc<tree_sitter::Tree>>,
+}
+
+/// A source file as the index takes it in, scanned where it can be
+struct ReadFile {
+    uri: Url,
+    content: Arc<str>,
+    parsed: Option<Parsed>,
+}
+
+/// Read and scan one source file without retaining a syntax tree
+fn read_file(parser: &ElmParser, path: &Path) -> anyhow::Result<ReadFile> {
+    let content: Arc<str> = Arc::from(std::fs::read_to_string(path)?);
+    let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
+    let parsed = Workspace::scan_or_parse_file(parser, &content);
+    Ok(ReadFile {
+        uri,
+        content,
+        parsed,
+    })
+}
+
+/// How many files are read and scanned at once before they enter the index,
+/// at startup and after changes.
+pub const FILES_PER_GROUP: usize = 64;
 
 /// The directories of ELM_HOME where the compiler that builds the project
 /// keeps the packages it downloads, then the one of elm 0.19.1. Each compiler
@@ -369,6 +406,8 @@ pub struct ElmModule {
     pub symbols: Vec<ElmSymbol>,
     pub imports: Vec<ImportInfo>,
     pub exposing: ExposingInfo,
+    /// The numbers of the symbols in `Workspace::symbols`
+    symbol_numbers: std::ops::Range<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -519,10 +558,14 @@ pub struct Workspace {
     pub root_path: PathBuf,
     pub source_dirs: Vec<PathBuf>,
     pub modules: HashMap<String, ElmModule>,
-    pub symbols: HashMap<String, Vec<GlobalSymbol>>,
+    pub symbols: SymbolTable,
+    /// The name of the module that each file in `modules` holds, by its path
+    module_at: HashMap<PathBuf, String>,
     pub parser: ElmParser,
-    /// The syntax tree and the text of each file of the index, by its URI
-    parsed: HashMap<String, (tree_sitter::Tree, String)>,
+    /// The text of each file of the index, by its URI (no persistent syntax trees).
+    sources: HashMap<String, Arc<str>>,
+    /// Bounded LRU cache of syntax trees parsed on demand.
+    tree_cache: Mutex<TreeCache>,
     pub is_lamdera_project: bool,
     /// Symbols from external packages (indexed lazily on first lookup)
     external_symbols: OnceLock<HashMap<String, Vec<GlobalSymbol>>>,
@@ -555,9 +598,11 @@ impl Workspace {
             root_path,
             source_dirs: Vec::new(),
             modules: HashMap::new(),
-            symbols: HashMap::new(),
+            symbols: SymbolTable::default(),
+            module_at: HashMap::new(),
             parser: ElmParser::new(),
-            parsed: HashMap::new(),
+            sources: HashMap::new(),
+            tree_cache: Mutex::new(TreeCache::default()),
             is_lamdera_project: false,
             external_symbols: OnceLock::new(),
             package_cache: PackageCache::default(),
@@ -722,40 +767,38 @@ impl Workspace {
                 }
             }
         }
-        let mut parser = ElmParser::new();
-        for package in &packages {
-            for entry in WalkDir::new(package).into_iter().flatten() {
-                if entry.path().extension().is_some_and(|ext| ext == "elm") {
-                    self.index_external_file(&mut parser, entry.path(), &mut symbols);
+        let files: Vec<PathBuf> = packages
+            .iter()
+            .flat_map(|package| WalkDir::new(package).into_iter().flatten())
+            .map(|entry| entry.into_path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "elm"))
+            .collect();
+        // Read on several threads, and entered in the order of the files
+        let read = in_parallel(&files, |path| self.read_external_file(path));
+        for (module_name, uri, file_symbols) in read.into_iter().flatten() {
+            for symbol in file_symbols {
+                let global = GlobalSymbol::new(&symbol, &module_name, &uri);
+                for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
+                    symbols.entry(name).or_default().push(global.clone());
                 }
             }
         }
         symbols
     }
 
-    /// Enter the symbols of a package's file, under their names alone and
-    /// with the module in front
-    fn index_external_file(
-        &self,
-        parser: &mut ElmParser,
-        path: &Path,
-        out: &mut HashMap<String, Vec<GlobalSymbol>>,
-    ) {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let (Ok(uri), Some(tree)) = (Url::from_file_path(path), parser.parse(&content)) else {
-            return;
-        };
-        let Some(module_name) = self.extract_module_name(&tree, &content) else {
-            return;
-        };
-        for symbol in parser.extract_symbols(&tree, &content) {
-            let global = GlobalSymbol::new(&symbol, &module_name, &uri);
-            for name in [format!("{}.{}", module_name, symbol.name), symbol.name] {
-                out.entry(name).or_default().push(global.clone());
-            }
+    /// The module name, the URI and the symbols of a package's file, which
+    /// enter the index under their names alone and with the module in front
+    fn read_external_file(&self, path: &Path) -> Option<(String, Url, Vec<ElmSymbol>)> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let uri = Url::from_file_path(path).ok()?;
+        if let Some(scanned) = scan_elm_file(&content) {
+            return Some((scanned.module_name?, uri, scanned.symbols));
         }
+        let tree = self.parser.parse(&content)?;
+        let module_name = Self::extract_module_name_from(&tree, &content)?;
+        let mut symbols = self.parser.extract_symbols(&tree, &content);
+        symbols.retain(|s| s.is_top_level);
+        Some((module_name, uri, symbols))
     }
 
     /// What elm.json holds, nothing where there is none
@@ -771,6 +814,7 @@ impl Workspace {
     /// because the answer is short of it.
     fn source_files(&mut self) -> Vec<PathBuf> {
         let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut hidden = Vec::new();
 
         for source_dir in &self.source_dirs {
@@ -808,7 +852,12 @@ impl Workspace {
                 // Links are followed, so a link to nothing is left out, such as one
                 // to a module that is still to be generated
                 match file_at(path) {
-                    Ok(()) => files.push(path.to_path_buf()),
+                    Ok(()) => {
+                        let path_buf = path.to_path_buf();
+                        if seen.insert(path_buf.clone()) {
+                            files.push(path_buf);
+                        }
+                    }
                     Err(Absent::Gone) => {}
                     Err(Absent::Hidden(reason)) => hidden.push((path.to_path_buf(), reason)),
                 }
@@ -977,7 +1026,7 @@ impl Workspace {
     /// from its own walk, or that is gone, is passed over.
     pub fn adopt(&mut self, paths: &[PathBuf]) {
         for path in paths {
-            if self.modules.values().any(|module| module.path == *path) {
+            if self.module_at.contains_key(path) {
                 continue;
             }
             match std::fs::read_to_string(path) {
@@ -1044,10 +1093,19 @@ impl Workspace {
 
         self.unreadable.clear();
         self.displaced.clear();
-        for path in files_to_index {
-            if let Err(e) = self.index_file(&path) {
-                tracing::warn!("Failed to index {:?}: {}", path, e);
-                self.mark_unreadable(&path, e.to_string());
+        // The files are read and parsed on several threads, a group at a time,
+        // and entered into the index one by one in their order, as a single
+        // thread would
+        for group in files_to_index.chunks(FILES_PER_GROUP) {
+            let read = in_parallel(group, |path| read_file(&self.parser, path));
+            for (path, file) in group.iter().zip(read) {
+                match file {
+                    Ok(file) => self.enter_parsed_file(&file.uri, path, file.content, file.parsed),
+                    Err(e) => {
+                        tracing::warn!("Failed to index {:?}: {}", path, e);
+                        self.mark_unreadable(path, e.to_string());
+                    }
+                }
             }
         }
 
@@ -1055,20 +1113,96 @@ impl Workspace {
     }
 
     /// Index a single file
+    #[cfg(test)]
     pub fn index_file(&mut self, path: &Path) -> anyhow::Result<()> {
-        let content = std::fs::read_to_string(path)?;
-        let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-        self.enter_file(&uri, path, &content);
+        let file = read_file(&self.parser, path)?;
+        self.enter_parsed_file(&file.uri, path, file.content, file.parsed);
         Ok(())
     }
 
-    /// Read a file that the index holds nothing of into it
-    fn enter_file(&mut self, uri: &Url, path: &Path, content: &str) {
-        let Some(tree) = self.parser.parse(content) else {
+    /// Fast-scan a file's module header, imports, exposing list, and top-level
+    /// symbols without building a tree-sitter AST, falling back to tree-sitter
+    /// when syntax looks malformed.
+    pub fn scan_or_parse_file(parser: &ElmParser, content: &str) -> Option<Parsed> {
+        if let Some(ScannedFile {
+            module_name,
+            imports,
+            exposing,
+            symbols,
+        }) = scan_elm_file(content)
+        {
+            return Some(Parsed {
+                module_name,
+                imports,
+                exposing,
+                symbols,
+                tree: None,
+            });
+        }
+        Self::parse_file(parser, content)
+    }
+
+    /// Parse a file with tree-sitter and extract its header and symbols.
+    pub fn parse_file(parser: &ElmParser, content: &str) -> Option<Parsed> {
+        let tree = parser.parse(content)?;
+        let symbols = parser.extract_symbols(&tree, content);
+        let module_name = Self::extract_module_name_from(&tree, content);
+        let imports = Self::extract_imports_from(&tree, content);
+        let exposing = Self::extract_exposing_from(&tree, content);
+        Some(Parsed {
+            module_name,
+            imports,
+            exposing,
+            symbols,
+            tree: Some(Arc::new(tree)),
+        })
+    }
+
+    /// Source text of an indexed file by URI.
+    pub fn source_of(&self, uri: &str) -> Option<&str> {
+        self.sources.get(uri).map(Arc::as_ref)
+    }
+
+    /// Shared source text handle of an indexed file by URI.
+    pub fn source_arc(&self, uri: &str) -> Option<Arc<str>> {
+        self.sources.get(uri).cloned()
+    }
+
+    /// Parse (or retrieve from the byte-budgeted LRU cache) the syntax tree and
+    /// source text of an indexed file.
+    pub fn parse_uri(&self, uri: &str) -> Option<(Arc<tree_sitter::Tree>, Arc<str>)> {
+        let source = self.sources.get(uri)?.clone();
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            if let Some(tree) = cache.get(uri, &source) {
+                return Some((tree, source));
+            }
+        }
+        let tree = Arc::new(self.parser.parse(&source)?);
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.insert(uri.to_string(), Arc::clone(&source), Arc::clone(&tree));
+        }
+        Some((tree, source))
+    }
+
+    /// Read a file that the index holds nothing of into it, scanned/parsed already.
+    fn enter_parsed_file(
+        &mut self,
+        uri: &Url,
+        path: &Path,
+        content: Arc<str>,
+        parsed: Option<Parsed>,
+    ) {
+        let Some(Parsed {
+            module_name,
+            imports,
+            exposing,
+            symbols,
+            tree,
+        }) = parsed
+        else {
             return;
         };
-        let module_name = self
-            .extract_module_name(&tree, content)
+        let module_name = module_name
             .or_else(|| self.module_name_at(path).ok())
             .unwrap_or_else(|| {
                 path.file_stem()
@@ -1080,23 +1214,32 @@ impl Workspace {
             self.displaced.insert(path.to_path_buf(), module_name);
             return;
         }
-        let symbols = self.parser.extract_symbols(&tree, content);
-        let imports = self.extract_imports(&tree, content);
-        let exposing = self.extract_exposing(&tree, content);
-        self.parsed
-            .insert(uri.to_string(), (tree, content.to_string()));
-        for symbol in &symbols {
-            self.symbols
-                .entry(symbol.name.clone())
-                .or_default()
-                .push(GlobalSymbol::new(symbol, &module_name, uri));
+        let uri_str = uri.to_string();
+        self.sources.insert(uri_str.clone(), Arc::clone(&content));
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            if let Some(tree) = tree {
+                cache.insert(uri_str, content, tree);
+            } else {
+                cache.remove(&uri_str);
+            }
         }
+        // Only top-level declarations belong in the module/global symbol tables;
+        // local `let` bindings stay on `Document.symbols` for documentSymbol queries.
+        let top_level_symbols: Vec<ElmSymbol> =
+            symbols.into_iter().filter(|s| s.is_top_level).collect();
+        let first = self.symbols.next_number();
+        for symbol in &top_level_symbols {
+            self.symbols
+                .insert(GlobalSymbol::new(symbol, &module_name, uri));
+        }
+        let symbol_numbers = first..self.symbols.next_number();
         self.enter_module(ElmModule {
             path: path.to_path_buf(),
             module_name,
-            symbols,
+            symbols: top_level_symbols,
             imports,
             exposing,
+            symbol_numbers,
         });
     }
 
@@ -1141,26 +1284,39 @@ impl Workspace {
 
     /// Take the symbols and the text of one file out of the index. They are told by the file they come from, not by the name of
     /// their module, which another file can declare as well.
-    fn drop_contents(&mut self, uri: &Url) {
-        for symbols in self.symbols.values_mut() {
-            symbols.retain(|s| s.definition_uri != *uri);
+    /// `module` is the module of the file, whose symbols are the ones the
+    /// index holds for it.
+    fn drop_contents(&mut self, uri: &Url, module: &ElmModule) {
+        for symbol in &module.symbols {
+            self.symbols
+                .remove(&symbol.name, &module.symbol_numbers, uri);
         }
-        self.parsed.remove(uri.as_str());
+        self.sources.remove(uri.as_str());
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.remove(uri.as_str());
+        }
     }
 
     /// Take a file out of the index, with the module name if it holds one,
     /// which is returned.
     fn drop_file(&mut self, uri: &Url, path: &Path) -> Option<String> {
-        let module_name = self
-            .modules
-            .iter()
-            .find(|(_, m)| m.path == path)
-            .map(|(name, _)| name.clone());
-        if let Some(module_name) = &module_name {
-            self.modules.remove(module_name);
+        let module_name = self.module_at.remove(path);
+        if let Some(module) = module_name
+            .as_ref()
+            .and_then(|name| self.modules.remove(name))
+        {
+            self.drop_contents(uri, &module);
+        } else {
+            // A file that holds no module, as one that waits for a name, has no
+            // symbols in the index, unless it was entered under another spelling
+            if self.sources.remove(uri.as_str()).is_some() {
+                self.symbols.remove_everywhere(uri);
+            }
+            if let Ok(mut cache) = self.tree_cache.lock() {
+                cache.remove(uri.as_str());
+            }
         }
         self.displaced.remove(path);
-        self.drop_contents(uri);
         module_name
     }
 
@@ -1171,13 +1327,21 @@ impl Workspace {
     /// leaves nothing to remember: it is this one.
     fn enter_module(&mut self, module: ElmModule) {
         let path = module.path.clone();
+        self.module_at
+            .insert(path.clone(), module.module_name.clone());
         if let Some(before) = self.modules.insert(module.module_name.clone(), module) {
             if before.path != path {
+                self.module_at.remove(&before.path);
                 if let Ok(uri) = Url::from_file_path(&before.path) {
-                    self.drop_contents(&uri);
+                    self.drop_contents(&uri, &before);
                 }
                 if !is_same_file(&before.path, &path) {
                     self.displaced.insert(before.path, before.module_name);
+                }
+            } else if let Ok(uri) = Url::from_file_path(&before.path) {
+                for symbol in &before.symbols {
+                    self.symbols
+                        .remove(&symbol.name, &before.symbol_numbers, &uri);
                 }
             }
         }
@@ -1213,6 +1377,12 @@ impl Workspace {
 
     /// Update a file in the index (called on didChange)
     pub fn update_file(&mut self, uri: &Url, content: &str) {
+        let parsed = Self::scan_or_parse_file(&self.parser, content);
+        self.update_parsed_file(uri, Arc::from(content), parsed);
+    }
+
+    /// `update_file` with the file scanned/parsed already
+    pub fn update_parsed_file(&mut self, uri: &Url, content: Arc<str>, parsed: Option<Parsed>) {
         let path = match uri.to_file_path() {
             Ok(p) => p,
             Err(_) => return,
@@ -1220,7 +1390,7 @@ impl Workspace {
 
         let old_module_name = self.drop_file(uri, &path);
 
-        self.enter_file(uri, &path, content);
+        self.enter_parsed_file(uri, &path, content, parsed);
 
         // Under another name now, waiting for one, or no module at all
         if let Some(module_name) = old_module_name {
@@ -1258,13 +1428,16 @@ impl Workspace {
         Ok(())
     }
 
-    fn extract_module_name(&self, tree: &tree_sitter::Tree, source: &str) -> Option<String> {
+    pub(crate) fn extract_module_name_from(
+        tree: &tree_sitter::Tree,
+        source: &str,
+    ) -> Option<String> {
         let name = child_of_kind(tree.root_node(), "module_declaration")
             .and_then(|declaration| child_of_kind(declaration, "upper_case_qid"))?;
         Some(source[name.byte_range()].to_string())
     }
 
-    fn extract_imports(&self, tree: &tree_sitter::Tree, source: &str) -> Vec<ImportInfo> {
+    pub(crate) fn extract_imports_from(tree: &tree_sitter::Tree, source: &str) -> Vec<ImportInfo> {
         let root = tree.root_node();
         let mut cursor = root.walk();
         let text = |node: tree_sitter::Node| source[node.byte_range()].to_string();
@@ -1276,22 +1449,22 @@ impl Workspace {
                     alias: child_of_kind(import, "as_clause")
                         .and_then(|clause| child_of_kind(clause, "upper_case_identifier"))
                         .map(text),
-                    exposing: self.parse_exposing_list(import, source),
+                    exposing: Self::parse_exposing_list_from(import, source),
                 })
             })
             .collect()
     }
 
-    fn extract_exposing(&self, tree: &tree_sitter::Tree, source: &str) -> ExposingInfo {
+    pub(crate) fn extract_exposing_from(tree: &tree_sitter::Tree, source: &str) -> ExposingInfo {
         match child_of_kind(tree.root_node(), "module_declaration") {
-            Some(declaration) => self.parse_exposing_list(declaration, source),
+            Some(declaration) => Self::parse_exposing_list_from(declaration, source),
             None => ExposingInfo::Explicit(Vec::new()),
         }
     }
 
     /// What the header of a module or an import exposes. A type with its
     /// variants is listed as "EventType(..)".
-    fn parse_exposing_list(&self, header: tree_sitter::Node, source: &str) -> ExposingInfo {
+    fn parse_exposing_list_from(header: tree_sitter::Node, source: &str) -> ExposingInfo {
         let mut exposed = Vec::new();
         if let Some(list) = child_of_kind(header, "exposing_list") {
             let mut cursor = list.walk();
@@ -1316,20 +1489,27 @@ impl Workspace {
     /// names. For what `uses_of` and the field inference have no answer for,
     /// such as a name of a package.
     pub fn namesakes(&self, name: &str) -> Vec<Location> {
-        let mut places = Vec::new();
-        for (file, (tree, source)) in &self.parsed {
+        let matching: Vec<(&String, &Arc<str>)> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.contains(name))
+            .collect();
+        let each = in_parallel(&matching, |(file, source)| {
             let Ok(uri) = Url::parse(file) else {
-                continue;
+                return Vec::new();
+            };
+            let Some(tree) = self.parser.parse(source) else {
+                return Vec::new();
             };
             let mut found = Vec::new();
             identifiers(tree.root_node(), source, name, &mut found);
-            places.extend(
-                found
-                    .into_iter()
-                    .filter(|node| !is_declaration(*node))
-                    .map(|node| Location::new(uri.clone(), range_of(node))),
-            );
-        }
+            found
+                .into_iter()
+                .filter(|node| !is_declaration(*node))
+                .map(|node| Location::new(uri.clone(), range_of(node)))
+                .collect::<Vec<_>>()
+        });
+        let mut places: Vec<Location> = each.into_iter().flatten().collect();
         places.sort_by(|a, b| (&a.uri, a.range.start).cmp(&(&b.uri, b.range.start)));
         places
     }
@@ -1337,14 +1517,16 @@ impl Workspace {
     /// Count remaining mentions of `name` across all indexed Elm files,
     /// split into code identifiers (namesakes), comments, and string literals.
     pub fn leftovers(&self, name: &str) -> LeftoversReport {
-        let mut report = LeftoversReport::default();
-        let mut files: Vec<_> = self.parsed.iter().collect();
+        let mut files: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| source.contains(name))
+            .collect();
         files.sort_by_key(|(uri, _)| *uri);
 
-        for (uri_str, (tree, source)) in files {
-            if !source.contains(name) {
-                continue;
-            }
+        // Each file on its own, on several threads, and then together in
+        // their order. A file gives an example of its first use at most.
+        let each = in_parallel(&files, |(uri_str, source)| {
             let rel = Url::parse(uri_str)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
@@ -1354,7 +1536,20 @@ impl Workspace {
                         .to_string_lossy()
                         .into_owned()
                 })
-                .unwrap_or_else(|| uri_str.clone());
+                .unwrap_or_else(|| uri_str.to_string());
+            let mut report = LeftoversReport::default();
+            if let Some(scanned) = crate::elm_scan::scan_leftovers(source, name) {
+                report.code_count = scanned.code_count;
+                report.comment_count = scanned.comment_count;
+                report.string_count = scanned.string_count;
+                if let Some(line) = scanned.first_code_line {
+                    report.code_examples.push(format!("{}:{}", rel, line));
+                }
+                return report;
+            }
+            let Some(tree) = self.parser.parse(source) else {
+                return report;
+            };
             let mut seen_code_file = false;
             collect_leftovers(
                 tree.root_node(),
@@ -1364,6 +1559,16 @@ impl Workspace {
                 &mut seen_code_file,
                 &mut report,
             );
+            report
+        });
+        let mut report = LeftoversReport::default();
+        for file in each {
+            report.code_count += file.code_count;
+            report.comment_count += file.comment_count;
+            report.string_count += file.string_count;
+            if report.code_examples.len() < 5 {
+                report.code_examples.extend(file.code_examples);
+            }
         }
         report
     }
@@ -1372,7 +1577,7 @@ impl Workspace {
     pub fn find_definition(&self, name: &str) -> Option<&GlobalSymbol> {
         self.symbols
             .get(name)
-            .and_then(|symbols| symbols.first())
+            .next()
             .or_else(|| self.external_symbols().get(name)?.first())
     }
 
@@ -1380,7 +1585,7 @@ impl Workspace {
     /// at `uri`, such as `Other` in `Other.helper` or `Page.Home` in
     /// `Page.Home.Model`. `None` for a bare name or a position on the qualifier.
     pub fn qualifier_at(&self, uri: &Url, position: Position) -> Option<String> {
-        let (tree, source) = self.parsed.get(uri.as_str())?;
+        let (tree, source) = self.parse_uri(uri.as_str())?;
         let point = tree_sitter::Point::new(position.line as usize, position.character as usize);
         let mut qid = tree.root_node().descendant_for_point_range(point, point)?;
         while !matches!(qid.kind(), "value_qid" | "upper_case_qid") {
@@ -1404,7 +1609,7 @@ impl Workspace {
         if let Some(sym) = self
             .symbols
             .get(name)
-            .and_then(|list| list.iter().find(|s| s.module_name == module_name))
+            .find(|s| s.module_name == module_name)
         {
             return Some(sym);
         }
@@ -1421,13 +1626,7 @@ impl Workspace {
         name: &str,
     ) -> bool {
         if let Some(module) = self.modules.get(module_name) {
-            let Ok(uri) = Url::from_file_path(&module.path) else {
-                return false;
-            };
-            let Some((tree, source)) = self.parsed.get(uri.as_str()) else {
-                return false;
-            };
-            let declared = resolve::Declared::of(tree.root_node(), source);
+            let declared = resolve::Declared::from_module(module);
             if !declared.has(namespace, name) {
                 return false;
             }
@@ -1461,16 +1660,11 @@ impl Workspace {
         if namespace == Namespace::Constructor {
             // Check if a parent custom type is exposed as `Type(..)`
             if let Some(module) = self.modules.get(module_name) {
-                if let Ok(uri) = Url::from_file_path(&module.path) {
-                    if let Some((tree, source)) = self.parsed.get(uri.as_str()) {
-                        let declared = resolve::Declared::of(tree.root_node(), source);
-                        if let Some(parent_type) = declared.type_of_variant(name) {
-                            return items.iter().any(|entry| {
-                                entry.trim().strip_suffix("(..)").map(str::trim)
-                                    == Some(parent_type)
-                            });
-                        }
-                    }
+                let declared = resolve::Declared::from_module(module);
+                if let Some(parent_type) = declared.type_of_variant(name) {
+                    return items.iter().any(|entry| {
+                        entry.trim().strip_suffix("(..)").map(str::trim) == Some(parent_type)
+                    });
                 }
             }
             // Core variants exposed by default imports (`Maybe(..)`, `Result(..)`, `Bool(..)`, `Order(..)`)
@@ -1583,16 +1777,14 @@ impl Workspace {
         };
         self.symbols
             .get(name)
-            .into_iter()
-            .flatten()
             .filter(|symbol| module.is_none_or(|module| symbol.module_name == module))
             .cloned()
             .collect()
     }
 
     /// Find a module by its file path
-    fn find_module_by_path(&self, path: &Path) -> Option<&ElmModule> {
-        self.modules.values().find(|m| m.path == *path)
+    pub(crate) fn find_module_by_path(&self, path: &Path) -> Option<&ElmModule> {
+        self.modules.get(self.module_at.get(path)?)
     }
 
     /// Get the module name from a URI
@@ -1629,25 +1821,6 @@ pub struct LeftoversReport {
     pub string_count: usize,
 }
 
-fn contains_whole_word(text: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut start = 0;
-    while let Some(offset) = text[start..].find(word) {
-        let idx = start + offset;
-        let end = idx + word.len();
-        let before_ok = text[..idx].chars().next_back().is_none_or(|c| !is_ident(c));
-        let after_ok = text[end..].chars().next().is_none_or(|c| !is_ident(c));
-        if before_ok && after_ok {
-            return true;
-        }
-        start = idx + word.chars().next().map_or(1, char::len_utf8);
-    }
-    false
-}
-
 fn collect_leftovers(
     node: tree_sitter::Node,
     source: &str,
@@ -1658,13 +1831,13 @@ fn collect_leftovers(
 ) {
     match node.kind() {
         "line_comment" | "block_comment" => {
-            if contains_whole_word(&source[node.byte_range()], name) {
+            if crate::elm_scan::contains_whole_word(&source[node.byte_range()], name) {
                 report.comment_count += 1;
             }
             return;
         }
         "string_constant_expr" => {
-            if contains_whole_word(&source[node.byte_range()], name) {
+            if crate::elm_scan::contains_whole_word(&source[node.byte_range()], name) {
                 report.string_count += 1;
             }
             return;
@@ -2006,8 +2179,9 @@ mod tests {
 
     // The files that define `hello`, as far as the index knows
     fn hello_is_defined_in(workspace: &Workspace) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = workspace.symbols["hello"]
-            .iter()
+        let mut files: Vec<PathBuf> = workspace
+            .symbols
+            .get("hello")
             .filter_map(|symbol| symbol.definition_uri.to_file_path().ok())
             .collect();
         files.sort();
@@ -3172,6 +3346,57 @@ type Markdown = Markdown
     }
 
     #[test]
+    fn test_leftovers_give_the_first_use_of_each_file_in_their_order_five_at_most() {
+        let files: Vec<(String, String)> = (0..7)
+            .map(|i| {
+                let blank = "\n".repeat(i);
+                (
+                    format!("M{i}.elm"),
+                    format!("module M{i} exposing (..)\n{blank}\nx = Markdown\n\ny = Markdown\n"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let (_dir, workspace) = test_support::project(&files);
+        let report = workspace.leftovers("Markdown");
+        assert_eq!(report.code_count, 14);
+        assert_eq!(
+            report.code_examples,
+            (0..5)
+                .map(|i| format!("src/M{i}.elm:{}", i + 3))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_a_changed_file_takes_its_old_symbols_out_and_leaves_those_of_others() {
+        let (dir, mut workspace) = test_support::project(&[
+            ("A.elm", "module A exposing (..)\n\nview = 1\n"),
+            ("B.elm", "module B exposing (..)\n\nview = 2\n"),
+        ]);
+        let modules_of = |workspace: &Workspace, name: &str| -> Vec<String> {
+            let mut modules: Vec<String> = workspace
+                .get_symbols(name)
+                .into_iter()
+                .map(|symbol| symbol.module_name)
+                .collect();
+            modules.sort();
+            modules
+        };
+        assert_eq!(modules_of(&workspace, "view"), ["A", "B"]);
+        let a = test_support::uri_of(&dir, "A.elm");
+        workspace.update_file(&a, "module A exposing (..)\n\nshow = 1\n");
+        assert_eq!(modules_of(&workspace, "view"), ["B"]);
+        assert_eq!(modules_of(&workspace, "show"), ["A"]);
+        workspace.update_file(&a, "module A exposing (..)\n\nview = 1\n");
+        assert_eq!(modules_of(&workspace, "view"), ["A", "B"]);
+        assert!(modules_of(&workspace, "show").is_empty());
+    }
+
+    #[test]
     fn test_find_definition_from_respects_qualifier_alias_exposing_and_own_module() {
         let aaa = "module Aaa exposing (helper)\n\n\nhelper : String\nhelper =\n    \"aaa\"\n";
         let other = "module Other exposing (helper)\n\n\nhelper : String\nhelper =\n    \"other\"\n";
@@ -3228,5 +3453,59 @@ type Markdown = Markdown
             .find_definition_from(&consumer_uri, None, "step")
             .expect("step from Outer");
         assert_eq!(step.module_name, "Outer");
+    }
+
+    #[test]
+    fn test_did_open_and_fast_scan_agree_on_local_let_shadowing() {
+        // A `let`-bound `inner` inside `outer` must not enter the global symbol
+        // table when updated via `parse_file` (`didOpen`).
+        let other = "module Other exposing (inner)\n\ninner : Int -> Int\ninner x = x\n";
+        let a = "module A exposing (..)\n\nimport Other exposing (inner)\n\nouter r =\n    let\n        inner x = x\n    in\n    inner r\n\nuse = inner 1\n";
+        let (dir, mut ws) = test_support::project(&[("Other.elm", other), ("A.elm", a)]);
+        let a_uri = test_support::uri_of(&dir, "A.elm");
+
+        // After startup fast-scan, `inner` resolves to `Other`
+        let def1 = ws.find_definition_from(&a_uri, None, "inner").unwrap();
+        assert_eq!(def1.module_name, "Other");
+
+        // After full tree-sitter `parse_file` (same path as `didOpen`), `inner` still resolves to `Other`
+        let parsed = Workspace::parse_file(&ws.parser, a);
+        ws.update_parsed_file(&a_uri, Arc::from(a), parsed);
+        let def2 = ws.find_definition_from(&a_uri, None, "inner").unwrap();
+        assert_eq!(def2.module_name, "Other");
+    }
+
+    #[test]
+    fn test_deeply_nested_parens_survives_references_and_rename() {
+        // Iterative `walk_below` and `local_binding_below` must not stack overflow.
+        let depth = 25_000usize;
+        let mut src = String::with_capacity(depth * 2 + 128);
+        src.push_str("module Deep exposing (helper, value)\n\nhelper : Int -> Int\nhelper x = x\n\nvalue : Int\nvalue =\n    ");
+        for _ in 0..depth {
+            src.push('(');
+        }
+        src.push_str("helper 1");
+        for _ in 0..depth {
+            src.push(')');
+        }
+        src.push('\n');
+        let (dir, ws) = test_support::project(&[("Deep.elm", &src)]);
+        let uri = test_support::uri_of(&dir, "Deep.elm");
+        let target = resolve::Target {
+            module: "Deep",
+            name: "helper",
+            namespace: resolve::Namespace::Value,
+        };
+
+        let uses = ws.uses_of(&target).unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(
+            uses[0].places.len(),
+            4,
+            "exposing, annotation, declaration, and nested call"
+        );
+        let renamed = ws.rename_references(&target, "assist").unwrap().unwrap();
+        assert_eq!(renamed.len(), 4);
+        assert!(renamed.iter().all(|loc| loc.uri == uri));
     }
 }

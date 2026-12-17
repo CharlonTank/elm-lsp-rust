@@ -587,9 +587,7 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
 
   const written = [[absPath, hidden], [absTargetModule, exposed ?? appended], ...users];
   writeEdited(written);
-  for (const [filePath, content] of written) {
-    await client.notifyFileChanged(toFileUri(filePath), content);
-  }
+  await client.notifyFilesChanged(written);
 
   // A list that needed no change gets no line, such as one that exposes everything or one that never held the function
   const left = `- Left "${functionName}" in source module's exposing list, where it is the only name. A list cannot be empty, so change it yourself`;

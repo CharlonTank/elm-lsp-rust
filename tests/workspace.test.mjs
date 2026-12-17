@@ -28,13 +28,40 @@ test("the wrapper spells a file URI exactly as the language server does", async 
   assert.deepEqual(Object.keys(changes).sort(), [toFileUri(main), toFileUri(utils)].sort());
 });
 
+test("the files that a refactoring writes reach the language server's index", async (t) => {
+  const project = copyFixture(t);
+  const [main, utils] = [join(project, "src/Main.elm"), join(project, "src/Utils.elm")];
+  const client = new ElmLspClient(project);
+  t.after(() => client.stop());
+  await client.start();
+  await client.openDocument(toFileUri(utils), readFileSync(utils, "utf-8"));
+
+  const { changes } = await client.executeCommand("elm.renameFunction", [toFileUri(utils), 6, 0, "shout"]);
+  const sent = [];
+  const execute = client.executeCommand.bind(client);
+  client.executeCommand = (command, args) => {
+    sent.push([command, args[0].map?.((file) => file.uri)]);
+    return execute(command, args);
+  };
+  const applied = await applyWorkspaceEdit(changes, client, project);
+  assert.deepEqual(applied.map(({ path }) => path).sort(), [main, utils].sort());
+  // Both files in one message
+  assert.deepEqual(sent.map(([command, uris]) => [command, uris?.sort()]), [["elm.filesChanged", [toFileUri(main), toFileUri(utils)].sort()]]);
+
+  // The open file's symbols and the index of the other file have the new text
+  const symbols = (await client.getSymbols(toFileUri(utils))).map((symbol) => symbol.name);
+  assert.ok(symbols.includes("shout") && !symbols.includes("formatName"), symbols.join(", "));
+  const leftovers = await client.executeCommand("elm.leftovers", ["formatName"]);
+  assert.equal(leftovers.codeCount, 0);
+});
+
 test("an edit listed under two spellings of one file is applied once", async (t) => {
   const root = join(tempDir(t), "a~b");
   mkdirSync(root);
   const file = join(root, "Main.elm");
   writeFileSync(file, "old = 1\nmain = old\n");
   const told = [];
-  const client = { notifyFileChanged: async (uri) => told.push(uri) };
+  const client = { notifyFilesChanged: async (files) => told.push(...files.map(([filePath]) => toFileUri(filePath))) };
   const rename = (line, character) => ({
     range: { start: { line, character }, end: { line, character: character + 3 } },
     newText: "fresh",
@@ -64,7 +91,7 @@ test("a change that names a file outside the project, or one that is gone, chang
   mkdirSync(dirname(outside));
   writeFileSync(inside, "old = 1\n");
   writeFileSync(outside, "old = 1\n");
-  const client = { notifyFileChanged: async () => assert.fail("no file was to be changed") };
+  const client = { notifyFilesChanged: async () => assert.fail("no file was to be changed") };
   const rename = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" }];
   const apply = (...files) => applyWorkspaceEdit(Object.fromEntries(files.map((file) => [toFileUri(file), rename])), client, root);
 

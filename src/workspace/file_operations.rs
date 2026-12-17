@@ -655,4 +655,23 @@ main =
         );
         assert_eq!(edited(&dir, &renamed.changes, "Card.elm"), card);
     }
+
+    #[test]
+    fn test_a_module_rename_updates_parenthesized_record_alias_constructor() {
+        // `type alias Rec = ({ x : Int })` creates constructor `Rec`.
+        let a = "module A exposing (Rec)\n\ntype alias Rec = ({ x : Int })\n";
+        let other = "module Other exposing (num)\n\nnum : Int\nnum = 1\n";
+        let caller = "module Caller exposing (f)\n\nimport A\nimport Other as A\n\nf = A.Rec A.num\n";
+        let (dir, workspace) = project(&[
+            ("A.elm", a),
+            ("Other.elm", other),
+            ("Caller.elm", caller),
+        ]);
+        let renamed = workspace
+            .rename_file(&uri_of(&dir, "A.elm"), "Renamed.elm")
+            .unwrap();
+        let after = edited(&dir, &renamed.changes, "Caller.elm");
+        assert!(after.contains("import Renamed"), "{after}");
+        assert!(after.contains("f = Renamed.Rec A.num"), "{after}");
+    }
 }

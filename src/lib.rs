@@ -1,6 +1,9 @@
 pub mod diagnostics;
 pub mod document;
+pub mod elm_scan;
 pub mod field_inference;
+pub mod fxhash;
+pub mod parallel;
 pub mod parser;
 pub mod server;
 pub mod workspace;

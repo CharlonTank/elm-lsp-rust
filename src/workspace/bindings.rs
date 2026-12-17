@@ -18,7 +18,8 @@ impl Workspace {
     /// the same file (parameter, pattern variable, `let` function, or top-level
     /// declaration). Returns `None` for qualified names or external/imported names.
     pub fn local_definition(&self, uri: &Url, position: Position) -> Option<Range> {
-        let (binding, _) = self.binding_at(uri, position)?;
+        let (tree, source) = self.parse_uri(uri.as_str())?;
+        let (binding, _) = binding_at_in(&tree, &source, position)?;
         Some(range_of(binding))
     }
 
@@ -26,11 +27,12 @@ impl Workspace {
     /// (whether `position` is on the binder or on a use). Returns `None` for
     /// top-level declarations, whose uses may span other modules.
     pub fn local_references(&self, uri: &Url, position: Position) -> Option<Vec<Location>> {
-        let (binding, scope) = self.binding_at(uri, position)?;
+        let (tree, source) = self.parse_uri(uri.as_str())?;
+        let source = source.as_ref();
+        let (binding, scope) = binding_at_in(&tree, source, position)?;
         if scope.kind() == "file" {
             return None;
         }
-        let (_, source) = self.parsed.get(uri.as_str())?;
         let name = &source[binding.byte_range()];
         let mut ranges = vec![range_of(binding)];
         // Include type annotation of a `let` function
@@ -87,11 +89,12 @@ impl Workspace {
         position: Position,
         new_name: &str,
     ) -> Option<LocalRename> {
-        let (binding, scope) = self.binding_at(uri, position)?;
+        let (tree, source) = self.parse_uri(uri.as_str())?;
+        let source = source.as_ref();
+        let (binding, scope) = binding_at_in(&tree, source, position)?;
         if scope.kind() == "file" {
             return None;
         }
-        let (_, source) = self.parsed.get(uri.as_str())?;
         let old_name = source[binding.byte_range()].to_string();
         if old_name == new_name {
             return Some(LocalRename {
@@ -162,31 +165,35 @@ impl Workspace {
         })
     }
 
-    /// Find the binding node and its introducing scope for the value written at `position`.
-    fn binding_at<'a>(&'a self, uri: &Url, position: Position) -> Option<(Node<'a>, Node<'a>)> {
-        let (tree, source) = self.parsed.get(uri.as_str())?;
-        let point = Point::new(position.line as usize, position.character as usize);
-        let node = node_at(tree.root_node(), point);
-        let written = std::iter::successors(Some(node), |n| n.parent()).find(|n| {
-            matches!(
-                n.kind(),
-                "value_qid" | "record_base_identifier" | "lower_pattern"
-            ) || names_function(*n)
-                || names_let_annotation(*n)
-        })?;
-        // A qualified name is never a local binding
-        if written.kind() == "value_qid" && written.named_child_count() != 1 {
-            return None;
-        }
-        // Ignore names inside module headers or import clauses
-        if std::iter::successors(Some(written), |n| n.parent())
-            .any(|n| matches!(n.kind(), "module_declaration" | "import_clause"))
-        {
-            return None;
-        }
-        let name = &source[written.byte_range()];
-        binding_of(written, source, name)
+}
+
+/// Find the binding node and its introducing scope for the value written at `position`.
+fn binding_at_in<'a>(
+    tree: &'a tree_sitter::Tree,
+    source: &str,
+    position: Position,
+) -> Option<(Node<'a>, Node<'a>)> {
+    let point = Point::new(position.line as usize, position.character as usize);
+    let node = node_at(tree.root_node(), point);
+    let written = std::iter::successors(Some(node), |n| n.parent()).find(|n| {
+        matches!(
+            n.kind(),
+            "value_qid" | "record_base_identifier" | "lower_pattern"
+        ) || names_function(*n)
+            || names_let_annotation(*n)
+    })?;
+    // A qualified name is never a local binding
+    if written.kind() == "value_qid" && written.named_child_count() != 1 {
+        return None;
     }
+    // Ignore names inside module headers or import clauses
+    if std::iter::successors(Some(written), |n| n.parent())
+        .any(|n| matches!(n.kind(), "module_declaration" | "import_clause"))
+    {
+        return None;
+    }
+    let name = &source[written.byte_range()];
+    binding_of(written, source, name)
 }
 
 /// Smallest AST node covering `point`, also handling cursor sitting immediately at a token's end.

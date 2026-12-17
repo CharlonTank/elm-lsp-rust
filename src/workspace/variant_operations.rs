@@ -106,15 +106,23 @@ impl Workspace {
             remaining: &remaining,
         };
 
-        let mut removal = VariantRemoval::default();
-        for module in self.uses_of_each(&constructors(&source_module, &variants))? {
+        let per_module = self.map_uses_of_each(&constructors(&source_module, &variants), |module| {
+            let mut local = VariantRemoval::default();
             let home = module.module_name == source_module;
-            let edits = match self.removal_in_module(&module, &variant, home, &mut removal) {
-                Ok(edits) => edits,
+            self.removal_in_module(module, &variant, home, &mut local)
+                .map(|edits| (module.uri.clone(), edits, local))
+        })?;
+        let mut removal = VariantRemoval::default();
+        for item in per_module {
+            let (mod_uri, edits, local) = match item {
+                Ok(v) => v,
                 Err(reason) => return Ok(Err(reason)),
             };
+            removal.replaced.extend(local.replaced);
+            removal.removed.extend(local.removed);
+            removal.redundant.extend(local.redundant);
             if !edits.is_empty() {
-                removal.changes.insert(module.uri.clone(), edits);
+                removal.changes.insert(mod_uri, edits);
             }
         }
         if !removal.changes.contains_key(uri) {
@@ -135,7 +143,7 @@ impl Workspace {
         home: bool,
         removal: &mut VariantRemoval,
     ) -> Result<Vec<TextEdit>, String> {
-        let content = module.source.as_str();
+        let content = &*module.source;
         let root = module.tree.root_node();
         let place = |node: tree_sitter::Node| {
             let path = module.uri.to_file_path().unwrap_or_default();
@@ -395,17 +403,25 @@ impl Workspace {
         // The places come in the order of the files' paths and of the cases in
         // each file, so that the index of a branch's code means the same case
         // on every start of the server
-        let modules =
-            match self.uses_of_each(&constructors(&module.module_name, &existing_variants)) {
-                Ok(modules) => modules,
-                Err(e) => return super::PrepareAddVariantResult::error(&e.to_string()),
-            };
         let mut extended = existing_variants.clone();
         extended.push(new_variant_name.to_string());
+        let per_module = match self.map_uses_of_each(
+            &constructors(&module.module_name, &existing_variants),
+            |module| {
+                let mut cases = Vec::new();
+                let mut unhandled = Vec::new();
+                cases_in_module(module, &extended, &mut cases, &mut unhandled);
+                (cases, unhandled)
+            },
+        ) {
+            Ok(items) => items,
+            Err(e) => return super::PrepareAddVariantResult::error(&e.to_string()),
+        };
         let mut case_expressions = Vec::new();
         let mut unhandled = Vec::new();
-        for module in &modules {
-            cases_in_module(module, &extended, &mut case_expressions, &mut unhandled);
+        for (cases, mod_unhandled) in per_module {
+            case_expressions.extend(cases);
+            unhandled.extend(mod_unhandled);
         }
 
         let cases_needing_branch = case_expressions.iter().filter(|c| !c.has_wildcard).count();
@@ -694,7 +710,7 @@ fn cases_in_module(
     cases: &mut Vec<super::CaseExpressionInfo>,
     unhandled: &mut Vec<String>,
 ) {
-    let content = module.source.as_str();
+    let content = &*module.source;
     let line_of = |node: tree_sitter::Node| {
         let line = content.lines().nth(node.start_position().row);
         line.unwrap_or("").trim().to_string()
@@ -1281,7 +1297,7 @@ fn read_pattern(
     in_patterns: &HashMap<usize, String>,
     variants: &[String],
 ) -> Pat {
-    let content = module.source.as_str();
+    let content = &*module.source;
     let read = |part: tree_sitter::Node| read_pattern(part, module, in_patterns, variants);
     let list = || Sig::Finite(vec!["[]".to_string(), "::".to_string()]);
     let node = bare_pattern(node);

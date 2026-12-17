@@ -2,15 +2,18 @@ use dashmap::DashMap;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::LanguageServer;
 
 use crate::diagnostics::{get_diagnostics, NoVerdict};
 use crate::document::{Document, ElmSymbol};
+use crate::parallel::in_parallel;
 use crate::parser::ElmParser;
-use crate::workspace::{FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace};
+use crate::workspace::{
+    FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace, FILES_PER_GROUP,
+};
 
 /// The argument of a command at this place. One that is missing reads as null.
 fn argument<T: serde::de::DeserializeOwned>(params: &ExecuteCommandParams, at: usize) -> Result<T> {
@@ -67,6 +70,19 @@ const CMD_SYNC_WITH_DISK: &str = "elm.syncWithDisk";
 const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 const CMD_LOCATE: &str = "elm.locate";
 const CMD_LEFTOVERS: &str = "elm.leftovers";
+const CMD_FILES_CHANGED: &str = "elm.filesChanged";
+
+/// A file whose new text the client sends with `elm.filesChanged`
+#[derive(serde::Deserialize)]
+struct ChangedFile {
+    uri: Url,
+    text: String,
+}
+
+enum IngestItem {
+    Disk(PathBuf),
+    Memory(ChangedFile),
+}
 
 #[derive(Default)]
 pub struct ElmLanguageServer {
@@ -105,16 +121,113 @@ impl ElmLanguageServer {
     /// a client sends its request right behind the document, and that order
     /// holds only as long as a notification is done when its handler returns.
     fn on_change(&self, uri: Url, text: String) {
-        let symbols = match self.parser.parse(&text) {
-            Some(tree) => self.parser.extract_symbols(&tree, &text),
-            None => Vec::new(),
-        };
-        self.update_workspace(|workspace| workspace.update_file(&uri, &text));
+        let parsed = Workspace::parse_file(&self.parser, &text);
+        self.on_parsed_change(uri, Arc::from(text), parsed);
+    }
+
+    /// `on_change` with the text parsed already.
+    /// Shares the `Arc<str>` between the document store and the workspace index.
+    fn on_parsed_change(
+        &self,
+        uri: Url,
+        text: Arc<str>,
+        parsed: Option<crate::workspace::Parsed>,
+    ) {
+        let symbols = parsed
+            .as_ref()
+            .map(|parsed| parsed.symbols.clone())
+            .unwrap_or_default();
+        self.update_workspace(|workspace| {
+            workspace.update_parsed_file(&uri, Arc::clone(&text), parsed)
+        });
         self.documents.insert(uri, Document { text, symbols });
 
         // No diagnostics are published here. They come from the Elm compiler,
         // which can take seconds, and every tool call opens its document
         // first. Clients ask for them with the elm.getDiagnostics command.
+    }
+
+    /// Parse a file on a worker thread: full tree-sitter parse if already open
+    /// in `self.documents` (so `let`-bound symbols stay populated), or the fast
+    /// top-level scanner otherwise.
+    fn parse_for_ingest(
+        &self,
+        uri: Option<&Url>,
+        text: &str,
+    ) -> (bool, Option<crate::workspace::Parsed>) {
+        let is_open = uri.is_some_and(|u| self.documents.contains_key(u));
+        let parsed = if is_open {
+            Workspace::parse_file(&self.parser, text)
+        } else {
+            Workspace::scan_or_parse_file(&self.parser, text)
+        };
+        (is_open, parsed)
+    }
+
+    /// Apply a pre-parsed file update: update `self.documents` only when
+    /// already open so multi-file refactorings and disk syncs do not retain
+    /// every touched file in memory.
+    fn apply_ingested_file(
+        &self,
+        uri: Url,
+        text: Arc<str>,
+        was_open: bool,
+        parsed: Option<crate::workspace::Parsed>,
+    ) {
+        if self.documents.contains_key(&uri) {
+            let parsed = if was_open {
+                parsed
+            } else {
+                Workspace::parse_file(&self.parser, &text)
+            };
+            self.on_parsed_change(uri, text, parsed);
+        } else {
+            self.update_workspace(|workspace| workspace.update_parsed_file(&uri, text, parsed));
+        }
+    }
+
+    /// Read and parse files in parallel groups of `FILES_PER_GROUP`, then apply
+    /// their updates in order. Shared by `elm.syncWithDisk` and `elm.filesChanged`.
+    fn take_in_files(&self, items: Vec<IngestItem>) {
+        let mut iter = items.into_iter().peekable();
+        while iter.peek().is_some() {
+            let group: Vec<IngestItem> = iter.by_ref().take(FILES_PER_GROUP).collect();
+            let parsed = in_parallel(&group, |item| match item {
+                IngestItem::Disk(path) => std::fs::read_to_string(path)
+                    .map(|text| {
+                        let uri = Url::from_file_path(path).ok();
+                        let (was_open, parsed) = self.parse_for_ingest(uri.as_ref(), &text);
+                        (uri, Some(text), was_open, parsed)
+                    })
+                    .map_err(|e| e.to_string()),
+                IngestItem::Memory(file) => {
+                    let (was_open, parsed) = self.parse_for_ingest(Some(&file.uri), &file.text);
+                    Ok((None, None, was_open, parsed))
+                }
+            });
+            for (item, outcome) in group.into_iter().zip(parsed) {
+                match (item, outcome) {
+                    (IngestItem::Disk(path), Ok((uri, Some(text), was_open, parsed))) => {
+                        if let Some(uri) = uri {
+                            self.apply_ingested_file(uri, Arc::from(text), was_open, parsed);
+                        }
+                        self.update_workspace(|workspace| workspace.mark_read(&path));
+                    }
+                    (IngestItem::Disk(path), Err(err)) => {
+                        self.update_workspace(|workspace| workspace.mark_unreadable(&path, err));
+                    }
+                    (IngestItem::Memory(file), Ok((_, _, was_open, parsed))) => {
+                        self.apply_ingested_file(
+                            file.uri,
+                            Arc::from(file.text),
+                            was_open,
+                            parsed,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Refuse a request that starts from a file which waits for its module
@@ -161,11 +274,57 @@ impl ElmLanguageServer {
         Err(Error::invalid_params(message))
     }
 
-    /// The word at a position of an open document, with its qualifier if
-    /// `qualified` says so
+    /// The text of a document, whether opened via `didOpen` or indexed in the workspace.
+    fn source_for_uri(&self, uri: &Url) -> Option<Arc<str>> {
+        self.documents
+            .get(uri)
+            .map(|doc| Arc::clone(&doc.text))
+            .or_else(|| {
+                self.with_workspace(|ws| Ok(ws.source_arc(uri.as_str())))
+                    .ok()
+                    .flatten()
+            })
+    }
+
+    /// Parse (or fetch from the shared `TreeCache`) a document, whether opened
+    /// via `didOpen` or indexed in the workspace.
+    fn parse_for_uri(&self, uri: &Url) -> Option<(Arc<tree_sitter::Tree>, Arc<str>)> {
+        let open_text = self.documents.get(uri).map(|doc| Arc::clone(&doc.text));
+        if let Ok(Some(cached)) = self.with_workspace(|ws| {
+            let matches_open = open_text.as_ref().is_none_or(|doc_text| {
+                ws.source_arc(uri.as_str())
+                    .is_some_and(|ws_src| Arc::ptr_eq(&ws_src, doc_text))
+            });
+            Ok(matches_open.then(|| ws.parse_uri(uri.as_str())).flatten())
+        }) {
+            return Some(cached);
+        }
+        let text = open_text?;
+        let tree = self.parser.parse(&text)?;
+        Some((Arc::new(tree), text))
+    }
+
+    /// Inspect the symbols of an open document, or fall back to its workspace module
+    /// when it was synced/updated without `didOpen`.
+    fn with_file_symbols<T>(
+        &self,
+        uri: &Url,
+        f: impl FnOnce(&[ElmSymbol]) -> Option<T>,
+    ) -> Option<T> {
+        if let Some(doc) = self.documents.get(uri) {
+            return f(&doc.symbols);
+        }
+        let path = uri.to_file_path().ok()?;
+        self.with_workspace(|ws| Ok(ws.find_module_by_path(&path).and_then(|m| f(&m.symbols))))
+            .ok()
+            .flatten()
+    }
+
+    /// The word at a position of a document (open or indexed in the workspace),
+    /// with its qualifier if `qualified` says so
     fn word_at(&self, uri: &Url, position: Position, qualified: bool) -> Option<String> {
-        let doc = self.documents.get(uri)?;
-        let line = doc.text.lines().nth(position.line as usize)?;
+        let text = self.source_for_uri(uri)?;
+        let line = text.lines().nth(position.line as usize)?;
         let col = position.character as usize;
         // `col` is a column in bytes, as every column of the language server
         // is: a result gives it so, and it comes back so. One past the end of
@@ -200,11 +359,13 @@ impl ElmLanguageServer {
     /// The custom type that declares a variant at the position, and the place
     /// of the variant among its variants
     fn variant_at(&self, uri: &Url, position: Position) -> Option<(ElmSymbol, usize)> {
-        self.documents.get(uri)?.symbols.iter().find_map(|symbol| {
-            let index = symbol.variants.iter().position(|variant| {
-                variant.range.start <= position && position <= variant.range.end
-            })?;
-            Some((symbol.clone(), index))
+        self.with_file_symbols(uri, |symbols| {
+            symbols.iter().find_map(|symbol| {
+                let index = symbol.variants.iter().position(|variant| {
+                    variant.range.start <= position && position <= variant.range.end
+                })?;
+                Some((symbol.clone(), index))
+            })
         })
     }
 
@@ -218,18 +379,19 @@ impl ElmLanguageServer {
         if let Ok(Some((name, _))) = field {
             return ("field", name);
         }
-        let doc = self.documents.get(uri);
-        let declared = doc.iter().flat_map(|doc| &doc.symbols).find_map(|symbol| {
-            let kind = match symbol.kind {
-                SymbolKind::ENUM | SymbolKind::STRUCT => "type",
-                SymbolKind::FUNCTION => "function",
-                _ => return None,
-            };
-            let on_annotation = symbol
-                .type_annotation_range
-                .is_some_and(|name| name.start <= position && position <= name.end);
-            (on_annotation || symbol.is_position_on_name(position))
-                .then(|| (kind, symbol.name.clone()))
+        let declared = self.with_file_symbols(uri, |symbols| {
+            symbols.iter().find_map(|symbol| {
+                let kind = match symbol.kind {
+                    SymbolKind::ENUM | SymbolKind::STRUCT => "type",
+                    SymbolKind::FUNCTION => "function",
+                    _ => return None,
+                };
+                let on_annotation = symbol
+                    .type_annotation_range
+                    .is_some_and(|name| name.start <= position && position <= name.end);
+                (on_annotation || symbol.is_position_on_name(position))
+                    .then(|| (kind, symbol.name.clone()))
+            })
         });
         declared.unwrap_or(("unknown", String::new()))
     }
@@ -412,9 +574,11 @@ impl LanguageServer for ElmLanguageServer {
         }
 
         // A declaration of the file itself, then module-aware lookup from this file
-        let declared = self.documents.get(uri).and_then(|doc| {
-            let symbol = doc.get_symbol_at_position(position)?;
-            Some(Location::new(uri.clone(), symbol.definition_range))
+        let declared = self.with_file_symbols(uri, |symbols| {
+            symbols
+                .iter()
+                .find(|s| s.is_position_on_name(position))
+                .map(|s| Location::new(uri.clone(), s.definition_range))
         });
         let location = declared.or_else(|| {
             let word = self.word_at(uri, position, false)?;
@@ -437,10 +601,13 @@ impl LanguageServer for ElmLanguageServer {
         self.refuse_a_waiting_file(uri)?;
 
         // The first word of a declaration can be a keyword, and then stands for the name
-        if let Some(doc) = self.documents.get(uri) {
-            if let Some(symbol) = doc.symbols.iter().find(|s| s.range.start == position) {
-                position = symbol.definition_range.start;
-            }
+        if let Some(start) = self.with_file_symbols(uri, |symbols| {
+            symbols
+                .iter()
+                .find(|s| s.range.start == position)
+                .map(|s| s.definition_range.start)
+        }) {
+            position = start;
         }
         let word = self.word_at(uri, position, true);
 
@@ -474,9 +641,8 @@ impl LanguageServer for ElmLanguageServer {
         let uri = &params.text_document.uri;
         self.refuse_a_waiting_file(uri)?;
 
-        if let Some(doc) = self.documents.get(uri) {
-            let symbols: Vec<SymbolInformation> = doc
-                .symbols
+        let to_response = |source_symbols: &[crate::document::ElmSymbol]| {
+            let symbols: Vec<SymbolInformation> = source_symbols
                 .iter()
                 .map(|s| {
                     #[allow(deprecated)]
@@ -493,7 +659,18 @@ impl LanguageServer for ElmLanguageServer {
                     }
                 })
                 .collect();
-            return Ok(Some(DocumentSymbolResponse::Flat(symbols)));
+            DocumentSymbolResponse::Flat(symbols)
+        };
+
+        if let Some(doc) = self.documents.get(uri) {
+            return Ok(Some(to_response(&doc.symbols)));
+        }
+
+        // Fall back to the workspace cache for files synced or indexed without `didOpen`
+        // (without retaining them in `self.documents`).
+        if let Some((tree, source)) = self.parse_for_uri(uri) {
+            let symbols = self.parser.extract_symbols(&tree, &source);
+            return Ok(Some(to_response(&symbols)));
         }
 
         Ok(None)
@@ -591,7 +768,7 @@ impl LanguageServer for ElmLanguageServer {
 
         // A command that starts from a file names it first. The ones that take any
         // file are the two that give a waiting file a name of its own, the build,
-        // and the two that speak of the disk and not of a module.
+        // and the three that speak of the disk and not of a module.
         let takes_any_file = matches!(
             params.command.as_str(),
             CMD_RENAME_FILE
@@ -599,6 +776,7 @@ impl LanguageServer for ElmLanguageServer {
                 | CMD_GET_DIAGNOSTICS
                 | CMD_NOTIFY_FILE_RENAMED
                 | CMD_SYNC_WITH_DISK
+                | CMD_FILES_CHANGED
         );
         let named_first = params
             .arguments
@@ -661,17 +839,28 @@ impl LanguageServer for ElmLanguageServer {
                     );
                 };
 
+                // There is no index while elm.json cannot be read, and the one
+                // there is was built from elm.json as it read at the time
+                let current = match self.workspace.read() {
+                    Ok(ws) => ws
+                        .as_ref()
+                        .is_some_and(|workspace| !workspace.elm_json_changed()),
+                    Err(_) => return not_synced("The index is unavailable".to_string()),
+                };
+                // A new index is built before the locks are taken, so that a
+                // failure while it is built leaves the old one and the locks as they were
+                let rebuilt = (!current).then(|| {
+                    let mut fresh = Workspace::new(root.clone());
+                    let read = fresh.initialize();
+                    (fresh, read)
+                });
+
                 let changes = {
                     let Ok(mut ws) = self.workspace.write() else {
                         return not_synced("The index is unavailable".to_string());
                     };
 
-                    // There is no index while elm.json cannot be read, and the one
-                    // there is was built from elm.json as it read at the time
-                    let current = ws
-                        .as_ref()
-                        .is_some_and(|workspace| !workspace.elm_json_changed());
-                    if !current {
+                    if let Some((mut fresh, read)) = rebuilt {
                         // A test or another file beyond the source directories, which a
                         // document was opened for, stays in the index. With no index to
                         // ask, as after an elm.json that could not be read, the list that
@@ -682,8 +871,7 @@ impl LanguageServer for ElmLanguageServer {
                         if let Some(workspace) = ws.as_mut() {
                             *kept = workspace.files_beyond_the_walk();
                         }
-                        let mut fresh = Workspace::new(root.clone());
-                        if let Err(e) = fresh.initialize() {
+                        if let Err(e) = read {
                             // An index built from another elm.json would answer for a project that no longer is
                             *ws = None;
                             return not_synced(format!(
@@ -716,16 +904,16 @@ impl LanguageServer for ElmLanguageServer {
                         self.update_workspace(|workspace| workspace.remove_file(&uri));
                     }
                 }
-                for path in &changes.changed {
-                    let read = std::fs::read_to_string(path);
-                    if let (Ok(uri), Ok(text)) = (Url::from_file_path(path), &read) {
-                        self.on_change(uri, text.clone());
-                    }
-                    self.update_workspace(|workspace| match read {
-                        Ok(_) => workspace.mark_read(path),
-                        Err(e) => workspace.mark_unreadable(path, e.to_string()),
-                    });
-                }
+                // Read and parsed on several threads a group at a time, and taken
+                // in one by one in their order
+                let changed_count = changes.changed.len();
+                self.take_in_files(
+                    changes
+                        .changed
+                        .into_iter()
+                        .map(IngestItem::Disk)
+                        .collect(),
+                );
 
                 // A file the index could not read is a file a refactoring would pass over
                 let incomplete = self.workspace.read().ok().and_then(|ws| {
@@ -736,7 +924,7 @@ impl LanguageServer for ElmLanguageServer {
                     Some(problem) => not_synced(problem),
                     None => Ok(Some(json!({
                         "synced": true,
-                        "changed": changes.changed.len(),
+                        "changed": changed_count,
                         "deleted": changes.deleted.len()
                     }))),
                 }
@@ -1069,10 +1257,7 @@ impl LanguageServer for ElmLanguageServer {
                 // Expected arguments: [file_uri], of an open file. The reply has
                 // "ranges", the stretches of it that the parser could not read.
                 let uri: Url = argument(&params, 0)?;
-                let tree = self
-                    .documents
-                    .get(&uri)
-                    .and_then(|doc| self.parser.parse(&doc.text));
+                let tree = self.parse_for_uri(&uri).map(|(tree, _)| tree);
                 Ok(Some(match tree {
                     Some(tree) => {
                         json!({ "ranges": self.parser.unread_ranges(&tree) })
@@ -1086,20 +1271,32 @@ impl LanguageServer for ElmLanguageServer {
                 let name: String = argument(&params, 1)?;
                 let kinds: Vec<String> = argument(&params, 2)?;
                 let container: Option<String> = argument(&params, 3)?;
-                let located = self.documents.get(&uri).and_then(|doc| {
-                    let tree = self.parser.parse(&doc.text)?;
-                    Some(self.parser.locate_declarations(
+                let located = self.parse_for_uri(&uri).map(|(tree, text)| {
+                    self.parser.locate_declarations(
                         &tree,
-                        &doc.text,
+                        &text,
                         &name,
                         &kinds,
                         container.as_deref(),
-                    ))
+                    )
                 });
                 Ok(Some(match located {
                     Some(matches) => json!({ "matches": matches }),
                     None => json!({ "error": format!("{} is not open", uri) }),
                 }))
+            }
+            CMD_FILES_CHANGED => {
+                // Expected arguments: [[{ uri, text }, ...]], the new texts of
+                // files that the client wrote, taken out of the arguments rather
+                // than copied. They are parsed on several threads a group at a
+                // time, and then taken in as that many didChange notifications
+                // in their order would take them.
+                let first = params.arguments.into_iter().next().unwrap_or_default();
+                let files: Vec<ChangedFile> = serde_json::from_value(first)
+                    .map_err(|e| Error::invalid_params(e.to_string()))?;
+                let count = files.len();
+                self.take_in_files(files.into_iter().map(IngestItem::Memory).collect());
+                Ok(Some(json!({ "changed": count })))
             }
             CMD_LEFTOVERS => {
                 // Expected arguments: [name]
