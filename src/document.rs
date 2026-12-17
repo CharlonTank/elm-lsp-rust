@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 
 #[derive(Debug, Clone)]
@@ -15,6 +16,10 @@ pub struct ElmSymbol {
     pub definition_range: Range,
     pub type_annotation_range: Option<Range>,
     pub variants: Vec<VariantInfo>,
+    /// True for a closed record `type alias Foo = { ... }` that creates a constructor `Foo`.
+    pub is_record_alias: bool,
+    /// True when the declaration sits at module top level (not inside a `let` block).
+    pub is_top_level: bool,
 }
 
 impl ElmSymbol {
@@ -25,14 +30,6 @@ impl ElmSymbol {
 
 #[derive(Debug, Clone)]
 pub struct Document {
-    pub text: String,
+    pub text: Arc<str>,
     pub symbols: Vec<ElmSymbol>,
-}
-
-impl Document {
-    pub fn get_symbol_at_position(&self, position: Position) -> Option<&ElmSymbol> {
-        self.symbols
-            .iter()
-            .find(|s| s.is_position_on_name(position))
-    }
 }
