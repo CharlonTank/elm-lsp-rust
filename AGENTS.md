@@ -20,36 +20,38 @@ Fast Elm Language Server (Rust) for coding agents. **Not for text editors** - ag
 
 ```bash
 cargo build --release --locked
+cargo test --release --locked                                           # Rust unit tests
 (cd tests && npm ci --ignore-scripts)                                   # once per clone
 node tests/run_tests.mjs && node tests/test_meetdown_comprehensive.mjs  # tools and language server
 node --test tests/*.test.mjs                                            # MCP server, CLI, harness config, benchmark
 node mcp-wrapper/cli.mjs config --markdown > docs/harnesses.md          # after editing harnesses.mjs
-node scripts/install-hooks.mjs                                          # optional: every suite runs before each commit
 ```
 
 The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or newer. The meetdown suite also needs `lamdera`. The benchmark's tests need `git` and a `ps` that lists the machine's processes.
 
 ## Key Files
 
-- `src/workspace/` - Core logic: indexing, references, rename, remove variant
+- `src/workspace/` - Core logic: indexing, name resolution in `resolve.rs`, references, rename, move function, add/remove variant, remove field
+- `src/field_inference.rs` - Whole-project type inference for field definition, references, rename and removal
 - `src/server.rs` - LSP protocol handlers
-- `src/type_checker.rs` - Type inference for field rename
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
-- `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function, brings along the imports it relies on and rewrites the imports that expose it
-- `mcp-wrapper/index.mjs` - MCP server (stdio and HTTP)
+- `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
+- `mcp-wrapper/index.mjs` - Minimal-context MCP server (5 direct refactoring tools + `elm_query` + `elm_edit` over stdio and HTTP)
 - `mcp-wrapper/cli.mjs` - Command-line interface
 - `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
 - `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it
 - `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
 - `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
 - `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
-- `benchmarks/` - Benchmark of an agent's Elm refactorings with the server and without it
+- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
 
-## MCP Tools
+## MCP Tool
 
-The server lists `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`, `elm_query` and `elm_edit` (`LISTED` in `mcp-wrapper/tools.mjs`). `elm_query` and `elm_edit` run the others as actions, and each of them stays callable by its name:
-
-`elm_definition`, `elm_references`, `elm_symbols`, `elm_diagnostics`, `elm_format`, `elm_code_actions`, `elm_apply_code_action`, `elm_rename_function`, `elm_rename_type`, `elm_rename_variant`, `elm_rename_field`, `elm_move_function`, `elm_rename_file`, `elm_move_file`, `elm_notify_file_changed`, `elm_prepare_add_variant`, `elm_add_variant`, `elm_prepare_remove_variant`, `elm_remove_variant`, `elm_prepare_remove_field`, `elm_remove_field`, `elm_generate_erd`
+Seven minimal MCP tools (~688 tokens vs ~6,290 for 22 verbose tools, -89.1%):
+- Direct refactoring tools (auto-locate declarations via Rust tree-sitter AST; accept `type` to disambiguate fields/variants): `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`.
+- Read-only query tool (`readOnlyHint: true`): `elm_query` accepting `{ action, params }` for `definition`, `references`, `symbols`, `diagnostics`, `code_actions`, `notify_file_changed`, `help` (sole tool exposed under `--read-only`, ~154 tokens).
+- File-writing tool: `elm_edit` accepting `{ action, params }` for `format`, `apply_code_action`, `rename_file`, `move_file`, `erd`, `help`.
+All 22 underlying `elm_*` tools remain exposed through `mcp-wrapper/cli.mjs`.
 
 ## Release
 

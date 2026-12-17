@@ -1,13 +1,9 @@
-pub mod binder;
 pub mod diagnostics;
-pub mod disjoint_set;
 pub mod document;
-pub mod inference;
-pub mod locate;
-pub mod module_header;
+pub mod elm_scan;
+pub mod field_inference;
+pub mod fxhash;
+pub mod parallel;
 pub mod parser;
-pub mod pattern_scope;
 pub mod server;
-pub mod type_checker;
-pub mod types;
 pub mod workspace;

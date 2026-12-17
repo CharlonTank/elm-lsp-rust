@@ -1,50 +1,53 @@
 #!/usr/bin/env node
 /**
- * Benchmark: how does a coding agent do on Elm refactoring tasks with the
- * language server and without it? See README.md in this directory.
+ * Minimal Elm refactoring benchmark for Claude Code (baseline vs lsp).
+ * See benchmarks/README.md.
  */
 
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "fs";
 import { join, resolve } from "path";
 import { runChecks } from "../mcp-wrapper/doctor.mjs";
 import { RUST_LSP_PATH } from "../mcp-wrapper/lsp-client.mjs";
-import { agentName, ARMS, assertMcpServer, benchmarkVersion, EFFORT_LEVELS, languageServerBuilt, languageServerVersion, serverBuild } from "./lib/agent.mjs";
+import { assertMcpServer, benchmarkVersion, languageServerBuilt, languageServerVersion, serverBuild } from "./lib/agent.mjs";
+import { ARMS } from "./lib/arms.mjs";
+import { agentName, claudeEnvironment, DEFAULT_MODEL, EFFORTS } from "./lib/claude.mjs";
 import { loadConfig } from "./lib/config.mjs";
+import { widenCheck } from "./lib/entries.mjs";
 import { assertIsolated } from "./lib/isolation.mjs";
-import { planCodebase } from "./lib/plan.mjs";
+import { DEFAULT_LEVELS } from "./lib/levels.mjs";
+import { planCodebase, shortfallLines } from "./lib/plan.mjs";
 import { assertProcessesVisible, Interrupted, isStopped, LONGEST_TIMEOUT_MS, stopAll } from "./lib/process.mjs";
-import { renderReport, summarize } from "./lib/report.mjs";
-import { plural } from "./lib/tasks.mjs";
+import { formatSummary, renderHtml, summarize } from "./lib/report.mjs";
 import { executeRun, runId } from "./lib/run.mjs";
 import { closeLeftovers } from "./lib/sandbox.mjs";
+import { plural, TASK_TYPES, triedTargets } from "./lib/tasks.mjs";
 
 const USAGE = `Usage: node benchmarks/bench.mjs <command> --out <dir> [options]
 
-  plan     Pick one target per task type in each codebase and write <out>/plan.json
-  run      Run every planned task in every arm and write one record per session to <out>/runs/
-  report   Summarize the records into <out>/report.html and <out>/summary.json
+  plan     Pick one target per task type and level in each codebase and write <out>/plan.json
+  run      Run every planned task in every arm in Claude Code and write records to <out>/runs/
+  report   Summarize the records into <out>/summary.json and <out>/report.html, and print a terminal table
+  entries  Print a check command for each codebase that also compiles modules nothing imports
 
 Options
-  --out <dir>            Where the plan, the records and the report go
-  --config <file>        The codebases to run on (plan and run)
+  --out <dir>            Where the plan, records, and summary go
+  --config <file>        The codebases to run on (plan, run, entries)
   --min-files <n>        Fewest files a target must involve (plan, default 5)
-  --model <id>           Model for every session (run, default claude-opus-5-5)
-  --effort <level>       Effort of every session: ${EFFORT_LEVELS.join(", ")} (run, default Claude Code's for the model)
+  --levels <list>        Target file counts (plan, default ${DEFAULT_LEVELS.join(",")}; or filter for run)
+  --model <id>           Claude model for every session (run, default ${DEFAULT_MODEL})
+  --effort <level>       Effort level: ${EFFORTS.join(", ")} (run, default model's own)
   --arms <list>          Arms to run (run, default ${Object.keys(ARMS).join(",")})
   --repeat <n>           Sessions per task and arm (run, default 1)
-  --concurrency <n>      Sessions running at the same time (run, default 1)
+  --concurrency <n>      Parallel sessions (run, default 1)
   --only <text>          Only tasks whose id contains this text (run)
   --max-budget-usd <n>   Spending limit per session (run, default 5)
   --timeout-min <n>      Time limit per session (run, default 20)
   --agent <path>         Claude Code executable (run, default claude)
 
-A run that stops, or is stopped with Ctrl-C, goes on from its last finished
-session when the same command is given again.`;
+A run stopped with Ctrl-C resumes from its last finished session when run again.`;
 
 class UsageError extends Error {}
 
-// Turn ["--out", "dir", "--repeat", "2"] into { out: "dir", repeat: "2" }.
-// `known` lists the options the command takes. Any other one is a mistake.
 function parseOptions(argv, known) {
   const options = {};
   for (let i = 0; i < argv.length; i += 2) {
@@ -71,7 +74,6 @@ function positiveNumber(options, name, fallback) {
   return value;
 }
 
-// In minutes, for a timer that takes milliseconds
 function timeLimit(options) {
   const minutes = positiveNumber(options, "timeout-min", 20);
   const longest = Math.floor(LONGEST_TIMEOUT_MS / 60000);
@@ -79,11 +81,18 @@ function timeLimit(options) {
   return minutes;
 }
 
-// For options that count things: sessions, files
 function wholeNumber(options, name, fallback) {
   const value = options[name] ?? String(fallback);
   if (!/^[1-9]\d*$/.test(value)) throw new UsageError(`--${name} must be a whole number of 1 or more`);
   return Number(value);
+}
+
+function levelList(options) {
+  const words = options.levels.split(",");
+  if (!words.every((word) => /^[1-9]\d*$/.test(word))) {
+    throw new UsageError(`--levels must be whole numbers of 1 or more, separated by commas, as in ${DEFAULT_LEVELS.join(",")}`);
+  }
+  return [...new Set(words.map(Number))].sort((a, b) => a - b);
 }
 
 const hasRecords = (runsDir) => existsSync(runsDir) && readdirSync(runsDir).some((file) => file.endsWith(".json"));
@@ -96,7 +105,6 @@ function readJson(path) {
   }
 }
 
-// The records of the sessions in `runsDir`, in the order of their names
 const readRecords = (runsDir) =>
   existsSync(runsDir)
     ? readdirSync(runsDir)
@@ -105,15 +113,14 @@ const readRecords = (runsDir) =>
         .map((file) => readJson(join(runsDir, file)))
     : [];
 
-// Written under another name and moved to its own in one step, so a file is whole or not there.
-// A record that was cut short would count as a session that is done.
-function writeJson(path, value) {
+function writeText(path, text) {
   const unfinished = `${path}.part`;
-  writeFileSync(unfinished, `${JSON.stringify(value, null, 2)}\n`);
+  writeFileSync(unfinished, text);
   renameSync(unfinished, path);
 }
 
-// True when a process with this id is running, whoever owns it.
+const writeJson = (path, value) => writeText(path, `${JSON.stringify(value, null, 2)}\n`);
+
 function isRunning(pid) {
   try {
     process.kill(pid, 0);
@@ -123,11 +130,6 @@ function isRunning(pid) {
   }
 }
 
-/**
- * Take the output directory for this process until it exits. A second
- * benchmark in the same directory would take the checkouts of the first for
- * leftovers and remove them from under its sessions.
- */
 function takeOutputDirectory(out) {
   const lock = join(out, "lock");
   const taken = (holder) =>
@@ -135,7 +137,6 @@ function takeOutputDirectory(out) {
       `Another benchmark, process ${holder}, is working in ${out}. Wait for it, or use another --out. ` +
         `If no benchmark is running there, delete ${lock}.`
     );
-  // The positive process id that a lock file names, or null when it names none
   const holderOf = (file) => {
     try {
       const pid = Number(readFileSync(file, "utf-8"));
@@ -145,32 +146,23 @@ function takeOutputDirectory(out) {
     }
   };
   mkdirSync(out, { recursive: true });
-  // Publish the holder and the lock together. Creating the lock before writing its id would
-  // let another benchmark take an empty lock for one that was left behind.
   const own = `${lock}.${process.pid}.holder`;
   writeFileSync(own, String(process.pid));
   try {
-    // Try a few times at most. A lock can go, or be taken over, between two looks at it
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         linkSync(own, lock);
         process.on("exit", () => rmSync(lock, { force: true }));
         return;
       } catch (error) {
-        // A file system without hard links refuses the link, and the lock cannot be made there
         if (["EPERM", "ENOTSUP", "EXDEV"].includes(error.code)) {
           throw new Error(`The file system of ${out} takes no hard links, so it cannot hold the lock of the benchmark. Use another --out.`);
         }
         if (error.code !== "EEXIST") throw error;
       }
       const holder = holderOf(lock);
-      // A lock that names this process was left behind by an earlier benchmark with the same id, as a
-      // container gives the benchmark the same id each time
       if (holder !== null && holder !== process.pid && isRunning(holder)) throw taken(holder);
 
-      // Left by a benchmark that was killed. Of two that find it, one gets to move it aside. What
-      // was moved is looked at once more, since the other may have put its own lock there by then,
-      // and is put back in that case. A third that starts in the instant in between can get in.
       const aside = `${lock}.${process.pid}`;
       try {
         renameSync(lock, aside);
@@ -182,7 +174,7 @@ function takeOutputDirectory(out) {
         try {
           linkSync(aside, lock);
         } catch {
-          // A third one holds the directory now
+          // Another process took the lock
         }
         rmSync(aside, { force: true });
         throw taken(moved);
@@ -204,21 +196,19 @@ function readPlan(out) {
 async function plan(options) {
   const out = resolve(required(options, "out"));
   const minFiles = wholeNumber(options, "min-files", 5);
+  const levels = options.levels === undefined ? DEFAULT_LEVELS : levelList(options);
   const { codebases } = loadConfig(resolve(required(options, "config")));
-  // Records are matched to tasks by name. A new plan under old records would pair them with other targets.
   if (hasRecords(join(out, "runs"))) {
     throw new Error(`${join(out, "runs")} holds the records of an earlier plan. Use another --out, or delete that directory.`);
   }
   takeOutputDirectory(out);
   await closeLeftovers(join(out, "work"), codebases);
 
-  // The state of the code that made the plan: what a task expects is written here, and checked later
-  const planned = { minFiles, benchmark: benchmarkVersion(), codebases: [], tasks: [] };
+  const planned = { minFiles, levels, benchmark: benchmarkVersion(), codebases: [], tasks: [] };
   for (const codebase of codebases) {
-    const { codebase: facts, tasks, skipped } = await planCodebase(codebase, { workDir: join(out, "work"), minFiles });
+    const { codebase: facts, tasks, skipped, short } = await planCodebase(codebase, { workDir: join(out, "work"), minFiles, levels });
     planned.codebases.push(facts);
     planned.tasks.push(...tasks);
-    // A target is only taken from what the check command compiles, so this says how much of the project was in play
     console.log(
       `${codebase.label}: ${plural(tasks.length, "task", "tasks")} in ${plural(facts.modules, "module", "modules")}, of which the check command compiles ${facts.compiled}`
     );
@@ -240,47 +230,45 @@ async function plan(options) {
           : largest < minFiles
             ? `. No candidate involves more than ${plural(largest, "file", "files")}, and --min-files asks for ${minFiles}`
             : "";
-      // One file is named, the one that holds back the most. A project can have hundreds of them.
       const others = heldBack && heldBack.files > 1 ? `, and ${plural(heldBack.files - 1, "other such file holds", "other such files hold")} candidates back too` : "";
-      // Targets that were tried and broke nothing are the nearest cause, whatever else was held back
-      const unbrokenBuild = `. The project still compiled with the change made to ${unbroken === 1 ? "the one target that was" : `each of the ${unbroken} targets that were`} tried, so there was no work to ask for`;
-      // Next come targets that could not be tried at all
-      const notLaidOut = `. The plan adds a variant on a line of its own, as elm-format lays a type out, and ${untried === 1 ? "the one target is" : `none of the ${untried} targets is`} written that way`;
-      // Then the candidates that suited and were left out all the same, each kind with its count
+      const { trial } = TASK_TYPES.find((taskType) => taskType.id === type);
+      const sentence = (text) => `. ${text[0].toUpperCase()}${text.slice(1)}`;
       const kinds = [
         leftOut.outside > 0 && `${leftOut.outside} that an Elm file outside the project can use`,
         leftOut.linked > 0 && `${leftOut.linked} that ${leftOut.linked === 1 ? "involves" : "involve"} a file that is reached through a link`,
         leftOut.occupied > 0 && `${leftOut.occupied} whose new path holds a file already`,
         leftOut.named > 0 && `${leftOut.named} whose name Lamdera looks for`,
       ].filter(Boolean);
-      const noneLeft = `. Its candidates were left out: ${kinds.join(", ")}`;
       const reason =
         unbroken > 0
-          ? unbrokenBuild
+          ? sentence(trial.vain(triedTargets(unbroken)))
           : untried > 0
-            ? notLaidOut
+            ? sentence(trial.unmade(untried))
             : kinds.length > 0
-              ? noneLeft
+              ? `. Its candidates were left out: ${kinds.join(", ")}`
               : heldBack
                 ? `. ${heldBack.candidates} of its candidates ${heldBack.candidates === 1 ? "involves" : "involve"} ${heldBack.file}, which the check command does not compile${others}`
                 : tooSmall;
       console.log(`${codebase.label}: no suitable target for ${type}${reason}`);
     }
+    for (const line of shortfallLines(codebase.label, short)) console.log(line);
   }
-  // A stop lets the benchmark's own git commands finish, the last one that removes a checkout among them
   if (isStopped()) throw new Interrupted();
   writeJson(join(out, "plan.json"), planned);
   console.log(`Wrote ${join(out, "plan.json")}`);
 }
 
-const seconds = (ms) => `${Math.round(ms / 1000)}s`;
+async function entries(options) {
+  const out = resolve(required(options, "out"));
+  const { codebases } = loadConfig(resolve(required(options, "config")));
+  takeOutputDirectory(out);
+  await closeLeftovers(join(out, "work"), codebases);
+  for (const codebase of codebases) {
+    await widenCheck(codebase, { workDir: join(out, "work"), say: console.log });
+  }
+  if (isStopped()) throw new Interrupted();
+}
 
-/**
- * Why the lsp arm cannot start a session with the binary of the language
- * server as it is, or null when it can. The report names the sources as they
- * are, and a binary built before an edit to them is not of those. Nor is one
- * whose sources nobody knows.
- */
 function unfitServer() {
   const build = serverBuild();
   const known = "The lsp arm needs a language server whose sources are known, and";
@@ -296,7 +284,6 @@ function unfitServer() {
   return `The lsp arm needs a language server built from its sources as they are, and ${RUST_LSP_PATH} is older than ${build.newer}. Run node scripts/setup.mjs to build it again.`;
 }
 
-// What every session of an output directory must have in common to be compared, as the operator named it
 const SHARED = {
   model: "--model",
   effort: "--effort",
@@ -304,39 +291,25 @@ const SHARED = {
   timeoutMin: "--timeout-min",
   languageServer: "the language server",
   benchmark: "the benchmark's own code",
-  // Not the operator's to name: the first session of a run says what it is
   agent: "the agent",
 };
 
-/**
- * Hold a run to the settings its output directory was started with. Records
- * made under another model, limit, language server or version of Claude
- * Code, or judged by another state of the benchmark, would sit in the same
- * rounds as the new ones and be compared with them. Only the lsp arm starts
- * the language server, so a directory is held to the server from the first
- * record of a session of that arm on, and to none before. A run of the arm
- * whose sessions recorded nothing leaves no record that names its server.
- * @returns {(agent: string) => void}  Takes what the first session of this run said it is, holds
- *   the run to that as well and writes the settings down, with the arms of this run. To be called
- *   once a task's session is about to start: an arm that was only asked for has no round waiting for it.
- */
 function keepSettings(out, runsDir, shared, arms) {
   const path = join(out, "run.json");
   const before = existsSync(path) && hasRecords(runsDir) ? readJson(path) : null;
+  const recorded = (key) => before[key] ?? null;
   const hold = (settings) => {
-    // A setting that run.json does not hold is one that was not set, as an effort is where --effort was not given
-    const changed = Object.keys(settings).filter((key) => before && (before[key] ?? null) !== (settings[key] ?? null));
+    const changed = Object.keys(settings).filter((key) => before && recorded(key) !== (settings[key] ?? null));
     if (changed.length > 0) {
-      const shown = (value) => value ?? "Claude Code's default";
-      const differences = changed.map((key) => `${SHARED[key]} was ${shown(before[key])} and is now ${shown(settings[key])}`).join(", ");
+      const shown = (key, value) => value ?? (key === "effort" ? "Claude Code's default" : "none");
+      const differences = changed
+        .map((key) => `${SHARED[key]} was ${shown(key, recorded(key))} and is now ${shown(key, settings[key])}`)
+        .join(", ");
       throw new Error(`${runsDir} holds records of sessions that ran differently: ${differences}. Run as before, or use another --out.`);
     }
   };
-  // A server that no recorded session of the lsp arm ran with is none to hold a run to. The arm is read
-  // from the records and not from their names, which hold the label of a codebase, and a label can hold "--lsp--".
   const { languageServer, ...withoutServer } = shared;
   hold(readRecords(runsDir).some((record) => record.arm === "lsp") ? shared : withoutServer);
-  // Every arm that sessions were ever started for. The report waits for each of them before it counts a round.
   const asked = Object.keys(ARMS).filter((arm) => arms.includes(arm) || before?.arms?.includes(arm));
   return (agent) => {
     hold({ agent });
@@ -347,21 +320,20 @@ function keepSettings(out, runsDir, shared, arms) {
 async function run(options) {
   const out = resolve(required(options, "out"));
   const { codebases } = loadConfig(resolve(required(options, "config")));
-  // Named twice, an arm still runs once
   const arms = [...new Set((options.arms ?? Object.keys(ARMS).join(",")).split(","))];
   for (const arm of arms) {
     if (!ARMS[arm]) throw new UsageError(`Unknown arm "${arm}". Known: ${Object.keys(ARMS).join(", ")}`);
   }
-  // Without one, a session runs at the effort that Claude Code picks for its model
+  const model = options.model ?? DEFAULT_MODEL;
   const effort = options.effort ?? null;
-  if (effort !== null && !EFFORT_LEVELS.includes(effort)) {
-    throw new UsageError(`Unknown effort "${effort}". Known: ${EFFORT_LEVELS.join(", ")}`);
+  if (effort !== null && !EFFORTS.includes(effort)) {
+    throw new UsageError(`Unknown effort "${effort}". Known: ${EFFORTS.join(", ")}, the levels that Claude Code takes`);
   }
   const repeat = wholeNumber(options, "repeat", 1);
   const concurrency = wholeNumber(options, "concurrency", 1);
   const runsDir = join(out, "runs");
   const shared = {
-    model: options.model ?? "claude-opus-5-5",
+    model,
     effort,
     maxBudgetUsd: positiveNumber(options, "max-budget-usd", 5),
     timeoutMin: timeLimit(options),
@@ -371,18 +343,14 @@ async function run(options) {
     ...shared,
     workDir: join(out, "work"),
     runsDir,
-    // A session runs in its checkout, so a path is resolved here. A bare name is looked up on PATH.
     agentCommand: [options.agent?.includes("/") ? resolve(options.agent) : (options.agent ?? "claude")],
     timeoutMs: shared.timeoutMin * 60 * 1000,
-    // A record names it, since the time of a session depends on what runs beside it. A resumed run may take another.
     concurrency,
   };
   mkdirSync(runsDir, { recursive: true });
   takeOutputDirectory(out);
-  // What a benchmark left here when it was killed, also for a session that has its record
   await closeLeftovers(settings.workDir, codebases);
 
-  // The arms of a task run next to each other, so both see the same time of day and the same machine load
   const planned = readPlan(out);
   if (planned.benchmark !== shared.benchmark) {
     throw new Error(
@@ -390,73 +358,63 @@ async function run(options) {
         `What its tasks expect may not be what this code checks. Plan again, into another --out where this one holds records.`
     );
   }
-  const tasks = planned.tasks.filter((task) => task.id.includes(options.only ?? ""));
-  // A text that matches no task is a mistake, and not a run with nothing left to do
-  if (tasks.length === 0 && planned.tasks.length > 0) {
-    throw new Error(`No task of the plan has "${options.only}" in its id. The plan's tasks are: ${planned.tasks.map((task) => task.id).join(", ")}`);
+  const levels = options.levels === undefined ? planned.levels : levelList(options);
+  const unplanned = levels.filter((level) => !planned.levels.includes(level));
+  if (unplanned.length > 0) {
+    throw new Error(`The plan has no level ${unplanned.join(" or ")}. Its levels are ${planned.levels.join(", ")}.`);
   }
+  const tasks = planned.tasks.filter((task) => task.id.includes(options.only ?? "") && levels.includes(task.level));
+  if (tasks.length === 0 && planned.tasks.length > 0) {
+    const asked = [options.only !== undefined && `"${options.only}" in its id`, options.levels !== undefined && `the level ${levels.join(" or ")}`].filter(Boolean);
+    throw new Error(`No task of the plan has ${asked.join(" and ")}. The plan's tasks are: ${planned.tasks.map((task) => task.id).join(", ")}`);
+  }
+
   const jobs = [];
   for (let repetition = 1; repetition <= repeat; repetition++) {
     for (const [index, task] of tasks.entries()) {
       const configured = codebases.find((candidate) => candidate.label === task.codebase);
       if (!configured) throw new Error(`The plan names codebase "${task.codebase}", which is not in the config`);
-      // The targets were picked in the planned commit. The configured ref may have moved on since.
       const { commit, ...plannedWith } = planned.codebases.find((candidate) => candidate.label === task.codebase);
-      // The prompts name the check command, and the targets were chosen for what it compiles.
-      // Under another time limit the same build can get another verdict.
       for (const key of ["elmRoot", "check", "checkTimeoutMs", "link"]) {
         if (JSON.stringify(configured[key]) !== JSON.stringify(plannedWith[key])) {
           throw new Error(`The config's "${key}" for ${task.codebase} is not the one the plan was made with. Plan again, in another --out.`);
         }
       }
       const codebase = { ...configured, ref: commit };
-      // The arms take turns at going first, so whatever that costs or saves is shared between them
       const inTurn = arms.map((_, position) => arms[(position + index + repetition) % arms.length]);
       for (const arm of inTurn) {
-        // A record that is already there is kept, so an interrupted benchmark resumes where it stopped
         if (!existsSync(join(runsDir, `${runId(task, arm, repetition)}.json`))) {
           jobs.push({ task, codebase, arm, repetition });
         }
       }
     }
   }
+
   const needsServer = jobs.some((job) => job.arm === "lsp");
   if (needsServer) {
     const unfit = unfitServer();
     if (unfit !== null) throw new Error(unfit);
     shared.languageServer = languageServerVersion();
     const built = languageServerBuilt();
-    // A record names the build too. The run is held to its version and sources alone.
     settings.languageServer = built ? `${shared.languageServer}, built ${built}` : shared.languageServer;
   }
   const writeSettings = keepSettings(out, runsDir, shared, arms);
-  console.log(`${plural(jobs.length, "session", "sessions")} to run with ${settings.model}`);
+  console.log(`${plural(jobs.length, "session", "sessions")} to run with ${settings.model} in Claude Code`);
   if (jobs.length === 0) return;
-  // Claude Code stops a session at the first turn that ends above its limit, so a session can pass it by that turn
   console.log(
-    `Each is stopped once it has spent $${settings.maxBudgetUsd}, which makes about $${(jobs.length * settings.maxBudgetUsd).toFixed(0)} if every one gets that far. ` +
-      `The isolation check before them is one short session more.`
+    `Each is stopped once it has spent $${settings.maxBudgetUsd}, which makes about $${(jobs.length * settings.maxBudgetUsd).toFixed(0)} if every one gets that far. The isolation check before them is one short session more.`
   );
 
   assertProcessesVisible();
-  // The wrapper starts the binary at a session's first tool call. One that cannot start, or does not answer what
-  // every tool call asks, would make each session of the lsp arm a baseline whose tool calls fail.
   if (needsServer) {
     const { ok, report } = await runChecks();
     if (!ok) throw new Error(`The lsp arm needs a language server that starts and answers, and the checks of "cli.mjs doctor" fail:\n${report}`);
-    await assertMcpServer();
+    await assertMcpServer({ env: claudeEnvironment(null) });
   }
-  // Claude Code updates itself, also between two runs into one directory, so its version is held like the model
   settings.agentVersion = await assertIsolated(settings);
   writeSettings(agentName(settings.agentVersion));
 
-  // A session that cannot run at all, or that lost the API, stops the
-  // benchmark. No new session starts, and the ones under way finish first,
-  // since they are paid for.
   let failure = null;
-  // Each session of the lsp arm starts the server afresh from this checkout, at its first tool call and
-  // again after ten idle minutes. A build or an edit here since the run began would give it another
-  // server than its record names, before the session and while it runs.
   const assertSameServer = (consequence) => {
     const now = languageServerVersion();
     if (now !== shared.languageServer) {
@@ -480,14 +438,13 @@ async function run(options) {
         });
         writeJson(join(runsDir, `${record.id}.json`), record);
         const cost = record.costUsd === null ? "" : `  $${record.costUsd.toFixed(2)}`;
-        console.log(`${record.task}  ${record.arm}  #${record.repetition}  ${record.outcome}  ${seconds(record.wallMs)}${cost}`);
+        console.log(`${record.task}  ${record.arm}  #${record.repetition}  ${record.outcome}  ${Math.round(record.wallMs / 1000)}s${cost}`);
       } catch (error) {
         failure ??= error;
       }
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));
-  // Interrupted sessions leave no record, so the next run starts them again
   if (isStopped()) throw new Interrupted();
   if (failure) throw failure;
 }
@@ -497,28 +454,28 @@ function report(options) {
   const runsDir = join(out, "runs");
   const records = readRecords(runsDir);
   if (records.length === 0) throw new Error(`No run records in ${runsDir}. Run the run command first.`);
-
-  // Written by "run". Records that were made before it existed speak for themselves.
   const settingsPath = join(out, "run.json");
-  const arms = existsSync(settingsPath) ? readJson(settingsPath).arms : undefined;
-  const summary = summarize(readPlan(out), records, arms);
+  const settings = existsSync(settingsPath) ? readJson(settingsPath) : null;
+  const summary = summarize(readPlan(out), records, settings?.arms);
   writeJson(join(out, "summary.json"), summary);
-  writeFileSync(join(out, "report.html"), renderReport(summary));
+  writeText(join(out, "report.html"), renderHtml(summary));
   if (summary.unpaired > 0) {
     const left = plural(summary.unpaired, "session is", "sessions are");
     console.log(`${left} left out of the report: the other arm has not done the same round of the same task yet`);
   }
-  console.log(`Wrote ${join(out, "report.html")}`);
+  console.log(formatSummary(summary));
+  console.log(`\nWrote ${join(out, "summary.json")} and ${join(out, "report.html")}`);
 }
 
 const COMMANDS = {
-  plan: { run: plan, options: ["out", "config", "min-files"], interrupted: "No plan was written." },
+  plan: { run: plan, options: ["out", "config", "min-files", "levels"], interrupted: "No plan was written." },
   run: {
     run,
-    options: ["out", "config", "model", "effort", "arms", "repeat", "concurrency", "only", "max-budget-usd", "timeout-min", "agent"],
+    options: ["out", "config", "model", "effort", "arms", "repeat", "concurrency", "only", "levels", "max-budget-usd", "timeout-min", "agent"],
     interrupted: "Finished sessions keep their records, and the same command picks up from there.",
   },
   report: { run: report, options: ["out"], interrupted: "" },
+  entries: { run: entries, options: ["out", "config"], interrupted: "" },
 };
 
 async function main([command, ...rest]) {
@@ -527,28 +484,18 @@ async function main([command, ...rest]) {
     return;
   }
   if (!COMMANDS[command]) throw new UsageError(`Unknown command "${command}"`);
-  // A hook, or a command that "git rebase -x" runs, is told by git where its repository is. Every
-  // git command below would follow that, the benchmark's own and a session's, into that repository.
   const place = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"].find((name) => process.env[name] !== undefined);
   if (place && command !== "report") {
     throw new Error(`${place} is set, so git would work in the repository it names and not in the codebases of the config. Unset it and run again.`);
   }
-  // Ctrl-C, a kill and a closed terminal end the check commands and the sessions under way, each
-  // with what it started. They are process groups of their own, so no signal from the terminal
-  // reaches them by itself. A second signal does not wait for them to end in their own way.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, stopAll);
   }
-  // An exception that nothing catches would end the benchmark like a kill and leave the sessions
-  // running, as when the reader of stdout went away and a later line meets EPIPE. It ends them as
-  // an interrupt does instead, and Node hands an unhandled rejection over the same way. Its message
-  // goes to a stderr that may be gone as well. Where nothing was left to end, the status still says
-  // that something went wrong.
   process.on("uncaughtException", (error) => {
     try {
       writeSync(2, `${error?.message ?? error}\n`);
     } catch {
-      // Nobody reads stderr either
+      // Ignore broken stderr
     }
     process.exitCode = 1;
     stopAll();

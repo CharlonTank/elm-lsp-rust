@@ -45,7 +45,7 @@ function checkLayout(at, { repo, elmRoot, link }) {
   }
   for (const path of link) {
     // Each one becomes a link at the same place in a checkout, which the benchmark makes and removes again
-    if (path === ".") fail(`${at}.link: "${path}" has to be a path below elmRoot`);
+    if (path === "." || path.startsWith("..")) fail(`${at}.link: "${path}" has to be a path below elmRoot`);
     if (path.split("/").includes("elm-stuff")) {
       fail(
         `${at}.link: "${path}" is the compiler's cache or lies in it. Every session's builds would write your own cache through the link, ` +
@@ -185,11 +185,8 @@ export function loadConfig(path) {
     if (!existsSync(join(repo, ".git"))) fail(`${at}.repo: ${repo} is not a git repository`);
     if (!existsSync(join(repo, elmRoot, "elm.json"))) fail(`${at}.elmRoot: no elm.json in ${join(repo, elmRoot)}`);
     // One spelling here too: relative to the Elm root, with no way out of it, and as the disk spells it.
-    // The guards below compare it with "elm-stuff" and with the source directories.
+    // checkLayout compares it with "elm-stuff" and with the source directories.
     const link = (entry.link ?? []).map((path) => relative(asSpelledOnDisk(join(repo, elmRoot)), asSpelledOnDisk(resolve(repo, elmRoot, path))) || ".");
-    for (const path of link) {
-      if (path.startsWith("..")) fail(`${at}.link: "${path}" has to be a path below elmRoot`);
-    }
     checkLayout(at, { repo, elmRoot, link });
 
     return {
