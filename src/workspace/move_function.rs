@@ -7,8 +7,7 @@ use std::path::Path;
 use tower_lsp::lsp_types::*;
 
 use super::resolve::{
-    declarations, holder_of, local_binding, walk, Declared, ModuleView, Occurrence, Site,
-    CORE_VARIANTS,
+    holder_of, local_binding, walk, Declared, ModuleView, Occurrence, Site, CORE_VARIANTS,
 };
 use super::{ExposingInfo, ImportInfo, Namespace, Workspace};
 use crate::field_inference::text;
@@ -150,19 +149,17 @@ impl Workspace {
         function_name: &str,
         target_path: &Path,
     ) -> anyhow::Result<Result<MovePlan, String>> {
-        let views = self.module_views()?;
-        let declared = declarations(&views);
-        let find = |path: &Path| views.iter().position(|view| view.module.path == path);
-        let source_at = find(source_path).ok_or_else(|| {
+        let declared = self.all_declarations();
+        let source = self.module_view_at(source_path)?.ok_or_else(|| {
             anyhow::anyhow!("{} is no module of the project", source_path.display())
         })?;
-        let target_at = find(target_path).ok_or_else(|| {
+        let target = self.module_view_at(target_path)?.ok_or_else(|| {
             anyhow::anyhow!("{} is no module of the project", target_path.display())
         })?;
-        let (source, target) = (&views[source_at], &views[target_at]);
+        let (source, target) = (&source, &target);
         let source_name = source.module.module_name.as_str();
         let target_name = target.module.module_name.as_str();
-        if source_at == target_at {
+        if source.module.path == target.module.path {
             return Ok(Err(format!(
                 "{} is the module that has the function",
                 target_name
@@ -313,41 +310,63 @@ impl Workspace {
         }
 
         // Every other module that names it names the destination instead
-        for (at, view) in views.iter().enumerate() {
-            if at == source_at || at == target_at {
+        let default_imported = super::resolve::is_default_import_module(source_name);
+        let other_results = self.map_matching_modules(
+            |module, src| {
+                module.path != source_path
+                    && module.path != target_path
+                    && src.contains(function_name)
+                    && (default_imported
+                        || module
+                            .imports
+                            .iter()
+                            .any(|imp| imp.module_name == source_name))
+            },
+            |view| {
+                let uses = self.uses_of_moved(&declared, view, source_name, function_name, &|_| false);
+                if !uses.bare && uses.qualified.is_empty() {
+                    return Ok(None);
+                }
+                let Some((qualifier, lacks_import)) = qualifier_in(&view.module.imports, target_name)
+                else {
+                    return Err(format!(
+                        "{} names other modules by {} as well, so a call of {} through it could mean either",
+                        view.module.module_name, target_name, function_name
+                    ));
+                };
+                let path = path_of(view);
+                let edits: Vec<TextEdit> = uses
+                    .qualified
+                    .into_iter()
+                    .map(|range| TextEdit {
+                        range,
+                        new_text: format!("{}.{}", qualifier, function_name),
+                    })
+                    .collect();
+                let edge = lacks_import
+                    .then(|| (view.module.module_name.clone(), target_name.to_string()));
+                let user = MoveUser {
+                    path: path.clone(),
+                    bare: uses.bare,
+                    needs_import: lacks_import && !uses.bare,
+                };
+                Ok(Some((path, edits, edge, user)))
+            },
+        )?;
+        for item in other_results {
+            let Some((path, edits, edge, user)) = (match item {
+                Ok(v) => v,
+                Err(reason) => return Ok(Err(reason)),
+            }) else {
                 continue;
-            }
-            let uses = self.uses_of_moved(&declared, view, source_name, function_name, &|_| false);
-            if !uses.bare && uses.qualified.is_empty() {
-                continue;
-            }
-            let Some((qualifier, lacks_import)) = qualifier_in(&view.module.imports, target_name)
-            else {
-                return Ok(Err(format!(
-                    "{} names other modules by {} as well, so a call of {} through it could mean either",
-                    view.module.module_name, target_name, function_name
-                )));
             };
-            if !uses.qualified.is_empty() {
-                plan.edits.insert(
-                    path_of(view),
-                    uses.qualified
-                        .into_iter()
-                        .map(|range| TextEdit {
-                            range,
-                            new_text: format!("{}.{}", qualifier, function_name),
-                        })
-                        .collect(),
-                );
+            if !edits.is_empty() {
+                plan.edits.insert(path, edits);
             }
-            if lacks_import {
-                new_edges.push((view.module.module_name.clone(), target_name.to_string()));
+            if let Some(edge) = edge {
+                new_edges.push(edge);
             }
-            plan.users.push(MoveUser {
-                path: path_of(view),
-                bare: uses.bare,
-                needs_import: lacks_import && !uses.bare,
-            });
+            plan.users.push(user);
         }
 
         for module in &target_imports {

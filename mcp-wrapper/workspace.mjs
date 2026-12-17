@@ -262,8 +262,9 @@ export function withEdits(content, edits) {
 
 // Write the text edits of an LSP WorkspaceEdit to disk and tell the language
 // server about the new contents. Returns one { path, edits } entry per file.
-// Every file is read before the first is written.
-export async function applyWorkspaceEdit(changes, client, workspaceRoot) {
+// Every file is read before the first is written. `readsIndexAfter` says that
+// the call asks the server something after the edits, see notifyFilesChanged.
+export async function applyWorkspaceEdit(changes, client, workspaceRoot, { readsIndexAfter = false } = {}) {
   const perFile = editsByPath(changes);
 
   // A change that names a file outside the project is not one to carry out in
@@ -280,9 +281,7 @@ export async function applyWorkspaceEdit(changes, client, workspaceRoot) {
 
   const edited = perFile.map(([filePath, edits]) => [filePath, withEdits(readForEdit(filePath), edits)]);
   writeEdited(edited);
-  for (const [filePath, content] of edited) {
-    await client.notifyFileChanged(toFileUri(filePath), content);
-  }
+  await client.notifyFilesChanged(edited, { readsIndexAfter });
 
   return perFile.map(([filePath, edits]) => ({ path: filePath, edits: edits.length }));
 }
