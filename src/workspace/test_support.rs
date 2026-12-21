@@ -1,5 +1,5 @@
-//! Projects on disk for the tests of the refactorings, and the text that
-//! their edits leave.
+//! Projects on disk for the tests of the refactorings, the text that their
+//! edits leave, and the Elm sources of the test fixtures.
 
 use std::collections::HashMap;
 use std::fs;
@@ -51,4 +51,31 @@ pub(super) fn edited(dir: &TempDir, changes: &HashMap<Url, Vec<TextEdit>>, path:
         );
     }
     text
+}
+
+/// A declaration that does not parse, with a pattern of a constructor in it
+const BROKEN: &str = "\n\nbroken x =\n    (case x of\n        Just _ -> identity)\n        (\n";
+
+/// The Elm files of the tests' fixtures, and of meetdown where it is there, each
+/// whole and with `BROKEN` appended, as (where it comes from, text). Meetdown's
+/// `Evergreen` snapshots repeat its types, so they are left out
+pub(crate) fn fixture_sources() -> Vec<(String, String)> {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut sources = Vec::new();
+    for dir in ["fixture", "fixture-fields", "meetdown/src"] {
+        let walk = walkdir::WalkDir::new(tests.join(dir)).into_iter();
+        for entry in walk
+            .filter_entry(|e| e.file_name() != "Evergreen")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "elm") {
+                let text = fs::read_to_string(path).unwrap();
+                let place = path.display().to_string();
+                sources.push((format!("{place} and BROKEN"), format!("{text}{BROKEN}")));
+                sources.push((place, text));
+            }
+        }
+    }
+    sources
 }

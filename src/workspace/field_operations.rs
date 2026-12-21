@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tower_lsp::lsp_types::*;
 
-use crate::elm_scan::{scan_elm_decls, DeclSpan};
+use crate::elm_scan::{scan_elm_decls, DeclEntry, DeclSpan};
 use crate::field_inference::{
     expected_kinds_for, field_definition, field_name_at, field_references, parse_decl_span,
     remove_field, rename_field, DeclCtx, DeclTree, FieldEdit, FieldRemoval, SourceModule,
@@ -147,9 +147,12 @@ impl Workspace {
                 .collect()
         };
 
+        // `free` keeps, for the file of the use, the names that `free_names` gives
+        // its text, as every constructor use of the file needs the same ones
         let build_usage = |root: tree_sitter::Node<'_>,
                            slice_source: &str,
                            full_source: &str,
+                           free: &mut Option<String>,
                            ctx: Option<DeclCtx<'_>>,
                            kind: ItemKind,
                            edit: &FieldEdit|
@@ -195,12 +198,11 @@ impl Workspace {
                     })
                 }
                 ItemKind::Constructor(at) => {
-                    let constructor = std::iter::successors(Some(node), |n| n.parent())
-                        .find(|n| n.kind() == "value_expr")?;
+                    let (constructor, above) = constructor_of(root, node)?;
                     if constructor.has_error() {
                         return None;
                     }
-                    let call = constructor.parent().filter(|call| {
+                    let call = above.filter(|call| {
                         call.kind() == "function_call_expr"
                             && call.child_by_field_name("target") == Some(constructor)
                     });
@@ -225,8 +227,9 @@ impl Workspace {
                             to_range(constructor.start_position(), constructor.end_position()),
                             leaving_argument(
                                 &slice_source[constructor.byte_range()],
-                                &removal.constructor_fields[..at],
-                                full_source,
+                                free.get_or_insert_with(|| {
+                                    free_names(&removal.constructor_fields[..at], full_source)
+                                }),
                             ),
                         ),
                     };
@@ -269,24 +272,26 @@ impl Workspace {
                 let root = tree.root_node();
                 let whole_file_has_error = root.has_error();
                 let scanned = if whole_file_has_error {
-                    scan_elm_decls(source)
+                    scan_elm_decls(source).map(|scanned| scanned.entries)
                 } else {
                     None
                 };
+                let mut lines = LineCursor {
+                    source,
+                    line: 0,
+                    start: 0,
+                };
+                let mut free: Option<String> = None;
                 // Parse each affected declaration slice at most once per file so
                 // many occurrences in one declaration stay O(N) instead of O(N^2).
                 let mut slice_cache: HashMap<usize, Option<(DeclTree, DeclSpan)>> = HashMap::new();
                 let mut out = Vec::with_capacity(items.len());
                 for (idx, kind, edit) in items {
                     let usage = if !whole_file_has_error {
-                        build_usage(root, source, source, None, *kind, edit)
+                        build_usage(root, source, source, &mut free, None, *kind, edit)
                     } else {
-                        let byte = position_to_byte(source, edit.range.start);
-                        let entry = scanned.as_ref().and_then(|decls| {
-                            let byte = byte?;
-                            decls.entries.iter().find(|e| {
-                                e.span.start_byte <= byte && byte <= e.span.end_byte
-                            })
+                        let entry = scanned.as_deref().and_then(|entries| {
+                            declaration_holding(entries, lines.byte_of(edit.range.start)?)
                         });
                         match entry {
                             Some(entry) => {
@@ -306,13 +311,14 @@ impl Workspace {
                                         decl_tree.root_node(),
                                         ctx.source,
                                         source,
+                                        &mut free,
                                         Some(ctx),
                                         *kind,
                                         edit,
                                     )
                                 })
                             }
-                            None => build_usage(root, source, source, None, *kind, edit),
+                            None => build_usage(root, source, source, &mut free, None, *kind, edit),
                         }
                     };
                     let Some(usage) = usage else {
@@ -640,9 +646,18 @@ fn inside_another(usages: &[FieldUsage]) -> Vec<bool> {
 }
 
 /// A function that takes the arguments of the record constructor `constructor`
-/// up to the removed field's, then that one, which it discards:
-/// `(\_ -> Sketch)` or `(\document _ -> Sketch document)`.
-fn leaving_argument(constructor: &str, before: &[String], content: &str) -> String {
+/// up to the removed field's, which `names` names, then that one, which it
+/// discards: `(\_ -> Sketch)` or `(\document _ -> Sketch document)`.
+fn leaving_argument(constructor: &str, names: &str) -> String {
+    if names.is_empty() {
+        return format!("(\\_ -> {constructor})");
+    }
+    format!("(\\{names} _ -> {constructor} {names})")
+}
+
+/// A name for each of the fields `before`, which the text of the module does
+/// not hold, separated by spaces: the field's own name, or that name numbered
+fn free_names(before: &[String], content: &str) -> String {
     let mut names: Vec<String> = Vec::new();
     for field in before {
         let name = std::iter::once(field.clone())
@@ -651,11 +666,7 @@ fn leaving_argument(constructor: &str, before: &[String], content: &str) -> Stri
             .unwrap_or_default();
         names.push(name);
     }
-    if names.is_empty() {
-        return format!("(\\_ -> {constructor})");
-    }
-    let names = names.join(" ");
-    format!("(\\{names} _ -> {constructor} {names})")
+    names.join(" ")
 }
 
 /// Whether `content` holds `name` other than as part of a longer identifier or
@@ -669,18 +680,72 @@ fn holds_name(content: &str, name: &str) -> bool {
     })
 }
 
-/// Byte offset of a `(line, column)` position (tree-sitter byte-column units) in `source`.
-fn position_to_byte(source: &str, pos: Position) -> Option<usize> {
-    let mut line = 0u32;
-    let mut offset = 0usize;
-    let bytes = source.as_bytes();
-    while line < pos.line {
+/// The line last asked for in a text and the byte where it starts, so that
+/// positions asked in order scan the text once, and none scans more of it
+/// than a scan from its start would
+struct LineCursor<'a> {
+    source: &'a str,
+    line: u32,
+    start: usize,
+}
+
+impl LineCursor<'_> {
+    /// Byte offset of a `(line, column)` position (tree-sitter byte-column
+    /// units), `None` past the text
+    fn byte_of(&mut self, pos: Position) -> Option<usize> {
+        if pos.line < self.line {
+            (self.line, self.start) = (0, 0);
+        }
+        // A position past the lines of the text leaves the cursor where it was
+        let start = line_start(self.source.as_bytes(), self.line, self.start, pos.line)?;
+        (self.line, self.start) = (pos.line, start);
+        let byte = start + pos.character as usize;
+        (byte <= self.source.len()).then_some(byte)
+    }
+}
+
+/// The byte where the line `target` starts,
+/// found by scanning `bytes` from byte `offset`,
+/// where the line `line` starts
+fn line_start(bytes: &[u8], mut line: u32, mut offset: usize, target: u32) -> Option<usize> {
+    while line < target {
         let next = bytes[offset..].iter().position(|&b| b == b'\n')?;
         offset += next + 1;
         line += 1;
     }
-    let byte = offset + pos.character as usize;
-    (byte <= source.len()).then_some(byte)
+    Some(offset)
+}
+
+/// The declaration among `entries` whose span holds `byte`, its end included.
+/// `scan_elm_decls` gives each declaration from a token at column 0 to its
+/// last token, in the order of the text, and the next one starts at column 0
+/// after a newline, so each span starts before it ends and after the end of
+/// the one before, and a binary search finds the one holding a byte.
+fn declaration_holding(entries: &[DeclEntry], byte: usize) -> Option<&DeclEntry> {
+    let after = entries.partition_point(|e| e.span.start_byte <= byte);
+    let entry = &entries[after.checked_sub(1)?];
+    (byte <= entry.span.end_byte).then_some(entry)
+}
+
+/// The `value_expr` that is `node` or holds it, and its parent, found in one
+/// walk from `root`, the root of the tree, down along the children that hold
+/// `node`: the walk that `Node::parent` makes for each parent
+fn constructor_of<'t>(
+    root: tree_sitter::Node<'t>,
+    node: tree_sitter::Node<'t>,
+) -> Option<(tree_sitter::Node<'t>, Option<tree_sitter::Node<'t>>)> {
+    let mut found = None;
+    let (mut at, mut above) = (root, None);
+    loop {
+        if at.kind() == "value_expr" {
+            found = Some((at, above));
+        }
+        if at.id() == node.id() {
+            return found;
+        }
+        above = Some(at);
+        at = at.child_with_descendant(node)?;
+    }
 }
 
 /// What removing the field does at the identifier `node`: the kind of use,
@@ -713,26 +778,33 @@ fn removal_at(
         )),
         "field_type" => removal_from_list(
             parent,
+            parent.parent()?,
             "record_type",
             FieldUsageType::Definition,
             source,
             to_range,
         ),
         "field" => {
+            // `removal_from_list` turns down a container that is not a clean record expression
             let container = parent.parent()?;
-            if container.kind() != "record_expr" || container.has_error() {
-                return None;
-            }
             let is_update = container.child_by_field_name("baseRecord").is_some();
             let usage_type = if is_update {
                 FieldUsageType::RecordUpdate
             } else {
                 FieldUsageType::RecordLiteral
             };
-            removal_from_list(parent, "record_expr", usage_type, source, to_range)
+            removal_from_list(
+                parent,
+                container,
+                "record_expr",
+                usage_type,
+                source,
+                to_range,
+            )
         }
         "lower_pattern" => removal_from_list(
             parent,
+            parent.parent()?,
             "record_pattern",
             FieldUsageType::RecordPattern,
             source,
@@ -742,20 +814,20 @@ fn removal_at(
     }
 }
 
-/// The removal of `item` from the record type, expression or pattern that
-/// lists it. With the next item it takes the separator after it, the last
+/// The removal of `item` from `container`, the record type, expression or
+/// pattern that lists it. With the next item it takes the separator after it, the last
 /// one takes the separator before it, so that one per line and all on one
 /// line both stay well formed. The only item takes the record with it: an
 /// extensible record type and a record update leave their base, a pattern
 /// leaves `_`, and a record type or expression leaves `{}`.
 fn removal_from_list(
     item: tree_sitter::Node,
+    container: tree_sitter::Node,
     expected_container: &str,
     usage_type: FieldUsageType,
     source: &str,
     to_range: &dyn Fn(tree_sitter::Point, tree_sitter::Point) -> Range,
 ) -> Option<(FieldUsageType, Range, String)> {
-    let container = item.parent()?;
     if container.kind() != expected_container || container.has_error() {
         return None;
     }
@@ -844,6 +916,203 @@ mod tests {
 
     use super::super::test_support::{project, uri_of};
     use super::*;
+
+    #[test]
+    fn a_removal_turns_down_a_list_that_is_not_a_clean_record_of_its_kind() {
+        // Field inference refuses a use in a declaration that does not parse before
+        // a removal is built, so this asks `removal_at` of the trees directly
+        let parser = crate::parser::ElmParser::new();
+        let to_range = |from: tree_sitter::Point, to: tree_sitter::Point| Range {
+            start: Position::new(from.row as u32, from.column as u32),
+            end: Position::new(to.row as u32, to.column as u32),
+        };
+        let removal = |source: &str, at: &str| {
+            let tree = parser.parse(source).unwrap();
+            let byte = source.find(at).unwrap();
+            let node = tree
+                .root_node()
+                .descendant_for_byte_range(byte, byte)
+                .unwrap();
+            removal_at(node, source, "count", &to_range).map(|(usage_type, _, _)| usage_type)
+        };
+        // A record expression that holds an error, and the same one without it
+        assert_eq!(
+            removal("x =\n    { count = 1, other = (2 }\n", "count"),
+            None
+        );
+        assert_eq!(
+            removal("x =\n    { count = 1, other = 2 }\n", "count"),
+            Some(FieldUsageType::RecordLiteral)
+        );
+        // A lambda's argument is a lower pattern that no record pattern lists
+        assert_eq!(removal("f =\n    \\count -> count\n", "count"), None);
+        assert_eq!(
+            removal("f { count } =\n    count\n", "count"),
+            Some(FieldUsageType::RecordPattern)
+        );
+    }
+
+    #[test]
+    fn the_line_cursor_gives_the_byte_of_a_position_as_a_scan_from_the_start_does() {
+        // The scan from the start of the text for each position
+        fn scanned(source: &str, pos: Position) -> Option<usize> {
+            let mut offset = 0usize;
+            for _ in 0..pos.line {
+                offset += source.as_bytes()[offset..]
+                    .iter()
+                    .position(|&b| b == b'\n')?
+                    + 1;
+            }
+            let byte = offset + pos.character as usize;
+            (byte <= source.len()).then_some(byte)
+        }
+        for source in ["", "\n", "a", "ab\ncd\n", "ab\n\ncd", "é\nxyz\n\n"] {
+            let mut lines = LineCursor {
+                source,
+                line: 0,
+                start: 0,
+            };
+            // Asked out of order, past the end of lines and past the text
+            for line in [3u32, 0, 1, 5, 2, 0, 4] {
+                for character in [0u32, 1, 2, 3, 9] {
+                    let pos = Position::new(line, character);
+                    assert_eq!(
+                        lines.byte_of(pos),
+                        scanned(source, pos),
+                        "{source:?} {pos:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_cursor_keeps_the_last_line_asked_and_where_it_starts() {
+        // Lines start at bytes 0, 3, 6 and 7
+        let mut lines = LineCursor {
+            source: "ab\ncd\n\nef",
+            line: 0,
+            start: 0,
+        };
+        let mut ask = |line: u32| {
+            lines.byte_of(Position::new(line, 0));
+            (lines.line, lines.start)
+        };
+        assert_eq!(ask(1), (1, 3), "forward");
+        assert_eq!(ask(3), (3, 7), "forward again");
+        assert_eq!(ask(3), (3, 7), "the same line");
+        assert_eq!(ask(1), (1, 3), "back");
+        assert_eq!(ask(9), (1, 3), "past the lines of the text");
+    }
+
+    #[test]
+    fn the_declaration_holding_a_byte_is_the_first_whose_span_holds_it() {
+        let entry = |start_byte: usize, end_byte: usize| DeclEntry {
+            kind: crate::elm_scan::DeclKind::Value,
+            name: String::new(),
+            span: DeclSpan {
+                start_byte,
+                end_byte,
+                start_line: 0,
+                start_col: 0,
+            },
+        };
+        for spans in [vec![(0, 4), (6, 9), (12, 20)], vec![(3, 3), (5, 7)], vec![]] {
+            let entries: Vec<DeclEntry> = spans.iter().map(|&(s, e)| entry(s, e)).collect();
+            for byte in 0..24 {
+                let linear = spans.iter().position(|&(s, e)| s <= byte && byte <= e);
+                let found = declaration_holding(&entries, byte).map(|d| {
+                    spans
+                        .iter()
+                        .position(|&(s, e)| (s, e) == (d.span.start_byte, d.span.end_byte))
+                        .unwrap()
+                });
+                assert_eq!(found, linear, "{spans:?} {byte}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_constructor_at_an_identifier_is_the_value_expression_that_node_parent_finds() {
+        let (mut checked, mut without, mut with_errors) = (0, 0, 0);
+        let parser = crate::parser::ElmParser::new();
+        for (place, source) in super::super::test_support::fixture_sources() {
+            let tree = parser.parse(&source).unwrap();
+            let root = tree.root_node();
+            with_errors += usize::from(root.has_error());
+            // Each node with whether a node that can hold a constructor use holds it
+            let mut stack = vec![(root, false)];
+            while let Some((node, held)) = stack.pop() {
+                let held = held
+                    || matches!(
+                        node.kind(),
+                        "value_expr"
+                            | "union_pattern"
+                            | "nullary_constructor_argument_pattern"
+                            | "ERROR"
+                    );
+                let mut cursor = node.walk();
+                stack.extend(node.children(&mut cursor).map(|child| (child, held)));
+                // A removal asks it of the identifier where a constructor use
+                // starts: a value, a pattern, which it turns down, or in a tree
+                // with errors either of them
+                if !held || node.kind() != "upper_case_identifier" {
+                    continue;
+                }
+                let expected = std::iter::successors(Some(node), |n| n.parent())
+                    .find(|n| n.kind() == "value_expr")
+                    .map(|found| (found, found.parent()));
+                assert_eq!(constructor_of(root, node), expected, "{place}");
+                checked += 1;
+                without += usize::from(expected.is_none());
+            }
+        }
+        assert!(
+            checked > without && without > 0 && with_errors > 0,
+            "{checked} {without} {with_errors}"
+        );
+    }
+
+    #[test]
+    fn a_constructor_use_left_a_function_takes_names_that_its_own_file_leaves_free() {
+        let account = "module Account exposing (Account)\n\n\ntype alias Account =\n    { title : String\n    , owner : String\n    }\n";
+        let uses: String = (0..3)
+            .map(|k| format!("use{k} : Account\nuse{k} =\n    make Account\n\n\n"))
+            .collect();
+        let make =
+            "make : (String -> String -> Account) -> Account\nmake f =\n    f \"a\" \"b\"\n\n\n";
+        let taken = format!("module Taken exposing (..)\n\nimport Account exposing (Account)\n\n\ntitle : String\ntitle =\n    \"taken\"\n\n\n{make}{uses}");
+        let free = format!(
+            "module Free exposing (..)\n\nimport Account exposing (Account)\n\n\n{make}{uses}"
+        );
+        let (dir, workspace) = project(&[
+            ("Account.elm", account),
+            ("Taken.elm", &taken),
+            ("Free.elm", &free),
+        ]);
+        let (type_name, field, fields, usages) = workspace
+            .prepare_remove_field(&uri_of(&dir, "Account.elm"), 5, 6)
+            .unwrap()
+            .unwrap();
+        let (_, changes) =
+            Workspace::remove_field(&type_name, &field, fields.len(), &usages).unwrap();
+        let taken_after = super::super::test_support::edited(&dir, &changes, "Taken.elm");
+        let free_after = super::super::test_support::edited(&dir, &changes, "Free.elm");
+        assert_eq!(
+            taken_after
+                .matches("make (\\title2 _ -> Account title2)")
+                .count(),
+            3,
+            "{taken_after}"
+        );
+        assert_eq!(
+            free_after
+                .matches("make (\\title _ -> Account title)")
+                .count(),
+            3,
+            "{free_after}"
+        );
+    }
 
     const TYPES: &str = "module Types exposing (Account, Login, Shape(..))
 
@@ -1047,6 +1316,37 @@ useIt =
         assert!(
             after2.contains("make (\\title2 _ -> Account title2)"),
             "{after2}"
+        );
+    }
+
+    #[test]
+    fn constructor_uses_in_a_file_with_a_parse_error_change_as_in_the_same_file_without_it() {
+        // The same declarations, built from the slices of a file with an unrelated
+        // parse error and from the tree of the whole file without it
+        let types =
+            "module Types exposing (Model)\n\ntype alias Model = { count : Int, other : Int }\n";
+        let declarations = "count : Int\ncount =\n    3\n\n\nmake : (Int -> Int -> Model) -> Model\nmake f =\n    f 1 2\n\n\nfull : Model\nfull =\n    Model 1 2\n\n\nbare : Model\nbare =\n    make Model\n\n\npartial : Int -> Model\npartial =\n    Model count\n\n\nnested : List Model\nnested =\n    [ make (\\a b -> Model a b), (Model 4) 5 ]\n";
+        let header = "module Page exposing (..)\n\nimport Types exposing (Model)\n\n\n";
+        let broken = "one x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\n\n";
+        let removed = |page: &str| {
+            let (dir, ws) = project(&[("Types.elm", types), ("Page.elm", page)]);
+            let (tn, fn_, af, usages) = ws
+                .prepare_remove_field(&uri_of(&dir, "Types.elm"), 2, 34)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fn_, "other");
+            let (_, changes) = Workspace::remove_field(&tn, &fn_, af.len(), &usages).unwrap();
+            apply_edits(page, changes.get(&uri_of(&dir, "Page.elm")).unwrap())
+        };
+        // `bare` comes first, and its own slice does not hold `count`, so names taken
+        // from a slice instead of the whole file would leave it `count`
+        let with_error = removed(&format!("{header}{broken}{declarations}"));
+        let without = removed(&format!("{header}{declarations}"));
+        assert_eq!(with_error.replacen(broken, "", 1), without);
+        // `count` is a name of the file, so the function left in its place takes `count2`
+        assert!(
+            without.contains("make (\\count2 _ -> Model count2)"),
+            "{without}"
         );
     }
 
