@@ -4474,7 +4474,7 @@ impl<'t> Inference<'t> {
         self.values
             .insert(key.clone(), ValueState::InProgress(placeholder.clone()));
         let index = self.begin_declaration();
-        let ty = self.infer_function(m, ctx, declaration);
+        let ty = self.infer_function(m, ctx, declaration, None);
         self.unify_or_taint(&placeholder, &ty);
         let tainted = self.tainted[index].is_some();
         self.declaration_stack.pop();
@@ -4535,7 +4535,7 @@ impl<'t> Inference<'t> {
         }
         let (expected, names) = self.instantiate_rigid(&scheme);
         self.type_scopes.push(names);
-        let ty = self.infer_function(m, ctx, declaration);
+        let ty = self.infer_function(m, ctx, declaration, Some(&expected));
         self.unify_or_taint(&ty, &expected);
         self.declaration_stack.pop();
         self.leave_top_level(saved);
@@ -4583,16 +4583,33 @@ impl<'t> Inference<'t> {
 
     // --- expressions
 
-    /// The type of a function declaration `f x y = body`, or of a value
-    fn infer_function(&mut self, m: usize, ctx: DeclCtx, declaration: Node) -> Ty {
+    /// The type of a function declaration `f x y = body`, or of a value.
+    /// The parameters take their types from `annotation` before the body is
+    /// inferred: a parameter whose type is known only after it is built up from
+    /// its uses, and each call that is given it then compares all the fields of
+    /// its record, which is long for a record of thousands of translations.
+    fn infer_function(
+        &mut self,
+        m: usize,
+        ctx: DeclCtx,
+        declaration: Node,
+        annotation: Option<&Ty>,
+    ) -> Ty {
         let Some(body) = declaration.child_by_field_name("body") else {
             return self.unknown();
         };
         self.scopes.push(HashMap::default());
         let mut params = Vec::new();
+        let mut annotation = annotation.cloned();
         if let Some(left) = declaration.child_by_field_name("functionDeclarationLeft") {
             for pattern in field_children(left, "pattern") {
-                let ty = self.fresh();
+                let ty = match annotation.take().map(|ty| self.prune(&ty)) {
+                    Some(Ty::Fun(f)) => {
+                        annotation = Some(f.ret.clone());
+                        f.param.clone()
+                    }
+                    _ => self.fresh(),
+                };
                 self.bind_pattern(m, ctx, pattern, &ty);
                 params.push(ty);
             }
@@ -5039,7 +5056,7 @@ impl<'t> Inference<'t> {
                     scope.sort_by(|a, b| a.0.cmp(&b.0));
                     bound.extend(scope);
                 } else {
-                    let ty = self.infer_function(m, ctx, declaration);
+                    let ty = self.infer_function(m, ctx, declaration, None);
                     if let Some((_, placeholder)) = placeholders.iter().find(|(i, _)| *i == index) {
                         let placeholder = placeholder.clone();
                         self.unify_or_taint(&placeholder, &ty);
@@ -5062,7 +5079,7 @@ impl<'t> Inference<'t> {
         for (declaration, expected, names) in annotated {
             self.level = level + 1;
             self.type_scopes.push(names);
-            let ty = self.infer_function(m, ctx, declaration);
+            let ty = self.infer_function(m, ctx, declaration, Some(&expected));
             self.unify_or_taint(&ty, &expected);
             self.type_scopes.pop();
             self.level = level;
@@ -7069,6 +7086,28 @@ show account =
         project_of(files)
     }
 
+    /// A record of `size` translations that the top-level view, and an annotated
+    /// one that its `let` declares, give to `size` functions each
+    fn translations_project(size: usize) -> Project {
+        let fields: Vec<String> = (0..size).map(|i| format!("text{i} : String")).collect();
+        let texts = format!(
+            "module Texts exposing (..)\n\n\ntype alias Translations =\n    {{ {} }}\n\n\nshow : Translations -> String\nshow t =\n    t.text0\n",
+            fields.join(", ")
+        );
+        let calls = |t: &str| vec![format!("show {t}"); size].join(" ++ ");
+        let page = format!(
+            "module Page exposing (view)\n\nimport Texts exposing (Translations, show)\nimport Types exposing (Entry)\n\n\nview : Translations -> Entry -> String\nview t entry =\n    let\n        inner : Translations -> String\n        inner u =\n            u.text1 ++ {}\n    in\n    t.text1 ++ entry.label ++ inner t ++ {}\n",
+            calls("u"),
+            calls("t")
+        );
+        let types = "module Types exposing (Entry)\n\n\ntype alias Entry =\n    { label : String, id : Int }\n\n\nnew : Entry\nnew =\n    { label = \"\", id = 0 }\n\n\nname : Entry -> String\nname entry =\n    entry.label\n";
+        project_of(vec![
+            ("Types.elm".to_string(), types.to_string()),
+            ("Texts.elm".to_string(), texts),
+            ("Page.elm".to_string(), page),
+        ])
+    }
+
     /// The uses of the field at `marker` in `path`, with the work counted
     /// meanwhile by kind. Runs on this thread, whose count that is.
     fn references_counting_work(
@@ -7356,6 +7395,20 @@ show account =
             "watch step",
         );
         assert_growth(growth, (11, 21), 3);
+    }
+
+    #[test]
+    fn a_record_given_to_many_functions_is_compared_by_its_annotation() {
+        // Twice the texts and the calls once took four times the steps, as
+        // each call given the translations compared all of their fields again
+        let growth = growth(
+            translations_project,
+            (50, 100),
+            "Types.elm",
+            "label",
+            "unify step",
+        );
+        assert_growth(growth, (4, 4), 3);
     }
 
     #[test]
