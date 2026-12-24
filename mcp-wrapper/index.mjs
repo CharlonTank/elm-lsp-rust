@@ -16,6 +16,7 @@ import { join, resolve } from "path";
 import { z } from "zod";
 import { ToolError } from "./errors.mjs";
 import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
+import { Sessions } from "./sessions.mjs";
 import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
 import { allowProjectTools, asSpelledOnDisk } from "./workspace.mjs";
 
@@ -571,7 +572,24 @@ function sendJsonError(res, status, code, message) {
   res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
-async function handleHttpRequest(req, res, transports, { serverOptions, transportOptions }) {
+// The transport of the session that a request names, which the request holds open. Null when there is
+// none, and then the request is answered: a client starts a new session when it reads a 404.
+function sessionTransport(req, res, sessions) {
+  const id = req.headers["mcp-session-id"];
+  if (!id) {
+    sendJsonError(res, 400, -32000, "Bad Request: Mcp-Session-Id header is required");
+    return null;
+  }
+  const transport = sessions.transport(id);
+  if (!transport) {
+    sendJsonError(res, 404, -32001, "Session not found");
+    return null;
+  }
+  sessions.hold(id, res);
+  return transport;
+}
+
+async function handleHttpRequest(req, res, sessions, { serverOptions, transportOptions }) {
   if (!req.url || (req.url !== "/mcp" && !req.url.startsWith("/mcp?"))) {
     res.statusCode = 404;
     res.end("Not found");
@@ -593,19 +611,17 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
         ...transportOptions,
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: (sessionId) => {
-          transports.set(sessionId, transport);
+          sessions.add(sessionId, transport);
+          sessions.hold(sessionId, res);
         },
       });
-      transport.onclose = () => transports.delete(transport.sessionId);
+      transport.onclose = () => sessions.delete(transport.sessionId);
 
       const server = createMcpServer(serverOptions);
       await server.connect(transport);
     } else {
-      transport = transports.get(req.headers["mcp-session-id"]);
-      if (!transport) {
-        sendJsonError(res, 400, -32000, "Bad Request: No valid session ID provided");
-        return;
-      }
+      transport = sessionTransport(req, res, sessions);
+      if (!transport) return;
     }
 
     await transport.handleRequest(req, res, parsedBody);
@@ -613,13 +629,7 @@ async function handleHttpRequest(req, res, transports, { serverOptions, transpor
   }
 
   if (req.method === "GET" || req.method === "DELETE") {
-    const transport = transports.get(req.headers["mcp-session-id"]);
-    if (!transport) {
-      res.statusCode = 400;
-      res.end("Invalid or missing session ID");
-      return;
-    }
-    await transport.handleRequest(req, res);
+    await sessionTransport(req, res, sessions)?.handleRequest(req, res);
     return;
   }
 
@@ -644,10 +654,10 @@ function loopbackGuard(address, host, port) {
 }
 
 async function startHttpServer({ host, port, serverOptions }) {
-  const transports = new Map();
+  const sessions = new Sessions();
   const options = { serverOptions, transportOptions: {} };
   const server = createHttpServer((req, res) => {
-    handleHttpRequest(req, res, transports, options).catch((error) => {
+    handleHttpRequest(req, res, sessions, options).catch((error) => {
       console.error("MCP HTTP server error:", error);
       if (!res.headersSent) {
         res.statusCode = 500;

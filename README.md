@@ -39,7 +39,7 @@ Append to `mcp-wrapper/index.mjs`:
 | `--read-only` | Expose only `elm_query` (`~154` tokens) and block all write tools |
 | `--project-tools` | Prefer `elm` / `elm-format` from the project's `node_modules/.bin` (trusted projects only) |
 | `--elm-projects-only` | Exit unless cwd or a direct child contains `elm.json` |
-| `--http [--host H] [--port P]` | Serve shared HTTP MCP endpoint (default `127.0.0.1:3333/mcp`) |
+| `--http [--host H] [--port P]` | Serve shared HTTP MCP endpoint (default `127.0.0.1:3333/mcp`). The session of a client with no request open for 30 minutes is forgotten |
 
 ## CLI
 

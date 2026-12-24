@@ -37,6 +37,7 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
 - `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
 - `mcp-wrapper/index.mjs` - Minimal-context MCP server (5 direct refactoring tools + `elm_query` + `elm_edit` over stdio and HTTP)
+- `mcp-wrapper/sessions.mjs` - The sessions of the HTTP server, which forgets those whose client is gone
 - `mcp-wrapper/cli.mjs` - Command-line interface
 - `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
 - `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it

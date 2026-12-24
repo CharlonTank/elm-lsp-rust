@@ -26,6 +26,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+import { SESSION_IDLE_MS } from "../mcp-wrapper/sessions.mjs";
 import { PATH_ARGUMENTS, tools } from "../mcp-wrapper/tools.mjs";
 import {
   callTool,
@@ -1069,6 +1070,40 @@ for (const host of ["127.0.0.1", "127.1"]) {
     assert.equal(await statusWith({ Origin: "http://evil.example" }), 403);
   });
 }
+
+test("the HTTP server forgets the session of a client that is gone, and keeps that of one that listens", async (t) => {
+  // In this server the time a session may be idle is over after a moment
+  const hurry = `const wait = globalThis.setTimeout;
+    globalThis.setTimeout = (run, ms, ...rest) => wait(run, ms === ${SESSION_IDLE_MS} ? 100 : ms, ...rest);`;
+  const nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent(hurry)}`];
+  const { client, port } = await connectOverHttp(t, { nodeArgs });
+  const post = (message, headers = {}) =>
+    fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, ...message }),
+    });
+  const list = async (headers) => {
+    const response = await post({ method: "tools/list" }, headers);
+    await response.text();
+    return response.status;
+  };
+
+  const opened = await post({
+    method: "initialize",
+    params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "gone", version: "1" } },
+  });
+  await opened.text();
+  const session = { "Mcp-Session-Id": opened.headers.get("mcp-session-id") };
+  assert.equal(await list(session), 200);
+  await sleep(1000);
+  // The status that tells a client to start a new session
+  assert.equal(await list(session), 404);
+  assert.equal(await list({}), 400);
+
+  // The client that connected first has been listening all along
+  assert.equal((await client.listTools()).tools.length, 7);
+});
 
 test("a port that is taken is reported in one line", async (t) => {
   const { port } = await connectOverHttp(t);
