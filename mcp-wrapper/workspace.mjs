@@ -12,10 +12,10 @@ import { ToolError } from "./errors.mjs";
  * spells it. The server builds the URIs of its index with Rust's url crate and
  * compares URIs as text, so a URI that escapes other characters names a second
  * document for the same file. Node's pathToFileURL is such a spelling: it also
- * escapes ~ ^ | [ and ].
+ * escapes ~ | [ and ].
  */
 export function toFileUri(absPath) {
-  return "file://" + absPath.replace(/[\0-\x20"#%<>?\\`{}\x7f]|[^\0-\x7f]+/g, encodeURIComponent);
+  return "file://" + absPath.replace(/[\0-\x20"#%<>?\\^`{}\x7f]|[^\0-\x7f]+/g, encodeURIComponent);
 }
 
 // The nearest ancestor directory of filePath that holds an elm.json, or null.

@@ -610,7 +610,7 @@ impl Workspace {
             let mut explicit_count = 0;
 
             for i in 0..case_node.named_child_count() {
-                if let Some(child) = case_node.named_child(i) {
+                if let Some(child) = u32::try_from(i).ok().and_then(|i| case_node.named_child(i)) {
                     if child.kind() == "case_of_branch" {
                         branches.push(child);
 

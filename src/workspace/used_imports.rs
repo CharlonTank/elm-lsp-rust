@@ -279,7 +279,7 @@ fn collect<'a>(node: Node<'a>, source: &str, uses: &mut Vec<Use>, bound: &mut Ha
 /// The use that a `value_qid` or an `upper_case_qid` writes: a name, with the
 /// module or alias written before it, if any
 pub(super) fn use_of(node: Node, source: &str) -> Option<Use> {
-    let last = node.named_child(node.named_child_count().checked_sub(1)?)?;
+    let last = node.named_child(u32::try_from(node.named_child_count().checked_sub(1)?).ok()?)?;
     let written = &source[node.start_byte()..last.start_byte()];
     let qualifier = written.trim_end_matches('.');
     let role = match node.kind() {
