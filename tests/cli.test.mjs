@@ -182,8 +182,8 @@ test("a wrong command line exits 2 and says what is wrong", async () => {
     [["definition", "--file_path", "a.elm", "--line", "0x10", "--character", "0"], /--line takes a whole number, got "0x10"/],
     [["definition", "--file_path", "a.elm", "--line", "1e2", "--character", "0"], /--line takes a whole number, got "1e2"/],
     [["definition", "--file_path", "a.elm", "--line", "1", "--character", "2.5"], /--character takes a whole number, got "2\.5"/],
-    [["definition", "--args", '{"file_path":"a.elm","line":-1,"character":2.5}'], /Invalid arguments for elm_definition:\n  line: .*\n  character: Expected integer, received float/],
-    [["definition", "--file_path", "a.elm"], /Invalid arguments for elm_definition:\n  line: Required\n  character: Required/],
+    [["definition", "--args", '{"file_path":"a.elm","line":-1,"character":2.5}'], /Invalid arguments for elm_definition:\n  line: .*\n  character: Invalid input: expected int, received number/],
+    [["definition", "--file_path", "a.elm"], /Invalid arguments for elm_definition:\n  line: Invalid input: expected number, received undefined\n  character: Invalid input: expected number, received undefined/],
     [["symbols", "--args", "[1]"], /--args takes a JSON object/],
     [["add_variant", "--branches", "{oops"], /--branches takes JSON/],
   ];

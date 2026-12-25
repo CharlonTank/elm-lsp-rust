@@ -1045,7 +1045,7 @@ test("elm_query and elm_edit run the other tools as their actions", async (t) =>
   const refused = [
     ["format", { file_path: utils }, /^"format" is no action of elm_query\. It is an action of elm_edit\. Its actions: /],
     ["rename", {}, /^"rename" is no action of elm_query\. Call the tool elm_rename\. /],
-    ["references", { file_path: utils, line: 12 }, /^Invalid params for references: character: Required\n\nreferences: /],
+    ["references", { file_path: utils, line: 12 }, /^Invalid params for references: character: Invalid input: expected number, received undefined\n\nreferences: /],
     ["symbols", { file: utils }, /^Invalid params for symbols: .*Unrecognized key/],
   ];
   for (const [action, params, reason] of refused) {
@@ -3255,12 +3255,12 @@ test("a function stays in its file where the parser could not read the lines aro
   const at = (name) => join(project, "src", name);
   const write = (name, lines) => writeFileSync(at(name), lines.join("\n") + "\n");
   const number = (name, value) => ["", "", `{-| The number ${name}.`, "-}", `${name} : Int`, `${name} =`, `    ${value}`];
-  // The compiler takes a case in parentheses that close on the line of its last branch, as code that is laid
+  // The compiler takes a case in brackets that close on the line of its last branch, as code that is laid
   // out by hand has it. The parser does not. For it the function with that case goes on to the end of the
   // file, and the two below it are none of the symbols.
-  const rounded = ["", "", "rounded : Int -> Int", "rounded number =", "    number", "        |> (\\n ->", "             case n of", "              1 -> 2", "              _ -> n)"];
+  const rounded = ["", "", "rounded : Int -> List Int", "rounded number =", "    [ case number of", "       1 ->", "        2", "       _ ->", "        number]"];
   // three calls the functions that move out of Laid, so Laid imports each of them from where it goes
-  write("Laid.elm", ["module Laid exposing (one, rounded, three, two)", ...number("one", 1), ...rounded, ...number("two", 2), ...number("three", "one + two + rounded 3")]);
+  write("Laid.elm", ["module Laid exposing (one, rounded, three, two)", ...number("one", 1), ...rounded, ...number("two", 2), ...number("three", "List.sum (one :: two :: rounded 3)")]);
   // A file in the middle of an edit, with a string that is left open. The parser ends that declaration on the
   // type signature of the next one, which stays without it and without its doc comment.
   const open = ["", "", "open : String", "open =", '    "left open'];
@@ -3294,8 +3294,8 @@ test("a function stays in its file where the parser could not read the lines aro
   // The function that the parser could not read, by its signature and by its body, and the two that it took for
   // a part of that one
   const untouched = sourcesOf(project);
-  assert.match((await move("Laid.elm", "rounded", "rounded : Int -> Int")).text, unread("lines 12 to 31", "Laid", "rounded"));
-  assert.match((await move("Laid.elm", "rounded", "              1 -> 2")).text, unread("lines 12 to 31", "Laid", "rounded"));
+  assert.match((await move("Laid.elm", "rounded", "rounded : Int -> List Int")).text, unread("lines 12 to 31", "Laid", "rounded"));
+  assert.match((await move("Laid.elm", "rounded", "       1 ->")).text, unread("lines 12 to 31", "Laid", "rounded"));
   assert.match((await move("Laid.elm", "two")).text, unread("lines 12 to 31", "Laid", "two"));
   assert.match((await move("Laid.elm", "three", "three : Int")).text, unread("lines 12 to 31", "Laid", "three"));
   // The function below a declaration that the parser could not read, which can end anywhere
@@ -3775,18 +3775,18 @@ test("arguments that do not fit the schema and a tool that is not offered are an
 
   assert.deepEqual(
     await callTool(client, "elm_rename_function", { file_path: types, line: 0, character: 0, old_name: "x" }),
-    invalid("elm_rename_function", [{ code: "invalid_type", expected: "string", received: "undefined", path: ["newName"], message: "Required" }])
+    invalid("elm_rename_function", [{ expected: "string", code: "invalid_type", path: ["newName"], message: "Invalid input: expected string, received undefined" }])
   );
   assert.deepEqual(
     await callTool(client, "elm_definition", { file_path: types, line: 1.5, character: 0 }),
     invalid("elm_definition", [
-      { code: "invalid_type", expected: "integer", received: "float", message: "Expected integer, received float", path: ["line"] },
+      { expected: "int", format: "safeint", code: "invalid_type", path: ["line"], message: "Invalid input: expected int, received number" },
     ])
   );
   // No arguments at all are no empty set of arguments
   assert.deepEqual(
     await callTool(client, "elm_symbols", undefined),
-    invalid("elm_symbols", [{ code: "invalid_type", expected: "object", received: "undefined", path: [], message: "Required" }])
+    invalid("elm_symbols", [{ expected: "object", code: "invalid_type", path: [], message: "Invalid input: expected object, received undefined" }])
   );
   assert.deepEqual(await callTool(client, "elm_nope", { file_path: types }), {
     text: "MCP error -32602: Tool elm_nope not found",

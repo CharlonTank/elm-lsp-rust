@@ -189,7 +189,7 @@ impl ElmLanguageServer {
             qid = qid.parent()?;
         }
         // Only the last part is the name; the parts before it name the module
-        let name = qid.named_child(qid.named_child_count().checked_sub(1)?)?;
+        let name = qid.named_child(u32::try_from(qid.named_child_count().checked_sub(1)?).ok()?)?;
         if point < name.start_position() || point > name.end_position() {
             return None;
         }

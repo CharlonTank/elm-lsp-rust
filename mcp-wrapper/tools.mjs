@@ -1279,7 +1279,7 @@ export function describeParameters(tool) {
     name,
     type: valueKind(schema),
     required: !schema.isOptional(),
-    description: schema.description,
+    description: schema.description ?? (schema instanceof z.ZodOptional ? schema.unwrap().description : undefined),
   }));
 }
 

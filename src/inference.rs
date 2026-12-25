@@ -991,10 +991,9 @@ impl<'a> InferenceScope<'a> {
                     self.bind_pattern(pattern, &expr_type);
                 }
                 // Infer branch expression
-                if let Some(expr) = child
-                    .child_by_field_name("expr")
-                    .or_else(|| child.named_child(child.named_child_count().saturating_sub(1)))
-                {
+                if let Some(expr) = child.child_by_field_name("expr").or_else(|| {
+                    child.named_child(u32::try_from(child.named_child_count().checked_sub(1)?).ok()?)
+                }) {
                     let ty = self.infer(expr);
                     if branch_type.is_none() {
                         branch_type = Some(ty);
@@ -1025,10 +1024,9 @@ impl<'a> InferenceScope<'a> {
         }
 
         // Infer the body (last expression)
-        if let Some(body) = node
-            .child_by_field_name("body")
-            .or_else(|| node.named_child(node.named_child_count().saturating_sub(1)))
-        {
+        if let Some(body) = node.child_by_field_name("body").or_else(|| {
+            node.named_child(u32::try_from(node.named_child_count().checked_sub(1)?).ok()?)
+        }) {
             self.infer(body)
         } else {
             Type::Unknown
@@ -1049,10 +1047,9 @@ impl<'a> InferenceScope<'a> {
         }
 
         // Infer body
-        let body_type = if let Some(body) = node
-            .child_by_field_name("expr")
-            .or_else(|| node.named_child(node.named_child_count().saturating_sub(1)))
-        {
+        let body_type = if let Some(body) = node.child_by_field_name("expr").or_else(|| {
+            node.named_child(u32::try_from(node.named_child_count().checked_sub(1)?).ok()?)
+        }) {
             self.infer(body)
         } else {
             Type::Unknown

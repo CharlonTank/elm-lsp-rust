@@ -297,8 +297,8 @@ mod tests {
 
     #[test]
     fn test_a_layout_that_the_grammar_does_not_know_is_an_unread_stretch() {
-        // The compiler accepts a case in parentheses that close on the line of its last branch
-        let source = "module Main exposing (..)\n\n\none n =\n    n\n        |> (\\p ->\n             case p of\n              1 -> 2\n              _ -> p)\n\n\ntwo =\n    2\n";
+        // The compiler accepts a case in brackets that close on the line of its last branch
+        let source = "module Main exposing (..)\n\n\none n =\n    List.sum\n        [ case n of\n           1 ->\n            2\n           _ -> n]\n\n\ntwo =\n    2\n";
         let unread = unread_lines(source);
         assert_eq!(
             unread.first().map(|(start, _)| *start),

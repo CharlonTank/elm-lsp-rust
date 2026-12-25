@@ -416,7 +416,12 @@ impl<'a> Binder<'a> {
         }
 
         // Also bind the function name
-        if let Some(last) = node.named_child(node.named_child_count().saturating_sub(1)) {
+        if let Some(last) = node
+            .named_child_count()
+            .checked_sub(1)
+            .and_then(|i| u32::try_from(i).ok())
+            .and_then(|i| node.named_child(i))
+        {
             let name = self.node_text(last).to_string();
             self.add_symbol(BoundSymbol {
                 name,
