@@ -25,7 +25,7 @@ mod move_function;
 mod resolve;
 mod symbol_table;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod types;
 mod variant_operations;
 

@@ -70,8 +70,8 @@ pub struct InfixDecl {
     pub right: bool,
 }
 
-/// All top-level declarations, variants, record aliases, and infix operators
-/// of one Elm file, extracted without running tree-sitter.
+/// The top-level declarations of one Elm file (`entries`: in text order, each span non-empty
+/// and ending before the next starts), variants, record aliases and operators, without tree-sitter.
 #[derive(Clone, Debug, Default)]
 pub struct ScannedDecls {
     pub entries: Vec<DeclEntry>,
@@ -1705,6 +1705,51 @@ unannotated x =
         assert!(stripped.contains("helper : Int -> Int"));
         assert!(!stripped.contains("x + 1\n    in"));
         assert!(stripped.contains("unannotated x =\n    x + 1"));
+    }
+
+    #[test]
+    fn scanned_declarations_follow_each_other_without_touching() {
+        // `declaration_holding` in `workspace::field_operations` finds the
+        // declaration that holds a byte by a binary search over these spans
+        let ends = [
+            (
+                "a string that closes at a line end",
+                "a =\n    \"x\"\nb =\n    1\n",
+            ),
+            (
+                "a backslash before a newline in a triple-quoted string",
+                "a =\n    \"\"\"x\\\n\"\"\"\nb =\n    1\n",
+            ),
+            ("CRLF", "a =\r\n    1\r\n\r\nb =\r\n    2\r\n"),
+            (
+                "comments at column 0 between declarations",
+                "a =\n    1\n-- note\n{- block -}\nb =\n    2\n",
+            ),
+            (
+                "a GLSL block",
+                "a =\n    [glsl|\nvoid main () {}\n|]\nb =\n    1\n",
+            ),
+        ];
+        let inline = ends.iter().map(|(place, text)| {
+            let text = format!("module M exposing (..)\n\n\n{text}");
+            let count = scan_elm_decls(&text).map(|d| d.entries.len());
+            assert_eq!(count, Some(2), "{place}");
+            (place.to_string(), text)
+        });
+        let mut scanned = 0usize;
+        for (place, text) in inline.chain(crate::workspace::test_support::fixture_sources()) {
+            let Some(decls) = scan_elm_decls(&text) else {
+                continue;
+            };
+            for e in &decls.entries {
+                assert!(e.span.start_byte < e.span.end_byte, "{place}");
+            }
+            for pair in decls.entries.windows(2) {
+                assert!(pair[0].span.end_byte < pair[1].span.start_byte, "{place}");
+            }
+            scanned += decls.entries.len();
+        }
+        assert!(scanned > 0);
     }
 
     #[test]
