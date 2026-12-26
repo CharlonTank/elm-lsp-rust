@@ -1,5 +1,6 @@
 import { spawn, execSync } from "child_process";
 import { readFileSync, writeFileSync, copyFileSync, existsSync, mkdirSync, rmSync, readdirSync, renameSync } from "fs";
+import { tmpdir } from "os";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
@@ -11,7 +12,7 @@ const __dirname = dirname(__filename);
 const PROJECT_ROOT = dirname(__dirname);
 const LSP_PATH = join(PROJECT_ROOT, "target/release/elm_lsp");
 const MEETDOWN = join(PROJECT_ROOT, "tests/meetdown");
-const BACKUP_DIR = "/tmp/meetdown_backup";
+const BACKUP_DIR = join(tmpdir(), "meetdown_backup");
 const MOVE_FUNCTION = tools.find((tool) => tool.name === "elm_move_function");
 
 class LSPClient {
