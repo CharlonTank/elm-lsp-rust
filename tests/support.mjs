@@ -24,12 +24,12 @@ export function tempDir(t) {
   return dir;
 }
 
-// A private copy of tests/fixture, so a test can edit files freely.
-export function copyFixture(t, name = "fixture") {
+// A private copy of tests/fixture, or of another project of tests/, so a test can edit files freely.
+export function copyFixture(t, name = "fixture", source = "fixture") {
   const dir = join(tempDir(t), name);
-  cpSync(join(REPO, "tests/fixture"), dir, {
+  cpSync(join(REPO, "tests", source), dir, {
     recursive: true,
-    filter: (source) => !source.endsWith("elm-stuff"),
+    filter: (path) => !path.endsWith("elm-stuff"),
     // The language server reads a file again while it is only moments old. A
     // project's files rarely are, and neither are these with their old dates.
     preserveTimestamps: true,
@@ -104,8 +104,25 @@ export async function connect(t, { args = [], cwd, env, server = SERVER } = {}) 
   return client;
 }
 
+const MCP_TOOLS = new Set(["elm_rename", "elm_move_function", "elm_add_variant", "elm_remove_variant", "elm_remove_field", "elm_query", "elm_edit", "elm"]);
+const READ_ONLY_LEGACY = new Set([
+  "elm_definition",
+  "elm_references",
+  "elm_symbols",
+  "elm_diagnostics",
+  "elm_code_actions",
+  "elm_notify_file_changed",
+  "elm_prepare_add_variant",
+  "elm_prepare_remove_variant",
+  "elm_prepare_remove_field",
+]);
+
 export async function callTool(client, name, args) {
-  const result = await client.callTool({ name, arguments: args });
+  const dispatcher = READ_ONLY_LEGACY.has(name) ? "elm_query" : "elm_edit";
+  const payload = MCP_TOOLS.has(name)
+    ? { name, arguments: args }
+    : { name: dispatcher, arguments: { action: name, ...(args !== undefined && { params: args }) } };
+  const result = await client.callTool(payload);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }
 

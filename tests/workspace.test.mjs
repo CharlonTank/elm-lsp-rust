@@ -24,7 +24,7 @@ test("the wrapper spells a file URI exactly as the language server does", async 
 
   // formatName is defined in Utils.elm and used in Main.elm. The server names
   // Main.elm from its own index and Utils.elm as the wrapper opened it.
-  const { changes } = await client.rename(toFileUri(utils), 6, 0, "shout");
+  const { changes } = await client.executeCommand("elm.renameFunction", [toFileUri(utils), 6, 0, "shout"]);
   assert.deepEqual(Object.keys(changes).sort(), [toFileUri(main), toFileUri(utils)].sort());
 });
 

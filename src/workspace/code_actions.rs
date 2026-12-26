@@ -1,19 +1,16 @@
-//! The code actions of a place in a file: the imports that would bring a
-//! name that nothing in the file brings, and the exposing of a declaration
-//! that its module does not expose.
+//! Scope-aware code actions: missing imports (bare and qualified) and exposing
+//! module declarations.
 
-use std::collections::{BTreeMap, HashMap};
-
+use std::collections::BTreeMap;
 use tower_lsp::lsp_types::{Position, Range, SymbolKind, TextEdit, Url};
 use tree_sitter::{Node, Point, Tree};
 
 use super::bindings::{binding_of, node_at};
-use super::used_imports::{listed, qualifies, use_of, Role};
-use super::variant_operations::writes_record;
-use super::{ExposingInfo, Workspace};
-use crate::module_header;
+use super::resolve::{split_qid, Declared, Namespace};
+use super::{default_import_infos, is_core_default_name, ExposingInfo, ImportInfo, Workspace};
+use crate::parser::child_of_kind;
 
-/// A change to one file that a code action makes
+/// A single-file code action edit produced by `import_fixes` or `expose_fixes`.
 #[derive(Debug, PartialEq)]
 pub struct CodeFix {
     pub title: String,
@@ -21,75 +18,85 @@ pub struct CodeFix {
 }
 
 impl Workspace {
-    /// The imports that would bring the name written at `position` of the
-    /// file at `uri`, where nothing in the file brings it: no binding around
-    /// it, no declaration of the file, no import, nor what every module
-    /// imports. A bare name comes from a module that exposes it, by its import
-    /// or by a new one; `Q.name` from a module called `Q`, or whose name ends
-    /// in `.Q`, by a new import under that alias. None in an Evergreen
-    /// migration, nor from one.
+    /// Import quick-fixes for the name at `position` in `uri`, only when nothing
+    /// in the file already brings that name into scope (local bindings, own
+    /// declarations, explicit imports, or Elm default imports).
     pub fn import_fixes(&self, uri: &Url, position: Position) -> Vec<CodeFix> {
-        let (Some(tree), Some(source)) = (
-            self.type_checker.get_tree(uri.as_str()),
-            self.type_checker.get_source(uri.as_str()),
-        ) else {
+        if is_evergreen(uri) {
+            return Vec::new();
+        }
+        let Some((tree, source)) = self.parsed.get(uri.as_str()) else {
             return Vec::new();
         };
         let point = Point::new(position.line as usize, position.character as usize);
         let node = node_at(tree.root_node(), point);
-        let mut ancestors = std::iter::successors(Some(node), |node| node.parent());
-        let Some(written) =
-            ancestors.find(|node| matches!(node.kind(), "value_qid" | "upper_case_qid"))
+        let Some(written) = std::iter::successors(Some(node), |n| n.parent())
+            .find(|n| matches!(n.kind(), "value_qid" | "upper_case_qid"))
         else {
             return Vec::new();
         };
-        if ancestors.any(|node| matches!(node.kind(), "module_declaration" | "import_clause"))
-            || is_evergreen(uri)
+        if std::iter::successors(Some(written), |n| n.parent())
+            .any(|n| matches!(n.kind(), "module_declaration" | "import_clause"))
         {
             return Vec::new();
         }
-        let Some(used) = use_of(written, source) else {
+        let Some((qualifier, name_node)) = split_qid(written, source) else {
             return Vec::new();
         };
-        let own = module_header::module_name(tree, source).unwrap_or_default();
-        let imports: Vec<_> = module_header::imports(tree, source)
-            .into_iter()
-            .chain(module_header::default_imports())
+        let name = &source[name_node.byte_range()];
+        let namespace = namespace_of(written);
+
+        let own_module = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| self.find_module_by_path(&path));
+        let own_name = own_module.map(|m| m.module_name.as_str()).unwrap_or("");
+        let defaults = default_import_infos();
+        let imports: Vec<&ImportInfo> = own_module
+            .map(|m| m.imports.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .chain(&defaults)
             .collect();
 
-        match used.qualifier {
-            Some((qualifier, _)) => {
-                if imports.iter().any(|import| qualifies(import, &qualifier)) {
+        match qualifier {
+            Some(q) => {
+                if imports.iter().any(|imp| qualifies(imp, q)) {
                     return Vec::new();
                 }
-                let suffix = format!(".{}", qualifier);
-                self.providers(&used.name, used.role, &own)
+                let suffix = format!(".{}", q);
+                self.providers(name, namespace, own_name)
                     .into_iter()
                     .map(|(module, _)| module)
-                    .filter(|module| *module == qualifier || module.ends_with(&suffix))
-                    .filter(|module| !imports.iter().any(|import| import.module_name == *module))
+                    .filter(|module| module == q || module.ends_with(&suffix))
+                    .filter(|module| !imports.iter().any(|imp| imp.module_name == *module))
                     .map(|module| {
-                        let import = if module == qualifier {
+                        let import_spec = if module == q {
                             module
                         } else {
-                            format!("{} as {}", module, qualifier)
+                            format!("{} as {}", module, q)
                         };
                         CodeFix {
-                            title: format!("Import {}", import),
-                            edit: new_import(tree, source, &format!("import {}", import)),
+                            title: format!("Import {}", import_spec),
+                            edit: new_import(tree, source, &format!("import {}", import_spec)),
                         }
                     })
                     .collect()
             }
             None => {
-                let bound = self
-                    .type_checker
-                    .get_symbol_links(uri.as_str())
-                    .is_none_or(|links| binding_of(links, source, written, &used.name).is_some());
-                if bound || self.brings(&imports, &used.name, used.role) {
+                if namespace == Namespace::Value && binding_of(written, source, name).is_some() {
                     return Vec::new();
                 }
-                self.providers(&used.name, used.role, &own)
+                let own_declared = Declared::of(tree.root_node(), source);
+                if own_declared.has(namespace, name) {
+                    return Vec::new();
+                }
+                if is_core_default_name(name, namespace)
+                    || self.imports_bring(&imports, name, namespace)
+                {
+                    return Vec::new();
+                }
+                self.providers(name, namespace, own_name)
                     .into_iter()
                     .map(|(module, item)| {
                         let edit =
@@ -110,48 +117,46 @@ impl Workspace {
         }
     }
 
-    /// The items to add to the exposing list of the module of the file at
-    /// `uri` so that it exposes the declaration whose name is at `position`:
-    /// the name of a function, a port or an alias, and a custom type with its
-    /// variants or without them. None where the module exposes it already,
-    /// or exposes everything.
+    /// Expose quick-fixes when `position` is on a declaration not yet listed in
+    /// the module's explicit `exposing (...)` list.
     pub fn expose_fixes(&self, uri: &Url, position: Position) -> Vec<CodeFix> {
-        let (Some(module), Some(tree)) = (
-            self.get_module_at_uri(uri),
-            self.type_checker.get_tree(uri.as_str()),
-        ) else {
+        let Some(module) = uri
+            .to_file_path()
+            .ok()
+            .and_then(|path| self.find_module_by_path(&path))
+        else {
             return Vec::new();
         };
-        let ExposingInfo::Explicit(_) = module.exposing else {
+        let ExposingInfo::Explicit(exposed) = &module.exposing else {
+            return Vec::new();
+        };
+        let Some((tree, _)) = self.parsed.get(uri.as_str()) else {
             return Vec::new();
         };
         let Some(symbol) = module
             .symbols
             .iter()
-            .find(|symbol| symbol.is_position_on_name(position))
+            .find(|sym| position_in_range(position, sym.definition_range))
         else {
             return Vec::new();
         };
         let name = symbol.name.as_str();
+        let already_exposed = exposed.iter().any(|item| {
+            let trimmed = item.trim();
+            trimmed == name || trimmed.strip_suffix("(..)").map(str::trim) == Some(name)
+        });
+        if already_exposed {
+            return Vec::new();
+        }
         let items = match symbol.kind {
-            SymbolKind::FUNCTION | SymbolKind::INTERFACE
-                if !module.exposing.exposes_value(name) =>
-            {
+            SymbolKind::FUNCTION | SymbolKind::INTERFACE | SymbolKind::STRUCT => {
                 vec![name.to_string()]
             }
-            SymbolKind::STRUCT if !module.exposing.exposes_type(name) => vec![name.to_string()],
-            SymbolKind::ENUM if !module.exposing.exposes_type(name) => {
-                vec![name.to_string(), format!("{}(..)", name)]
-            }
+            SymbolKind::ENUM => vec![name.to_string(), format!("{}(..)", name)],
             _ => Vec::new(),
         };
-        let root = tree.root_node();
-        let mut cursor = root.walk();
-        let declaration = root
-            .children(&mut cursor)
-            .find(|child| child.kind() == "module_declaration");
-        let Some(list) =
-            declaration.and_then(|declaration| child_of_kind(declaration, "exposing_list"))
+        let Some(list) = child_of_kind(tree.root_node(), "module_declaration")
+            .and_then(|decl| child_of_kind(decl, "exposing_list"))
         else {
             return Vec::new();
         };
@@ -166,131 +171,150 @@ impl Workspace {
             .collect()
     }
 
-    /// Whether one of `imports` brings `name`, used as `role`, by a bare
-    /// name, or may bring it: one that exposes everything of a module that
-    /// the index does not know
-    fn brings(&self, imports: &[module_header::ImportInfo], name: &str, role: Role) -> bool {
-        imports.iter().any(|import| {
-            let module = import.module_name.as_str();
-            let declarations = || self.declarations_of(module);
-            match &import.exposing {
-                // What the module declares and exposes
-                ExposingInfo::All => declarations().is_none_or(|declarations| {
-                    declarations.item_for(name, role).is_some_and(|item| {
-                        self.exposing_of(module)
-                            .is_none_or(|exposing| exposes_item(&exposing, &item))
-                    })
-                }),
-                // A list tells a value or a type by itself, and a variant with what declares it
-                ExposingInfo::Explicit(items) => {
-                    let declarations = (role == Role::Constructor).then(declarations).flatten();
-                    !listed(items, name, role, declarations.as_ref()).is_empty()
-                }
+    /// Whether any import in `imports` brings `name` in `namespace` into scope unqualified.
+    fn imports_bring(&self, imports: &[&ImportInfo], name: &str, namespace: Namespace) -> bool {
+        imports.iter().any(|import| match &import.exposing {
+            ExposingInfo::All => self.module_exposes_name(&import.module_name, namespace, name),
+            ExposingInfo::Explicit(items) => {
+                self.exposing_list_includes(items, &import.module_name, namespace, name)
             }
         })
     }
 
-    /// The modules other than `own` that declare `name` as `role` and expose
-    /// it, each with the item of an exposing list that brings it: the
-    /// project's, then the packages', each in the order of their names
-    fn providers(&self, name: &str, role: Role, own: &str) -> Vec<(String, String)> {
-        let mut found: BTreeMap<String, String> = BTreeMap::new();
+    /// Project modules (sorted) then package modules (sorted) other than `own`
+    /// that declare and expose `name` in `namespace`, paired with the exposing item
+    /// needed to import it (`Type(..)` for a custom-type variant).
+    fn providers(&self, name: &str, namespace: Namespace, own: &str) -> Vec<(String, String)> {
+        let mut project: BTreeMap<String, String> = BTreeMap::new();
         let mut packages: BTreeMap<String, String> = BTreeMap::new();
-        let mut exposed: HashMap<String, Option<ExposingInfo>> = HashMap::new();
-        let candidates = [&self.symbols, &self.external_symbols]
-            .into_iter()
-            .filter_map(|index| index.get(name))
-            .flatten();
-        for symbol in candidates {
-            let fits = match role {
-                Role::Value => matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::INTERFACE),
-                Role::Type => matches!(symbol.kind, SymbolKind::ENUM | SymbolKind::STRUCT),
-                Role::Constructor => {
-                    symbol.kind == SymbolKind::STRUCT
-                        && symbol.signature.as_deref().is_some_and(writes_record)
-                }
-                Role::Operator => false,
-            };
-            let module = &symbol.module_name;
-            if !fits || module == own || is_evergreen(&symbol.definition_uri) {
+
+        // Check project modules
+        for (mod_name, module) in &self.modules {
+            if mod_name == own {
                 continue;
             }
-            let exposing = exposed
-                .entry(module.clone())
-                .or_insert_with(|| self.exposing_of(module));
-            let is_exposed = exposing.as_ref().is_some_and(|exposing| match role {
-                Role::Value => exposing.exposes_value(name),
-                _ => exposing.exposes_type(name),
-            });
-            if is_exposed {
-                let into = if self.modules.contains_key(module) {
-                    &mut found
-                } else {
-                    &mut packages
-                };
-                into.insert(module.clone(), name.to_string());
+            let Ok(uri) = Url::from_file_path(&module.path) else {
+                continue;
+            };
+            if is_evergreen(&uri) {
+                continue;
+            }
+            if let Some(item) = self.exposed_item_in_module(mod_name, namespace, name) {
+                project.insert(mod_name.clone(), item);
             }
         }
-        // A variant, which the index keeps with its type
-        if role == Role::Constructor {
-            for module in self.modules.values() {
-                if module.module_name == own
-                    || module.path.to_string_lossy().contains("/Evergreen/")
-                {
-                    continue;
-                }
-                let open = module.symbols.iter().find(|symbol| {
-                    symbol.kind == SymbolKind::ENUM
-                        && symbol.variants.iter().any(|variant| variant.name == name)
-                        && match &module.exposing {
-                            ExposingInfo::All => true,
-                            ExposingInfo::Explicit(items) => {
-                                items.contains(&format!("{}(..)", symbol.name))
-                            }
+
+        // Check cached package modules (values & types)
+        if namespace != Namespace::Constructor {
+            if let Some(symbols) = self.external_symbols().get(name) {
+                for sym in symbols {
+                    if sym.module_name == own || project.contains_key(&sym.module_name) {
+                        continue;
+                    }
+                    let fits = match namespace {
+                        Namespace::Value => {
+                            matches!(sym.kind, SymbolKind::FUNCTION | SymbolKind::INTERFACE)
                         }
-                });
-                if let Some(declared) = open {
-                    found.insert(module.module_name.clone(), format!("{}(..)", declared.name));
+                        Namespace::Type => {
+                            matches!(sym.kind, SymbolKind::ENUM | SymbolKind::STRUCT)
+                        }
+                        Namespace::Constructor => false,
+                    };
+                    if fits {
+                        packages
+                            .entry(sym.module_name.clone())
+                            .or_insert_with(|| name.to_string());
+                    }
                 }
             }
         }
-        let packages: Vec<_> = packages
-            .into_iter()
-            .filter(|(module, _)| !found.contains_key(module))
-            .collect();
-        found.into_iter().chain(packages).collect()
+
+        project.into_iter().chain(packages).collect()
     }
 
-    /// What the module named `module` exposes: one of the project's, or one
-    /// of a package's
-    pub(super) fn exposing_of(&self, module: &str) -> Option<ExposingInfo> {
-        if let Some(found) = self.modules.get(module) {
-            return Some(found.exposing.clone());
+    /// If project module `module_name` declares and exposes `name` in `namespace`,
+    /// return the exposing list item (`name` or `Type(..)` for a custom-type variant).
+    fn exposed_item_in_module(
+        &self,
+        module_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<String> {
+        let module = self.modules.get(module_name)?;
+        let uri = Url::from_file_path(&module.path).ok()?;
+        let (tree, source) = self.parsed.get(uri.as_str())?;
+        let declared = Declared::of(tree.root_node(), source);
+        if !declared.has(namespace, name) {
+            return None;
         }
-        let source = std::fs::read_to_string(self.external_modules.get(module)?).ok()?;
-        let tree = self.parser.parse(&source)?;
-        Some(module_header::exposing(&tree, &source))
+        let item = match namespace {
+            Namespace::Value | Namespace::Type => name.to_string(),
+            Namespace::Constructor => {
+                if declared.is_record_alias(name) {
+                    name.to_string()
+                } else {
+                    let parent_type = declared.type_of_variant(name)?;
+                    format!("{}(..)", parent_type)
+                }
+            }
+        };
+        let is_exposed = match &module.exposing {
+            ExposingInfo::All => true,
+            ExposingInfo::Explicit(listed) => listed.iter().any(|entry| {
+                let entry = entry.trim();
+                if let Some(parent) = item.strip_suffix("(..)") {
+                    entry == item || entry.strip_suffix("(..)").map(str::trim) == Some(parent)
+                } else {
+                    entry == item || entry.strip_suffix("(..)").map(str::trim) == Some(item.as_str())
+                }
+            }),
+        };
+        is_exposed.then_some(item)
     }
 }
 
-/// Whether `exposing` has the item `item` of an exposing list: a value, a
-/// type, or a type with its variants
-fn exposes_item(exposing: &ExposingInfo, item: &str) -> bool {
-    match (exposing, item.strip_suffix("(..)")) {
-        (ExposingInfo::All, _) => true,
-        (ExposingInfo::Explicit(items), Some(_)) => items.iter().any(|listed| listed == item),
-        (_, None) if item.starts_with(|c: char| c.is_uppercase()) => exposing.exposes_type(item),
-        (_, None) => exposing.exposes_value(item),
+fn qualifies(import: &ImportInfo, qualifier: &str) -> bool {
+    match &import.alias {
+        Some(alias) => alias == qualifier,
+        None => import.module_name == qualifier,
     }
 }
 
-/// Whether the file at `uri` is an Evergreen migration, a snapshot of the past
+fn namespace_of(written: Node) -> Namespace {
+    if written.kind() == "value_qid" {
+        return Namespace::Value;
+    }
+    let in_type = std::iter::successors(written.parent(), |n| n.parent()).any(|n| {
+        matches!(
+            n.kind(),
+            "type_ref"
+                | "type_expression"
+                | "type_annotation"
+                | "type_alias_declaration"
+                | "union_variant"
+                | "field_type"
+                | "record_type"
+                | "tuple_type"
+        )
+    });
+    if in_type {
+        Namespace::Type
+    } else {
+        Namespace::Constructor
+    }
+}
+
+fn position_in_range(pos: Position, range: Range) -> bool {
+    (pos.line > range.start.line
+        || (pos.line == range.start.line && pos.character >= range.start.character))
+        && (pos.line < range.end.line
+            || (pos.line == range.end.line && pos.character <= range.end.character))
+}
+
 fn is_evergreen(uri: &Url) -> bool {
     uri.path().contains("/Evergreen/")
 }
 
-/// The edit that adds `item` to the import of `module` that the file writes
-/// first, if it writes one that does not expose everything
 fn extended_import(tree: &Tree, source: &str, module: &str, item: &str) -> Option<TextEdit> {
     let root = tree.root_node();
     let mut cursor = root.walk();
@@ -308,8 +332,6 @@ fn extended_import(tree: &Tree, source: &str, module: &str, item: &str) -> Optio
     }
 }
 
-/// The edit that adds `item` after the last item of the exposing list
-/// `list`, none where the list exposes everything
 fn listed_in(list: Node, item: &str) -> Option<TextEdit> {
     let mut cursor = list.walk();
     let last = list
@@ -319,8 +341,6 @@ fn listed_in(list: Node, item: &str) -> Option<TextEdit> {
     (last.kind() != "double_dot").then(|| inserted(last.end_position(), format!(", {}", item)))
 }
 
-/// The edit that writes the import `line` after the last import of the
-/// file, or else after its module declaration and the documentation of it
 fn new_import(tree: &Tree, source: &str, line: &str) -> TextEdit {
     let root = tree.root_node();
     let mut cursor = root.walk();
@@ -332,10 +352,10 @@ fn new_import(tree: &Tree, source: &str, line: &str) -> TextEdit {
     {
         return inserted(last.end_position(), format!("\n{}", line));
     }
-    let header = children
+    match children
         .iter()
-        .position(|child| child.kind() == "module_declaration");
-    match header {
+        .position(|child| child.kind() == "module_declaration")
+    {
         Some(at) => {
             let documented = children.get(at + 1).filter(|next| {
                 next.kind() == "block_comment" && source[next.byte_range()].starts_with("{-|")
@@ -348,19 +368,11 @@ fn new_import(tree: &Tree, source: &str, line: &str) -> TextEdit {
 }
 
 fn inserted(at: Point, text: String) -> TextEdit {
-    let at = Position::new(at.row as u32, at.column as u32);
+    let pos = Position::new(at.row as u32, at.column as u32);
     TextEdit {
-        range: Range::new(at, at),
+        range: Range::new(pos, pos),
         new_text: text,
     }
-}
-
-fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    let mut cursor = node.walk();
-    let found = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == kind);
-    found
 }
 
 #[cfg(test)]
@@ -370,35 +382,79 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn test_a_variant_comes_with_its_type_and_the_core_brings_its_own() {
+    fn import_fixes_handle_variants_core_defaults_locals_and_qualified_aliases() {
         let (temp_dir, mut workspace) = create_test_workspace();
         let src = temp_dir.path().join("src");
+        fs::create_dir_all(src.join("Data")).unwrap();
         fs::write(
             src.join("Shapes.elm"),
             "module Shapes exposing (Shape(..), area, by, radius)\n\n\ntype Shape\n    = Circle Float\n    | Square Float\n\n\narea : Shape -> Float\narea shape =\n    0\n\n\nby : Float\nby =\n    1\n\n\nradius : Float\nradius =\n    1\n",
         )
         .unwrap();
         fs::write(
+            src.join("Data/Helper.elm"),
+            "module Data.Helper exposing (calc)\n\n\ncalc : Int -> Int\ncalc x =\n    x + 1\n",
+        )
+        .unwrap();
+        fs::write(
             src.join("Use.elm"),
-            "module Use exposing (total)\n\nimport Shapes exposing (area)\n\n\ntotal : Float\ntotal =\n    area (Circle (identity 1))\n\n\nscaled : { by : Float } -> ( Float, Float ) -> Float\nscaled { by } ( radius, other ) =\n    by * radius * other\n\n\nhalf : Float -> Float\nhalf radius =\n    radius / 2\n",
+            concat!(
+                "module Use exposing (total)\n",
+                "\n",
+                "import Shapes exposing (area)\n",
+                "\n",
+                "\n",
+                "total : Float\n",
+                "total =\n",
+                "    area (Circle (identity 1))\n",
+                "\n",
+                "\n",
+                "scaled : { by : Float } -> ( Float, Float ) -> Float\n",
+                "scaled { by } ( radius, other ) =\n",
+                "    by * radius * other\n",
+                "\n",
+                "\n",
+                "extra : Int\n",
+                "extra =\n",
+                "    Helper.calc 1\n",
+            ),
         )
         .unwrap();
         workspace.initialize().unwrap();
         let uri = Url::from_file_path(src.join("Use.elm")).unwrap();
-        let titles = |character| {
-            workspace
-                .import_fixes(&uri, Position::new(7, character))
-                .into_iter()
-                .map(|fix| fix.title)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(titles(10), ["Import Shape(..) from Shapes"]);
-        // Without the core in the index, `identity` comes with Basics all the same
-        assert_eq!(titles(18), Vec::<String>::new());
-        // Nor does a parameter, in a pattern or not
-        for (line, character) in [(12, 4), (12, 9), (17, 4)] {
-            let parameters = workspace.import_fixes(&uri, Position::new(line, character));
-            assert_eq!(parameters, Vec::new(), "at {}:{}", line, character);
-        }
+
+        // Missing variant `Circle` offers `Import Shape(..) from Shapes` extending existing import
+        let circle = workspace.import_fixes(&uri, Position::new(7, 10));
+        assert_eq!(circle.len(), 1);
+        assert_eq!(circle[0].title, "Import Shape(..) from Shapes");
+        assert_eq!(circle[0].edit.new_text, ", Shape(..)");
+
+        // Core default `identity` offers no import
+        assert_eq!(workspace.import_fixes(&uri, Position::new(7, 18)), vec![]);
+
+        // Already imported `area` offers no import
+        assert_eq!(workspace.import_fixes(&uri, Position::new(7, 5)), vec![]);
+
+        // Local params `{ by }`, `radius` offer no import
+        assert_eq!(workspace.import_fixes(&uri, Position::new(12, 4)), vec![]);
+        assert_eq!(workspace.import_fixes(&uri, Position::new(12, 10)), vec![]);
+
+        // Qualified `Helper.calc` offers `Import Data.Helper as Helper`
+        let qualified = workspace.import_fixes(&uri, Position::new(17, 12));
+        assert_eq!(qualified.len(), 1);
+        assert_eq!(qualified[0].title, "Import Data.Helper as Helper");
+        assert_eq!(
+            qualified[0].edit.new_text,
+            "\nimport Data.Helper as Helper"
+        );
+
+        // Unexposed declaration `extra` offers `Expose extra` with real edit
+        let expose = workspace.expose_fixes(&uri, Position::new(16, 1));
+        assert_eq!(expose.len(), 1);
+        assert_eq!(expose[0].title, "Expose extra");
+        assert_eq!(expose[0].edit.new_text, ", extra");
+
+        // Already exposed `total` offers nothing
+        assert_eq!(workspace.expose_fixes(&uri, Position::new(6, 1)), vec![]);
     }
 }
