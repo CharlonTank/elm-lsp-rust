@@ -218,9 +218,14 @@ export function readForEdit(filePath) {
 
 // Write the files of a refactoring, given as [path, content] pairs. One that
 // stops after its first file leaves a project that does not compile, so a file
-// without write permission is found before anything has changed.
+// without write permission is found before anything has changed. Lamdera keeps
+// the types of the deployed versions under src/Evergreen and compares them with
+// what is deployed, so they stay as they are.
 export function writeEdited(files) {
   for (const [filePath] of files) {
+    if (filePath.split(sep).includes("Evergreen")) {
+      throw new ToolError(`The change reaches ${filePath}, which belongs to a deployed version, so no file was changed.`);
+    }
     try {
       accessSync(filePath, constants.W_OK);
     } catch (error) {

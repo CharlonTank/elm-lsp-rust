@@ -12,10 +12,11 @@ import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } fr
 import { randomUUID } from "crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { createServer as createHttpServer } from "http";
-import { join, resolve } from "path";
+import { delimiter, join, resolve } from "path";
 import { z } from "zod";
 import { needMemoryToBuild } from "./builds.mjs";
 import { ToolError } from "./errors.mjs";
+import { refuseMigrationsIn } from "./kept-types.mjs";
 import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
 import { Sessions } from "./sessions.mjs";
 import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
@@ -34,12 +35,15 @@ Serves the Elm tools over MCP.
                        when they are there. Only for projects you trust: it lets a
                        repository choose the program that diagnostics and formatting run
   --build-memory <GB>  Start the compiler only while the machine has this much memory available
+  --no-migrations <paths>
+                       Refuse the refactorings that affect values which Lamdera keeps or sends,
+                       in the projects whose path starts with one of these, split by "${delimiter}"
   --elm-projects-only  Exit at once unless the working directory holds an Elm project
   --help               Show this text`;
 
 const FLAGS = ["--stdio", "--http", "--read-only", "--project-tools", "--elm-projects-only", "--help", "-h"];
 const HTTP_OPTIONS = ["--host", "--port"];
-const OPTIONS_WITH_VALUE = [...HTTP_OPTIONS, "--build-memory"];
+const OPTIONS_WITH_VALUE = [...HTTP_OPTIONS, "--build-memory", "--no-migrations"];
 
 const QUERY_SCHEMA = {
   type: "object",
@@ -319,7 +323,8 @@ function parseArguments(argv, env) {
   if (!(buildMemory >= 0 && buildMemory < Infinity)) {
     throw new UsageError(`Invalid number of gigabytes: ${values["--build-memory"]}`);
   }
-  return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port), buildMemory };
+  const noMigrations = (values["--no-migrations"] ?? "").split(delimiter).filter(Boolean);
+  return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port), buildMemory, noMigrations };
 }
 
 // Parameter aliases from concise MCP names to the canonical field names in tools.mjs.
@@ -695,7 +700,7 @@ const ANSWER_GRACE_MS = 60_000;
 const callsOver = () => Promise.race([callsDone(), new Promise((r) => setTimeout(r, ANSWER_GRACE_MS))]);
 
 async function main() {
-  const { flags, http, host, port, buildMemory } = parseArguments(process.argv.slice(2), process.env);
+  const { flags, http, host, port, buildMemory, noMigrations } = parseArguments(process.argv.slice(2), process.env);
   if (flags.has("--help") || flags.has("-h")) {
     console.log(USAGE);
     return;
@@ -723,6 +728,7 @@ async function main() {
   if (flags.has("--project-tools")) {
     allowProjectTools();
   }
+  refuseMigrationsIn(noMigrations);
   needMemoryToBuild(buildMemory);
   let leaving = false;
   for (const signal of ["SIGTERM", "SIGINT"]) {

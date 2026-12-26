@@ -21,7 +21,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "fs";
-import { basename, dirname, join } from "path";
+import { basename, delimiter, dirname, join } from "path";
 import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -36,6 +36,7 @@ import {
   installLanguageServerStandIn,
   installLocalTool,
   installTool,
+  REPO,
   runNode,
   SERVER,
   tempDir,
@@ -955,6 +956,100 @@ test("requests that arrived before the input closed are answered", async (t) => 
   // The refactoring wrote every file before the server left
   assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
   assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /shout model\.user\.name/);
+});
+
+test("no refactoring writes in the Evergreen snapshots of a Lamdera project", async (t) => {
+  const project = copyFixture(t);
+  const snapshots = join(project, "src/Evergreen/V1");
+  mkdirSync(snapshots, { recursive: true });
+  const file = join(snapshots, "Types.elm");
+  const text = "module Evergreen.V1.Types exposing (..)\n\n\ntype ToBackend\n    = Draw\n    | Erase\n\n\ntype alias Pen =\n    { width : Int, colour : Int }\n\n\nthick : Int\nthick =\n    3\n";
+  writeFileSync(file, text);
+  const client = await connect(t, { cwd: project });
+
+  for (const [name, args] of [
+    ["elm_add_variant", { file, type: "ToBackend", variant: "Fill" }],
+    ["elm_remove_variant", { file, type: "ToBackend", name: "Erase" }],
+    ["elm_remove_field", { file, type: "Pen", name: "colour" }],
+    ["elm_rename", { file, type: "ToBackend", name: "Draw", new_name: "Paint" }],
+    ["elm_rename", { file, name: "thick", new_name: "bold" }],
+    ["elm_move_function", { file, name: "thick", target: join(project, "src/Utils.elm") }],
+    ["elm_edit", { action: "rename_file", params: { file, target: "Kinds.elm" } }],
+  ]) {
+    const answer = await client.callTool({ name, arguments: args });
+    assert.equal(answer.isError, true, `${name}: ${answer.content[0].text}`);
+    assert.equal(readFileSync(file, "utf-8"), text, name);
+  }
+});
+
+const BACKEND_WITH_SHAPES = "module Types exposing (..)\n\nimport Shape\n\n\ntype alias BackendModel =\n    { shapes : List Shape.Shape }\n";
+const SHAPES = "module Shape exposing (..)\n\n\ntype Shape\n    = Circle\n    | Square\n\n\ntype Tool\n    = Pen\n    | Brush\n";
+
+// A Lamdera project whose BackendModel holds the shapes of SHAPES, and the path of these
+function lamderaProject(t) {
+  const project = tempDir(t);
+  const elmJson = JSON.parse(readFileSync(join(REPO, "tests/fixture/elm.json"), "utf-8"));
+  elmJson.dependencies.direct["lamdera/core"] = "1.0.0";
+  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  mkdirSync(join(project, "src"));
+  writeFileSync(join(project, "src/Types.elm"), BACKEND_WITH_SHAPES);
+  const shapes = join(project, "src/Shape.elm");
+  writeFileSync(shapes, SHAPES);
+  return { project, shapes };
+}
+
+test("a rename that gives a stored variant another place in the order of the names comes with a warning", async (t) => {
+  const { project, shapes } = lamderaProject(t);
+  const client = await connect(t, { cwd: project });
+  const rename = async (type, name, new_name) => {
+    const answer = await client.callTool({ name: "elm_rename", arguments: { file: shapes, type, name, new_name } });
+    assert.equal(answer.isError ?? false, false, answer.content[0].text);
+    return answer.content[0].text;
+  };
+
+  assert.match(
+    await rename("Shape", "Circle", "Triangle"),
+    /WARNING, stored data: in Shape\.Shape \(from BackendModel\), Circle was number 1 in the order of the names and Triangle is number 2\. .*lamdera check can miss/
+  );
+  // One that keeps its place, and a type that Lamdera does not keep
+  assert.doesNotMatch(await rename("Shape", "Triangle", "Tile"), /WARNING/);
+  assert.doesNotMatch(await rename("Tool", "Pen", "Airbrush"), /WARNING/);
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES.replace("Circle", "Tile").replace("Pen", "Airbrush"));
+});
+
+test("with --no-migrations a change that affects stored values is refused, and any other is made", async (t) => {
+  const { project, shapes } = lamderaProject(t);
+  const careful = await connect(t, { cwd: project, args: ["--no-migrations", `/nowhere${delimiter}${project}`] });
+  const call = async (name, args) => {
+    const { isError = false, content } = await careful.callTool({ name, arguments: { file: shapes, ...args } });
+    return { isError, text: content[0].text };
+  };
+
+  for (const [name, args, reason] of [
+    ["elm_rename", { type: "Shape", name: "Circle", new_name: "Triangle" }, /Circle was number 1 .* A name that keeps the place is safe\. Once this is decided, make the change with node .*cli\.mjs$/],
+    ["elm_add_variant", { type: "Shape", variant: "Line" }, /: Shape\.Shape \(from BackendModel\) needs a migration\. Once this is decided/],
+    ["elm_remove_variant", { type: "Shape", name: "Square" }, /: Shape\.Shape \(from BackendModel\) needs a migration\. Once this is decided/],
+  ]) {
+    const refused = await call(name, args);
+    assert.equal(refused.isError, true, name);
+    assert.match(refused.text, /^No file was changed\. Lamdera keeps or sends the values of what this changes/);
+    assert.match(refused.text, reason);
+  }
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES);
+
+  for (const args of [
+    { type: "Shape", name: "Circle", new_name: "Disc" },
+    { type: "Tool", name: "Pen", new_name: "Airbrush" },
+  ]) {
+    const made = await call("elm_rename", args);
+    assert.equal(made.isError, false, made.text);
+  }
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES.replace("Circle", "Disc").replace("Pen", "Airbrush"));
+
+  // In any other project the server makes such a change
+  const client = await connect(t, { cwd: project, args: ["--no-migrations", "/nowhere"] });
+  const added = await client.callTool({ name: "elm_add_variant", arguments: { file: shapes, type: "Shape", variant: "Line" } });
+  assert.equal(added.isError ?? false, false, added.content[0].text);
 });
 
 test("with --build-memory the compiler starts only while that much memory is available", async (t) => {

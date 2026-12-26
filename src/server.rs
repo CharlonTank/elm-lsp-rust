@@ -71,6 +71,7 @@ const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 const CMD_LOCATE: &str = "elm.locate";
 const CMD_LEFTOVERS: &str = "elm.leftovers";
 const CMD_FILES_CHANGED: &str = "elm.filesChanged";
+const CMD_KEPT_TYPES_CHANGED: &str = "elm.keptTypesChanged";
 
 /// A file whose new text the client sends with `elm.filesChanged`
 #[derive(serde::Deserialize)]
@@ -1297,6 +1298,14 @@ impl LanguageServer for ElmLanguageServer {
                 let count = files.len();
                 self.take_in_files(files.into_iter().map(IngestItem::Memory).collect());
                 Ok(Some(json!({ "changed": count })))
+            }
+            CMD_KEPT_TYPES_CHANGED => {
+                // Expected arguments: [changes], the edits of a refactoring by file, before they are made
+                let changes: HashMap<Url, Vec<TextEdit>> = argument(&params, 0)?;
+                match self.with_workspace(|workspace| workspace.kept_types_changed(&changes)) {
+                    Ok(kept) => Ok(Some(json!({ "kept": kept }))),
+                    Err(e) => Ok(Some(json!({ "error": e.to_string() }))),
+                }
             }
             CMD_LEFTOVERS => {
                 // Expected arguments: [name]
