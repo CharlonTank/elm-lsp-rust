@@ -55,4 +55,5 @@ Append these to the server's arguments in the config entry.
 
 - `--read-only` offers only the read-only `elm_query` tool (`readOnlyHint: true`). Use it when the harness approves every tool call without asking.
 - `--project-tools` takes the Elm compiler and `elm-format` from the project's `node_modules/.bin` when they are there, so the project gets the versions it pins. It lets a repository choose the program that `elm_diagnostics` and `elm_format` run. Add it only when the user trusts the projects the server will see, and ask first.
+- `--build-memory <GB>` makes `diagnostics` refuse to start the compiler while the machine has less memory available than that. Compiles run one at a time in a server whichever projects they are for, so this fits a server that several agents share.
 - `--elm-projects-only` makes the server exit at once unless its working directory, or a direct child of it, holds an `elm.json`. Use it for a user-level registration when the Elm tools should stay out of other projects. In those projects the harness lists the server as not connected.

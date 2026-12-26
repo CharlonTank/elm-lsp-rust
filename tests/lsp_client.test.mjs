@@ -14,6 +14,11 @@ import { copyFixture, tempDir } from "./support.mjs";
 
 const uriOf = (...segments) => toFileUri(join(...segments));
 
+// A call can wait for others before it sends its request
+async function requestSent(client) {
+  while (client.pendingRequests.size === 0) await new Promise(setImmediate);
+}
+
 async function symbolNames(client, file) {
   const uri = uriOf(file);
   await client.openDocument(uri, readFileSync(file, "utf-8"));
@@ -106,6 +111,7 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
   // A server that answers nothing, as one does while the compiler runs
   client.process.kill("SIGSTOP");
   const answer = client.getDiagnostics(main);
+  await requestSent(client);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(answer, {
     message:
@@ -116,7 +122,7 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
 
   // The same call again, as a tool makes it, waits behind the compiler
   const again = ensureClient(project);
-  while (client.pendingRequests.size === 0) await new Promise(setImmediate);
+  await requestSent(client);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(again, {
     message:
@@ -138,6 +144,59 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
   client.process.kill("SIGKILL");
 });
 
+test("a compile waits for the one of another project, also after that one's call was answered", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [slow, quick] = [copyFixture(t, "slow"), copyFixture(t, "quick")];
+  const [slowClient, quickClient] = [await ensureClient(slow), await ensureClient(quick)];
+  let answered = false;
+
+  slowClient.process.kill("SIGSTOP");
+  const late = slowClient.getDiagnostics(uriOf(slow, "src/Main.elm"));
+  const next = quickClient.getDiagnostics(uriOf(quick, "src/Main.elm")).then((report) => {
+    answered = true;
+    return report;
+  });
+  await requestSent(slowClient);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, /did not finish within 30 seconds/);
+  // Any other request of the second project is answered meanwhile
+  assert.ok((await symbolNames(quickClient, join(quick, "src/Main.elm"))).includes("main"));
+  assert.equal(quickClient.pendingRequests.size, 0);
+  assert.equal(answered, false);
+
+  slowClient.process.kill("SIGCONT");
+  assert.ok(Array.isArray((await next).diagnostics));
+});
+
+test("a compiler that dies with its server, or never ends, does not keep the next compile waiting", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const projects = ["killed", "hanging", "next"].map((name) => copyFixture(t, name));
+  const [killed, hanging, next] = await Promise.all(projects.map((project) => ensureClient(project)));
+  const compile = (client, index) => client.getDiagnostics(uriOf(projects[index], "src/Main.elm"));
+
+  killed.process.kill("SIGSTOP");
+  const lost = compile(killed, 0);
+  await requestSent(killed);
+  killed.process.kill("SIGKILL");
+  await assert.rejects(lost, /LSP process exited/);
+
+  hanging.process.kill("SIGSTOP");
+  const late = compile(hanging, 1);
+  await requestSent(hanging);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, /did not finish within 30 seconds/);
+  const answer = compile(next, 2);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5 * 60_000);
+  assert.ok(Array.isArray((await answer).diagnostics));
+  // Gone before the next test, whose mocked timers its end would disturb
+  const gone = once(hanging.process, "close");
+  hanging.process.kill("SIGKILL");
+  await gone;
+});
+
 test("on the command line a compile that outlasts the wait says that the compiler goes on after the command", async (t) => {
   t.after(stopClients);
   serveOneCall();
@@ -148,6 +207,7 @@ test("on the command line a compile that outlasts the wait says that the compile
 
   client.process.kill("SIGSTOP");
   const answer = client.getDiagnostics(uriOf(project, "src/Main.elm"));
+  await requestSent(client);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(answer, {
     message:

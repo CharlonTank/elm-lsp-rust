@@ -155,8 +155,9 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
 /// no test module. elm-test compiles the modules in tests with the source
 /// directories of elm.json and its test-dependencies, and elm make knows
 /// neither, so it cannot find what a test module imports. The build of a
-/// test module runs in a project of its own outside the user's, whose
-/// elm.json adds those two the way elm-test does.
+/// test module runs in a project of its own under elm-stuff, where elm-test
+/// has its own too, whose elm.json adds those two the way elm-test does. Its
+/// paths are relative, so every copy of a repository has the same elm.json.
 fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoVerdict> {
     let tests = root.join(TEST_DIRECTORY);
     let file = Path::new(file_path);
@@ -198,11 +199,13 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
         )));
     }
 
-    let mut directories: Vec<serde_json::Value> = listed
+    // An absolute path stays what it is when it is joined
+    let directories: Vec<String> = listed
         .iter()
-        .map(|dir| serde_json::Value::from(root.join(dir).to_string_lossy().to_string()))
+        .map(String::as_str)
+        .chain([TEST_DIRECTORY])
+        .map(|dir| Path::new("../..").join(dir).to_string_lossy().to_string())
         .collect();
-    directories.push(tests.to_string_lossy().to_string().into());
     elm_json["source-directories"] = directories.into();
     let test_dependencies = elm_json
         .get("test-dependencies")
@@ -235,16 +238,8 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
     }
     elm_json["test-dependencies"] = serde_json::json!({ "direct": {}, "indirect": {} });
 
-    // One directory for each project, so the compiler's cache in it is kept between builds
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(
-        &root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
-        &mut hasher,
-    );
-    let directory = std::env::temp_dir().join(format!(
-        "elm-lsp-test-modules-{:016x}",
-        std::hash::Hasher::finish(&hasher)
-    ));
+    // The compiler keeps its cache here between builds
+    let directory = root.join("elm-stuff").join("elm-lsp-tests");
     let generated =
         serde_json::to_string_pretty(&elm_json).map_err(|e| unreadable(e.to_string()))?;
     let cannot_write = |e: std::io::Error| {

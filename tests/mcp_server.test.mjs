@@ -911,6 +911,7 @@ test("an option the server does not know stops it with the usage text", async ()
     [["--http", "--port"], /^--port needs a value/],
     [["--http", "--port", "seventy"], /^Invalid port: seventy/],
     [["--http", "--port", "3333abc"], /^Invalid port: 3333abc/],
+    [["--build-memory", "much"], /^Invalid number of gigabytes: much/],
     // An option in a value's place must not be swallowed as the value, least of all --read-only
     [["--host", "--read-only"], /^--host needs a value/],
     [["--http", "--port", "--read-only"], /^--port needs a value/],
@@ -954,6 +955,24 @@ test("requests that arrived before the input closed are answered", async (t) => 
   // The refactoring wrote every file before the server left
   assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
   assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /shout model\.user\.name/);
+});
+
+test("with --build-memory the compiler starts only while that much memory is available", async (t) => {
+  const project = copyFixture(t);
+  const file_path = join(project, "src/Main.elm");
+
+  const short = await connect(t, { cwd: project, args: ["--build-memory", "1000000"] });
+  const refused = await callTool(short, "elm_diagnostics", { file_path });
+  assert.equal(refused.isError, true);
+  assert.match(
+    refused.text,
+    /^Not compiled: this machine has [\d.]+ GB of memory available, and the server starts the compiler from 1000000 GB on\. This says nothing about the code\./
+  );
+  // What needs no compiler works as before
+  assert.equal((await callTool(short, "elm_symbols", { file_path })).isError, false);
+
+  const enough = await connect(t, { cwd: project, args: ["--build-memory", "0.001"] });
+  assert.equal((await callTool(enough, "elm_diagnostics", { file_path })).isError, false);
 });
 
 test("a call the client cancelled does not keep the server once its input has closed", async (t) => {

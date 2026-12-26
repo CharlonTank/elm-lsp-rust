@@ -14,6 +14,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { createServer as createHttpServer } from "http";
 import { join, resolve } from "path";
 import { z } from "zod";
+import { needMemoryToBuild } from "./builds.mjs";
 import { ToolError } from "./errors.mjs";
 import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
 import { Sessions } from "./sessions.mjs";
@@ -32,11 +33,13 @@ Serves the Elm tools over MCP.
   --project-tools      Take the compiler and elm-format from a project's node_modules/.bin
                        when they are there. Only for projects you trust: it lets a
                        repository choose the program that diagnostics and formatting run
+  --build-memory <GB>  Start the compiler only while the machine has this much memory available
   --elm-projects-only  Exit at once unless the working directory holds an Elm project
   --help               Show this text`;
 
 const FLAGS = ["--stdio", "--http", "--read-only", "--project-tools", "--elm-projects-only", "--help", "-h"];
-const OPTIONS_WITH_VALUE = ["--host", "--port"];
+const HTTP_OPTIONS = ["--host", "--port"];
+const OPTIONS_WITH_VALUE = [...HTTP_OPTIONS, "--build-memory"];
 
 const QUERY_SCHEMA = {
   type: "object",
@@ -304,14 +307,19 @@ function parseArguments(argv, env) {
   }
 
   const http = flags.has("--http") || (!flags.has("--stdio") && env.MCP_TRANSPORT === "http");
-  if (!http && Object.keys(values).length > 0) {
-    throw new UsageError(`${Object.keys(values).join(" and ")} can only be used with --http`);
+  const httpOnly = Object.keys(values).filter((option) => HTTP_OPTIONS.includes(option));
+  if (!http && httpOnly.length > 0) {
+    throw new UsageError(`${httpOnly.join(" and ")} can only be used with --http`);
   }
   const port = values["--port"] || env.MCP_PORT || "3333";
   if (http && !(/^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535)) {
     throw new UsageError(`Invalid port: ${port}`);
   }
-  return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port) };
+  const buildMemory = Number(values["--build-memory"] ?? 0);
+  if (!(buildMemory >= 0 && buildMemory < Infinity)) {
+    throw new UsageError(`Invalid number of gigabytes: ${values["--build-memory"]}`);
+  }
+  return { flags, http, host: values["--host"] || env.MCP_HOST || "127.0.0.1", port: Number(port), buildMemory };
 }
 
 // Parameter aliases from concise MCP names to the canonical field names in tools.mjs.
@@ -687,7 +695,7 @@ const ANSWER_GRACE_MS = 60_000;
 const callsOver = () => Promise.race([callsDone(), new Promise((r) => setTimeout(r, ANSWER_GRACE_MS))]);
 
 async function main() {
-  const { flags, http, host, port } = parseArguments(process.argv.slice(2), process.env);
+  const { flags, http, host, port, buildMemory } = parseArguments(process.argv.slice(2), process.env);
   if (flags.has("--help") || flags.has("-h")) {
     console.log(USAGE);
     return;
@@ -715,6 +723,7 @@ async function main() {
   if (flags.has("--project-tools")) {
     allowProjectTools();
   }
+  needMemoryToBuild(buildMemory);
   let leaving = false;
   for (const signal of ["SIGTERM", "SIGINT"]) {
     process.on(signal, () => {

@@ -7,6 +7,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import { existsSync } from "fs";
+import { buildInTurn } from "./builds.mjs";
 import { ToolError } from "./errors.mjs";
 import { toFileUri, toolPath } from "./workspace.mjs";
 
@@ -67,6 +68,8 @@ export class ElmLspClient {
     // The id of the last request for diagnostics that ran out of time, until its answer arrives after
     // all. The server takes its messages in order, so until then it answers none that came after it.
     this.lateCompile = null;
+    // Called when that answer arrives, or the process ends without it
+    this.onLateCompileEnd = () => {};
     this.buffer = Buffer.alloc(0);
     // Until a server answers that it does not know elm.filesChanged
     this.knowsFilesChanged = true;
@@ -116,6 +119,7 @@ export class ElmLspClient {
           reject(new ToolError(`LSP process exited with code ${code}`));
         }
         this.pendingRequests.clear();
+        this.onLateCompileEnd();
         this.onExit();
       });
 
@@ -162,6 +166,7 @@ export class ElmLspClient {
         const message = JSON.parse(content);
         if (message.id === this.lateCompile) {
           this.lateCompile = null;
+          this.onLateCompileEnd();
         }
         const pending = this.pendingRequests.get(message.id);
         if (pending) {
@@ -333,11 +338,22 @@ export class ElmLspClient {
   async getDiagnostics(uri) {
     // The server runs the compiler before it answers, and reads no other message until the
     // compiler ends. A first build that downloads packages can take longer than a request waits.
-    return this.sendRequest(
-      "workspace/executeCommand",
-      { command: "elm.getDiagnostics", arguments: [uri] },
-      { runsCompiler: true }
-    );
+    return buildInTurn(() => {
+      const answer = this.sendRequest(
+        "workspace/executeCommand",
+        { command: "elm.getDiagnostics", arguments: [uri] },
+        { runsCompiler: true }
+      );
+      return { answer, ended: answer.then(() => {}, () => this.lateCompileEnd()) };
+    });
+  }
+
+  // Settles when no compiler of an earlier request is running in the server
+  lateCompileEnd() {
+    if (this.lateCompile === null || !this.process) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.onLateCompileEnd = resolve;
+    });
   }
 
   async executeCommand(command, args) {
