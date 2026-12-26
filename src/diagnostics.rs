@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
 use crate::workspace::{compilers_for, TEST_DIRECTORY};
@@ -114,6 +114,28 @@ fn compilers_of(workspace_root: &Path) -> [&'static str; 2] {
     compilers_for(&elm_json)
 }
 
+/// What the compiler says when it opens a file of its cache that another of
+/// its own threads is still writing, which happens on a busy machine
+const CACHE_LOCKED: &str = "resource busy (file is locked)";
+
+/// How often a build is run that ends in `CACHE_LOCKED`
+const MAX_BUILDS: usize = 3;
+
+/// Run `build` again while its compiler stumbles over its own cache, which
+/// says nothing about the code. `None` when the compiler could not be started.
+fn built(mut build: impl FnMut() -> Option<Output>) -> Option<Output> {
+    let mut output = build()?;
+    for _ in 1..MAX_BUILDS {
+        let stumbled = !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains(CACHE_LOCKED);
+        if !stumbled {
+            break;
+        }
+        output = build()?;
+    }
+    Some(output)
+}
+
 /// Run elm/lamdera make on a file and report what the compiler said.
 ///
 /// An `Err` means there is no verdict: no compiler could be started, or
@@ -133,11 +155,13 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
     let output = compilers_of(workspace_root)
         .into_iter()
         .find_map(|compiler| {
-            Command::new(compiler)
-                .args(["make", &file_path, "--report=json", "--output=/dev/null"])
-                .current_dir(&build_root)
-                .output()
-                .ok()
+            built(|| {
+                Command::new(compiler)
+                    .args(["make", &file_path, "--report=json", "--output=/dev/null"])
+                    .current_dir(&build_root)
+                    .output()
+                    .ok()
+            })
         })
         .ok_or(NoVerdict::NoCompiler)?;
 

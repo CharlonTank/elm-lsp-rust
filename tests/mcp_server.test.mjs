@@ -1070,6 +1070,26 @@ test("with --build-memory the compiler starts only while that much memory is ava
   assert.equal((await callTool(enough, "elm_diagnostics", { file_path })).isError, false);
 });
 
+test("a build whose compiler finds its own cache locked is run again, three times at most", async (t) => {
+  const project = copyFixture(t);
+  const file_path = join(project, "src/Main.elm");
+  const locked = "elm: elm-stuff/0.19.1/d.dat: openBinaryFile: resource busy (file is locked)";
+  const diagnosticsAfter = async (failures) => {
+    const globalBin = tempDir(t);
+    const runs = join(globalBin, "runs");
+    installTool(globalBin, "elm", `echo run >> '${runs}'; [ $(wc -l < '${runs}') -gt ${failures} ] || { echo '${locked}' >&2; exit 1; }`);
+    const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
+    const answer = await callTool(client, "elm_diagnostics", { file_path });
+    return { ...answer, runs: readFileSync(runs, "utf-8").trim().split("\n").length };
+  };
+
+  assert.deepEqual(await diagnosticsAfter(2), { text: "No errors or warnings", isError: false, runs: 3 });
+  const { text, isError, runs } = await diagnosticsAfter(3);
+  assert.equal(isError, true);
+  assert.ok(text.includes(locked), text);
+  assert.equal(runs, 3);
+});
+
 test("a call the client cancelled does not keep the server once its input has closed", async (t) => {
   const project = copyFixture(t);
   const globalBin = tempDir(t);
