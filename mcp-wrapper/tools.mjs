@@ -154,8 +154,8 @@ function assertName(kind, name, letterCase) {
 
 const relPath = (workspaceRoot, absPath) => relative(workspaceRoot, absPath) || absPath;
 
-async function applyEdits(changes, client, workspaceRoot) {
-  const applied = await applyWorkspaceEdit(changes, client, workspaceRoot);
+async function applyEdits(changes, client, workspaceRoot, options) {
+  const applied = await applyWorkspaceEdit(changes, client, workspaceRoot, options);
   const shown = applied.slice(0, 10).map((a) => `  ${relPath(workspaceRoot, a.path)}: ${a.edits} edits`);
   if (applied.length > 10) shown.push(`  ... and ${applied.length - 10} more file(s)`);
 
@@ -179,6 +179,7 @@ async function applyEdits(changes, client, workspaceRoot) {
 }
 
 async function formatLeftovers(client, name) {
+  if (client.indexSynced === false) return "";
   try {
     const r = await client.executeCommand("elm.leftovers", [name]);
     if (!r || r.error || typeof r.codeCount !== "number") return "";
@@ -202,7 +203,7 @@ export async function locateDeclarations(filePath, symbol, kinds, container) {
 }
 
 async function finishRename({ client, workspaceRoot, kind, oldName, newName, typeName, changes }) {
-  const { fileCount, totalEdits, summary } = await applyEdits(changes, client, workspaceRoot);
+  const { fileCount, totalEdits, summary } = await applyEdits(changes, client, workspaceRoot, { readsIndexAfter: true });
   const leftovers = await formatLeftovers(client, oldName);
   const owner = kind === "variant" && typeName ? ` in type ${typeName}` : "";
   const heading =
@@ -845,7 +846,7 @@ export const tools = [
         );
       }
 
-      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot, { readsIndexAfter: true });
       const leftovers = await formatLeftovers(client, result.variantName);
       return (
         `Successfully: ${result.message}\n` +
@@ -1038,7 +1039,7 @@ export const tools = [
         );
       }
 
-      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot);
+      const { fileCount, totalEdits, summary } = await applyEdits(result.changes, client, workspaceRoot, { readsIndexAfter: true });
       const leftovers = await formatLeftovers(client, result.fieldName);
       return (
         `Successfully: ${result.message}\n` +

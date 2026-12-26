@@ -49,6 +49,10 @@ const COMPILER_STILL_RUNNING =
 // A language server that no call has used for this long is stopped. The next call starts it again.
 export const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
+// The most UTF-8 bytes of text that one elm.filesChanged message carries,
+// unless a single file is larger, which then goes alone
+export const FILES_CHANGED_MAX_BYTES = 1 << 18;
+
 // Separates the headers of an LSP message from its body
 const HEADER_END = "\r\n\r\n";
 
@@ -64,6 +68,8 @@ export class ElmLspClient {
     // all. The server takes its messages in order, so until then it answers none that came after it.
     this.lateCompile = null;
     this.buffer = Buffer.alloc(0);
+    // Until a server answers that it does not know elm.filesChanged
+    this.knowsFilesChanged = true;
     // Settles once the handshake is over. Set by start().
     this.started = null;
     this.idleTimer = null;
@@ -212,7 +218,7 @@ export class ElmLspClient {
 
   // The server takes its messages in the order they arrive, and it has
   // indexed a document before it looks at the next message. A request can
-  // follow these two notifications at once.
+  // follow this notification at once.
   openDocument(uri, content) {
     return this.sendNotification("textDocument/didOpen", {
       textDocument: {
@@ -224,12 +230,57 @@ export class ElmLspClient {
     });
   }
 
-  notifyFileChanged(uri, content) {
-    return this.sendNotification("textDocument/didChange", {
-      // The server takes the changes as they arrive and reads no version
-      textDocument: { uri, version: 1 },
-      contentChanges: [{ text: content }],
-    });
+  /**
+   * Tell the server the new texts of the files that a refactoring wrote, as
+   * many notifications of didChange in this order would. Takes [path, content]
+   * pairs. The server parses the files of a message on several threads, and a
+   * message holds FILES_CHANGED_MAX_BYTES of text at most, so that the server
+   * does not hold the text of a large change twice.
+   *
+   * The files are written already, so this never fails: a server that does
+   * not know elm.filesChanged is told by didChange, and one that cannot be
+   * told now reads the files at the next call, which compares the index with
+   * the disk first. A command line server that stops after this call is only
+   * told where `readsIndexAfter` says that the call asks it something more.
+   */
+  async notifyFilesChanged(files, { readsIndexAfter = false } = {}) {
+    if (!serversStay && !readsIndexAfter) return;
+    this.indexSynced = true;
+    try {
+      let batch = [];
+      let bytes = 0;
+      for (const [filePath, text] of files) {
+        const size = Buffer.byteLength(text, "utf8");
+        if (batch.length > 0 && bytes + size > FILES_CHANGED_MAX_BYTES) {
+          await this.sendFilesChanged(batch);
+          batch = [];
+          bytes = 0;
+        }
+        batch.push({ uri: toFileUri(filePath), text });
+        bytes += size;
+      }
+      if (batch.length > 0) await this.sendFilesChanged(batch);
+    } catch (error) {
+      this.indexSynced = false;
+      console.error(`[elm-lsp-rust] The language server reads the written files at the next call: ${error.message}`);
+    }
+  }
+
+  // One message of notifyFilesChanged, as didChange notifications for a server that predates the command
+  async sendFilesChanged(batch) {
+    if (!this.knowsFilesChanged) {
+      for (const { uri, text } of batch) {
+        this.sendNotification("textDocument/didChange", { textDocument: { uri, version: 1 }, contentChanges: [{ text }] });
+      }
+      return;
+    }
+    try {
+      await this.executeCommand("elm.filesChanged", [batch]);
+    } catch (error) {
+      if (error.message !== OLDER_BINARY) throw error;
+      this.knowsFilesChanged = false;
+      await this.sendFilesChanged(batch);
+    }
   }
 
   async getSymbols(uri) {

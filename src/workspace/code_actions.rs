@@ -25,9 +25,11 @@ impl Workspace {
         if is_evergreen(uri) {
             return Vec::new();
         }
-        let Some((tree, source)) = self.parsed.get(uri.as_str()) else {
+        let Some((tree, source)) = self.parse_uri(uri.as_str()) else {
             return Vec::new();
         };
+        let tree = tree.as_ref();
+        let source = source.as_ref();
         let point = Point::new(position.line as usize, position.character as usize);
         let node = node_at(tree.root_node(), point);
         let Some(written) = std::iter::successors(Some(node), |n| n.parent())
@@ -130,7 +132,7 @@ impl Workspace {
         let ExposingInfo::Explicit(exposed) = &module.exposing else {
             return Vec::new();
         };
-        let Some((tree, _)) = self.parsed.get(uri.as_str()) else {
+        let Some((tree, _)) = self.parse_uri(uri.as_str()) else {
             return Vec::new();
         };
         let Some(symbol) = module
@@ -241,9 +243,7 @@ impl Workspace {
         name: &str,
     ) -> Option<String> {
         let module = self.modules.get(module_name)?;
-        let uri = Url::from_file_path(&module.path).ok()?;
-        let (tree, source) = self.parsed.get(uri.as_str())?;
-        let declared = Declared::of(tree.root_node(), source);
+        let declared = Declared::from_module(module);
         if !declared.has(namespace, name) {
             return None;
         }
