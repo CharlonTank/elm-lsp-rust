@@ -174,7 +174,8 @@ if (["linger", "busy", "equipped-busy", "hang"].includes(work)) {
     shellCommand.unref();
   } else if (work !== "hang") {
     await interrupted();
-    process.kill(-shellCommand.pid, "SIGKILL");
+    // On a busy machine the command can be over before the interrupt comes
+    if (shellCommand.exitCode === null) process.kill(-shellCommand.pid, "SIGKILL");
     result({ subtype: "error_during_execution", is_error: true, result: "" });
     process.exit(0);
   } else {
