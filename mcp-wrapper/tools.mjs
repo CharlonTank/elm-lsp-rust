@@ -490,9 +490,10 @@ export const tools = [
       }
       // The server does not implement formatting. execFile keeps the path out of a shell.
       const directory = dirname(absPath);
-      const env = { ...process.env, PATH: toolPath(directory) };
+      // GHCRTS has options for the compiler, and elm-format does not start where it holds any
+      const { GHCRTS, ...env } = process.env;
       try {
-        await execFileAsync("elm-format", ["--yes", absPath], { env, timeout: FORMAT_TIMEOUT_MS });
+        await execFileAsync("elm-format", ["--yes", absPath], { env: { ...env, PATH: toolPath(directory) }, timeout: FORMAT_TIMEOUT_MS });
       } catch (error) {
         if (error.code === "ENOENT") {
           throw new ToolError(`elm-format is not on PATH.${projectToolsHint(directory, ["elm-format"])}`);

@@ -645,6 +645,15 @@ test("with --project-tools, tools at the root of a monorepo are found from the E
   assert.equal(readFileSync(record, "utf-8"), `--yes ${file}\n`);
 });
 
+test("elm_format works in a server whose GHCRTS has options for the compiler", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Laid.elm");
+  writeFileSync(file, "module Laid exposing (..)\nx=1\n");
+  const client = await connect(t, { cwd: project, env: { ...process.env, GHCRTS: "-A32m" } });
+  assert.deepEqual(await callTool(client, "elm_format", { file_path: file }), { text: `Successfully formatted ${file}`, isError: false });
+  assert.equal(readFileSync(file, "utf-8"), "module Laid exposing (..)\n\n\nx =\n    1\n");
+});
+
 test("elm_format formats an Elm file and nothing else", async (t) => {
   const project = copyFixture(t);
   const src = join(project, "src");
