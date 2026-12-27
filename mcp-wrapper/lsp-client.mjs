@@ -20,8 +20,13 @@ export const RUST_LSP_PATH = join(__dirname, "..", "target", "release", "elm_lsp
 // What a call says when the binary lacks a command that this wrapper sends
 const OLDER_BINARY = `${RUST_LSP_PATH} is older than this wrapper. Run node scripts/setup.mjs to rebuild it.`;
 
-// How long a request waits for the server's answer
-export const REQUEST_TIMEOUT_MS = 30000;
+// How long a request waits for the server's answer where the server goes on with the work without it,
+// as it does with a compile. The next call finds that work done, or waits for it.
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+// How long any other request waits. The types of a large project keep a busy machine at work for more
+// than half a minute, and a call that gives up on them only has them worked out again by the next one.
+export const ANSWER_TIMEOUT_MS = 5 * 60_000;
 
 // Whether a language server stays for the calls after the one that started it. The command line
 // runs one call and stops the language server once the call returns.
@@ -31,6 +36,8 @@ let serversStay = true;
 export function serveOneCall(on = true) {
   serversStay = !on;
 }
+
+const startTimedOut = () => `The language server did not start within ${REQUEST_TIMEOUT_MS / 1000} seconds`;
 
 // What a request for diagnostics says when it runs out of time. The next one waits for the compiler that
 // goes on, whose work it then finds done. A language server that stops with its call leaves the
@@ -127,12 +134,16 @@ export class ElmLspClient {
         this.onExit();
       });
 
-      this.sendRequest("initialize", {
-        processId: process.pid,
-        rootUri: toFileUri(this.workspaceRoot),
-        capabilities: {},
-        initializationOptions: { indexOnSync },
-      })
+      this.sendRequest(
+        "initialize",
+        {
+          processId: process.pid,
+          rootUri: toFileUri(this.workspaceRoot),
+          capabilities: {},
+          initializationOptions: { indexOnSync },
+        },
+        { timedOut: startTimedOut }
+      )
         .then(() => this.sendNotification("initialized", {}))
         .then(resolve, reject);
     }).catch((error) => {
@@ -199,18 +210,18 @@ export class ElmLspClient {
     this.process.stdin.write(header + content);
   }
 
-  // A request that runs the compiler goes on in the server after its wait is over.
-  // `timedOut` is what the call says then.
-  sendRequest(method, params, { runsCompiler = false, timedOut = () => `Request ${method} timed out` } = {}) {
+  // `timedOut` is what the call says about a request that is not worth a long wait. One that runs the
+  // compiler goes on in the server after its wait is over.
+  sendRequest(method, params, { runsCompiler = false, timedOut } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.requestId;
       this.sendMessage({ jsonrpc: "2.0", id, method, params });
 
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new ToolError(timedOut()));
+        reject(new ToolError(timedOut ? timedOut() : `Request ${method} timed out`));
         if (runsCompiler) this.lateCompile = id;
-      }, REQUEST_TIMEOUT_MS);
+      }, timedOut ? REQUEST_TIMEOUT_MS : ANSWER_TIMEOUT_MS);
       this.pendingRequests.set(id, { resolve, reject, timer });
     });
   }

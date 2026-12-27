@@ -8,7 +8,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
+import { ANSWER_TIMEOUT_MS, ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
 import { toFileUri } from "../mcp-wrapper/workspace.mjs";
 import { copyFixture, installTool, runsUntil, tempDir } from "./support.mjs";
 
@@ -185,12 +185,26 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
   assert.equal(client.pendingRequests.size, 0);
   client.process.kill("SIGCONT");
   assert.ok(Array.isArray((await again).diagnostics));
+});
 
-  // Any other request that runs out of time says only that
+test("an answer that the next call would have to start over for is waited for longer", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = copyFixture(t);
+  const client = await ensureClient(project);
+  const symbols = () => client.getSymbols(uriOf(project, "src/Types.elm"));
+
+  // A frozen server stands for one that works out the types of a large project
   client.process.kill("SIGSTOP");
-  const symbols = client.getSymbols(main);
-  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
-  await assert.rejects(symbols, { message: "Request textDocument/documentSymbol timed out" });
+  const slow = symbols();
+  t.mock.timers.tick(ANSWER_TIMEOUT_MS / 2);
+  client.process.kill("SIGCONT");
+  assert.equal((await slow).length, 4);
+
+  client.process.kill("SIGSTOP");
+  const never = symbols();
+  t.mock.timers.tick(ANSWER_TIMEOUT_MS);
+  await assert.rejects(never, { message: "Request textDocument/documentSymbol timed out" });
   client.process.kill("SIGKILL");
 });
 
