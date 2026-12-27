@@ -2,6 +2,7 @@
 //! module declarations.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use tower_lsp::lsp_types::{Position, Range, SymbolKind, TextEdit, Url};
 use tree_sitter::{Node, Point, Tree};
 
@@ -312,7 +313,7 @@ fn position_in_range(pos: Position, range: Range) -> bool {
 }
 
 fn is_evergreen(uri: &Url) -> bool {
-    uri.path().contains("/Evergreen/")
+    super::is_evergreen(Path::new(uri.path()))
 }
 
 fn extended_import(tree: &Tree, source: &str, module: &str, item: &str) -> Option<TextEdit> {

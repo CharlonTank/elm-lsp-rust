@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tower_lsp::lsp_types::*;
 
-use super::{ElmModule, ExposingInfo, ImportInfo, Workspace};
+use super::{is_evergreen, ElmModule, ExposingInfo, ImportInfo, Workspace};
 use crate::field_inference::{bound_names, collect_pattern_names, text};
 use crate::parallel::in_parallel;
 use crate::parser::{child_of_kind, is_closed_record_alias, range_of};
@@ -596,7 +596,7 @@ impl Workspace {
         let Some(module) = self.find_module_by_path(path) else {
             return Ok(None);
         };
-        if module.path.to_string_lossy().contains("/Evergreen/") {
+        if is_evergreen(&module.path) {
             return Ok(None);
         }
         let Ok(uri) = Url::from_file_path(&module.path) else {
@@ -891,7 +891,7 @@ impl Workspace {
         let Some(module) = self.find_module_by_path(&path) else {
             return Ok(None);
         };
-        if module.path.to_string_lossy().contains("/Evergreen/") {
+        if is_evergreen(&module.path) {
             return Ok(None);
         }
         let Some((tree, source)) = self.parse_uri(uri.as_str()) else {

@@ -6,13 +6,27 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { readFileSync } from "fs";
+import { readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
 import { toFileUri } from "../mcp-wrapper/workspace.mjs";
-import { copyFixture, tempDir } from "./support.mjs";
+import { copyFixture, installTool, runsUntil, tempDir } from "./support.mjs";
 
 const uriOf = (...segments) => toFileUri(join(...segments));
+
+// A call can wait for others before it sends its request
+async function requestSent(client) {
+  while (client.pendingRequests.size === 0) await new Promise(setImmediate);
+}
+
+// The language servers that start after this compile with this shell script
+function compileWith(t, script) {
+  const bin = tempDir(t);
+  const path = process.env.PATH;
+  installTool(bin, "elm", script);
+  process.env.PATH = `${bin}:${path}`;
+  t.after(() => (process.env.PATH = path));
+}
 
 async function symbolNames(client, file) {
   const uri = uriOf(file);
@@ -103,39 +117,120 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
   const client = await ensureClient(project);
   const main = uriOf(project, "src/Main.elm");
 
-  // A server that answers nothing, as one does while the compiler runs
+  // A frozen server stands for one whose compiler takes long
   client.process.kill("SIGSTOP");
   const answer = client.getDiagnostics(main);
+  await requestSent(client);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(answer, {
     message:
-      "The Elm compiler did not finish within 30 seconds. It is still running, and the language server answers no call for this project until it ends. " +
-      "Make the same call again once it has ended to get its diagnostics",
+      "The Elm compiler did not finish within 30 seconds, so nothing is known about the code yet. " +
+      "It goes on, and the other calls for this project are answered meanwhile. " +
+      "Make the same call again now or later: it waits for that compiler and then builds what is left",
   });
   assert.equal(client.pendingRequests.size, 0);
 
-  // The same call again, as a tool makes it, waits behind the compiler
-  const again = ensureClient(project);
-  while (client.pendingRequests.size === 0) await new Promise(setImmediate);
-  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
-  await assert.rejects(again, {
-    message:
-      "The Elm compiler of an earlier elm_diagnostics call is still running, and the language server answers no call for this project until it ends. " +
-      "Make the call again once it has ended",
-  });
-
-  // The compiler ends, and its answer and the one to the second call arrive while a third call
-  // waits. They settle nothing, and the third call gets its own answer.
+  // The same call again waits for that compiler. The late answer settles nothing, and the
+  // second call gets its own.
+  const again = client.getDiagnostics(main);
+  await new Promise(setImmediate);
+  assert.equal(client.pendingRequests.size, 0);
   client.process.kill("SIGCONT");
-  assert.equal(await ensureClient(project), client);
-  assert.ok(Array.isArray((await client.getDiagnostics(main)).diagnostics));
+  assert.ok(Array.isArray((await again).diagnostics));
 
-  // A request that runs out of time now says only that
+  // Any other request that runs out of time says only that
   client.process.kill("SIGSTOP");
   const symbols = client.getSymbols(main);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(symbols, { message: "Request textDocument/documentSymbol timed out" });
   client.process.kill("SIGKILL");
+});
+
+test("the other requests of a project are answered while its compiler runs", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const done = join(tempDir(t), "done");
+  compileWith(t, runsUntil(done));
+  const client = await ensureClient(project);
+  let built = false;
+
+  const report = client.getDiagnostics(uriOf(project, "src/Main.elm")).then((answer) => {
+    built = true;
+    return answer;
+  });
+  await requestSent(client);
+  // Every tool call begins with the comparison of the index with the disk
+  assert.equal(await ensureClient(project), client);
+  assert.ok((await symbolNames(client, join(project, "src/Types.elm"))).includes("defaultUser"));
+  assert.equal(built, false);
+
+  writeFileSync(done, "");
+  assert.deepEqual((await report).diagnostics, []);
+});
+
+test("builds that a client asks for at once run one after the other", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const turn = join(tempDir(t), "turn");
+  compileWith(t, `mkdir '${turn}' || exit 1\nsleep 0.2\nrmdir '${turn}'`);
+  const client = await ensureClient(project);
+
+  const build = () => client.sendRequest("workspace/executeCommand", { command: "elm.getDiagnostics", arguments: [uriOf(project, "src/Main.elm")] });
+  const answers = await Promise.all([build(), build(), build()]);
+  assert.deepEqual(answers.map((answer) => answer.diagnostics), [[], [], []]);
+});
+
+test("a compile waits for the one of another project, also after that one's call was answered", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [slow, quick] = [copyFixture(t, "slow"), copyFixture(t, "quick")];
+  const [slowClient, quickClient] = [await ensureClient(slow), await ensureClient(quick)];
+  let answered = false;
+
+  slowClient.process.kill("SIGSTOP");
+  const late = slowClient.getDiagnostics(uriOf(slow, "src/Main.elm"));
+  const next = quickClient.getDiagnostics(uriOf(quick, "src/Main.elm")).then((report) => {
+    answered = true;
+    return report;
+  });
+  await requestSent(slowClient);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, /did not finish within 30 seconds/);
+  // Any other request of the second project is answered meanwhile
+  assert.ok((await symbolNames(quickClient, join(quick, "src/Main.elm"))).includes("main"));
+  assert.equal(quickClient.pendingRequests.size, 0);
+  assert.equal(answered, false);
+
+  slowClient.process.kill("SIGCONT");
+  assert.ok(Array.isArray((await next).diagnostics));
+});
+
+test("a compiler that dies with its server, or never ends, does not keep the next compile waiting", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const projects = ["killed", "hanging", "next"].map((name) => copyFixture(t, name));
+  const [killed, hanging, next] = await Promise.all(projects.map((project) => ensureClient(project)));
+  const compile = (client, index) => client.getDiagnostics(uriOf(projects[index], "src/Main.elm"));
+
+  killed.process.kill("SIGSTOP");
+  const lost = compile(killed, 0);
+  await requestSent(killed);
+  killed.process.kill("SIGKILL");
+  await assert.rejects(lost, /LSP process exited/);
+
+  hanging.process.kill("SIGSTOP");
+  const late = compile(hanging, 1);
+  await requestSent(hanging);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, /did not finish within 30 seconds/);
+  const answer = compile(next, 2);
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5 * 60_000);
+  assert.ok(Array.isArray((await answer).diagnostics));
+  // Gone before the next test, whose mocked timers its end would disturb
+  const gone = once(hanging.process, "close");
+  hanging.process.kill("SIGKILL");
+  await gone;
 });
 
 test("on the command line a compile that outlasts the wait says that the compiler goes on after the command", async (t) => {
@@ -148,10 +243,12 @@ test("on the command line a compile that outlasts the wait says that the compile
 
   client.process.kill("SIGSTOP");
   const answer = client.getDiagnostics(uriOf(project, "src/Main.elm"));
+  await requestSent(client);
   t.mock.timers.tick(REQUEST_TIMEOUT_MS);
   await assert.rejects(answer, {
     message:
-      "The Elm compiler did not finish within 30 seconds. It goes on in the background after this command ends. " +
+      "The Elm compiler did not finish within 30 seconds, so nothing is known about the code yet. " +
+      "It goes on in the background after this command ends. " +
       "Wait for it to end before you ask for diagnostics again, because each call starts a compiler of its own",
   });
   client.process.kill("SIGKILL");

@@ -21,6 +21,7 @@ mod code_actions;
 mod erd;
 mod field_operations;
 mod file_operations;
+mod kept_types;
 mod move_function;
 mod resolve;
 mod symbol_table;
@@ -553,6 +554,33 @@ const LAMDERA_PROTECTED_TYPES: &[&str] = &[
     "BackendModel",
 ];
 
+/// A file's text with edits made in it, which do not overlap. They are made as
+/// the MCP server makes them: from the last position to the first, and of two at
+/// one position the later one in the list first. Columns count bytes.
+fn text_with_edits(source: &str, edits: &[TextEdit]) -> String {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let offset =
+        |position: Position| line_starts[position.line as usize] + position.character as usize;
+    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+    sorted.sort_by_key(|edit| std::cmp::Reverse(edit.range.start));
+    let mut text = source.to_string();
+    for edit in sorted {
+        text.replace_range(
+            offset(edit.range.start)..offset(edit.range.end),
+            &edit.new_text,
+        );
+    }
+    text
+}
+
+/// Whether a file lies under Evergreen, where Lamdera keeps the types of the
+/// versions that are deployed. No refactoring changes one.
+fn is_evergreen(path: &Path) -> bool {
+    path.to_string_lossy().contains("/Evergreen/")
+}
+
 /// The workspace index - tracks all symbols across all files
 pub struct Workspace {
     pub root_path: PathBuf,
@@ -623,7 +651,7 @@ impl Workspace {
     /// Iterate over non-Evergreen modules with their URIs
     fn iter_non_evergreen_modules(&self) -> impl Iterator<Item = (&ElmModule, Url)> {
         self.modules.values().filter_map(|module| {
-            if module.path.to_string_lossy().contains("/Evergreen/") {
+            if is_evergreen(&module.path) {
                 return None;
             }
             Url::from_file_path(&module.path)

@@ -20,6 +20,7 @@ const SERVER_SOURCES = [...BINARY_SOURCES, "mcp-wrapper"];
 export const BENCHMARK_SOURCES = [
   "benchmarks/bench.mjs",
   "benchmarks/lib",
+  "mcp-wrapper/builds.mjs",
   "mcp-wrapper/doctor.mjs",
   "mcp-wrapper/errors.mjs",
   "mcp-wrapper/harnesses.mjs",

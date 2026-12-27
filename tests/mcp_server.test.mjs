@@ -21,7 +21,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "fs";
-import { basename, dirname, join } from "path";
+import { basename, delimiter, dirname, join } from "path";
 import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -36,7 +36,9 @@ import {
   installLanguageServerStandIn,
   installLocalTool,
   installTool,
+  REPO,
   runNode,
+  runsUntil,
   SERVER,
   tempDir,
   wrapperCopy,
@@ -141,6 +143,34 @@ test("two calls for one project at the same time run one after the other", async
   // Computed from the same text, the second rename would write its edits where the first moved everything along
   assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /^import Utils exposing \(formatTheName, welcome\)$/m);
   assert.match(readFileSync(utils, "utf-8"), /^module Utils exposing \(formatTheName, welcome, helper\)$/m);
+});
+
+test("calls that read are answered while the compiler of another one runs, and a refactoring waits for its end", async (t) => {
+  const project = copyFixture(t);
+  const bin = tempDir(t);
+  const done = join(bin, "done");
+  installTool(bin, "elm", runsUntil(done));
+  const client = await connect(t, { cwd: project, env: { PATH: `${bin}:${process.env.PATH}` } });
+  const order = [];
+  const noted = async (name, call) => {
+    const { text } = await call;
+    order.push(name);
+    return text;
+  };
+  const symbols = () => callTool(client, "elm_symbols", { file_path: join(project, "src/Utils.elm") });
+
+  const report = noted("diagnostics", callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") }));
+  const before = noted("symbols", symbols());
+  const renamed = noted("rename", renameFormatName(client, project));
+  const after = noted("symbols again", symbols());
+  assert.match(await before, /^formatName \(Function\)/m);
+  assert.deepEqual(order, ["symbols"]);
+
+  writeFileSync(done, "");
+  assert.equal(await report, "No errors or warnings");
+  assert.match(await renamed, /Applied 6 edit\(s\)/);
+  assert.match(await after, /^shout \(Function\)/m);
+  assert.deepEqual(order, ["symbols", "diagnostics", "rename", "symbols again"]);
 });
 
 test("calls that arrive in one write take their turns in the order they were written", async (t) => {
@@ -911,6 +941,7 @@ test("an option the server does not know stops it with the usage text", async ()
     [["--http", "--port"], /^--port needs a value/],
     [["--http", "--port", "seventy"], /^Invalid port: seventy/],
     [["--http", "--port", "3333abc"], /^Invalid port: 3333abc/],
+    [["--build-memory", "much"], /^Invalid number of gigabytes: much/],
     // An option in a value's place must not be swallowed as the value, least of all --read-only
     [["--host", "--read-only"], /^--host needs a value/],
     [["--http", "--port", "--read-only"], /^--port needs a value/],
@@ -954,6 +985,138 @@ test("requests that arrived before the input closed are answered", async (t) => 
   // The refactoring wrote every file before the server left
   assert.match(readFileSync(utils, "utf-8"), /^shout name =$/m);
   assert.match(readFileSync(join(project, "src/Main.elm"), "utf-8"), /shout model\.user\.name/);
+});
+
+test("no refactoring writes in the Evergreen snapshots of a Lamdera project", async (t) => {
+  const project = copyFixture(t);
+  const snapshots = join(project, "src/Evergreen/V1");
+  mkdirSync(snapshots, { recursive: true });
+  const file = join(snapshots, "Types.elm");
+  const text = "module Evergreen.V1.Types exposing (..)\n\n\ntype ToBackend\n    = Draw\n    | Erase\n\n\ntype alias Pen =\n    { width : Int, colour : Int }\n\n\nthick : Int\nthick =\n    3\n";
+  writeFileSync(file, text);
+  const client = await connect(t, { cwd: project });
+
+  for (const [name, args] of [
+    ["elm_add_variant", { file, type: "ToBackend", variant: "Fill" }],
+    ["elm_remove_variant", { file, type: "ToBackend", name: "Erase" }],
+    ["elm_remove_field", { file, type: "Pen", name: "colour" }],
+    ["elm_rename", { file, type: "ToBackend", name: "Draw", new_name: "Paint" }],
+    ["elm_rename", { file, name: "thick", new_name: "bold" }],
+    ["elm_move_function", { file, name: "thick", target: join(project, "src/Utils.elm") }],
+    ["elm_edit", { action: "rename_file", params: { file, target: "Kinds.elm" } }],
+  ]) {
+    const answer = await client.callTool({ name, arguments: args });
+    assert.equal(answer.isError, true, `${name}: ${answer.content[0].text}`);
+    assert.equal(readFileSync(file, "utf-8"), text, name);
+  }
+});
+
+const BACKEND_WITH_SHAPES = "module Types exposing (..)\n\nimport Shape\n\n\ntype alias BackendModel =\n    { shapes : List Shape.Shape }\n";
+const SHAPES = "module Shape exposing (..)\n\n\ntype Shape\n    = Circle\n    | Square\n\n\ntype Tool\n    = Pen\n    | Brush\n";
+
+// A Lamdera project whose BackendModel holds the shapes of SHAPES, and the path of these
+function lamderaProject(t) {
+  const project = tempDir(t);
+  const elmJson = JSON.parse(readFileSync(join(REPO, "tests/fixture/elm.json"), "utf-8"));
+  elmJson.dependencies.direct["lamdera/core"] = "1.0.0";
+  writeFileSync(join(project, "elm.json"), JSON.stringify(elmJson));
+  mkdirSync(join(project, "src"));
+  writeFileSync(join(project, "src/Types.elm"), BACKEND_WITH_SHAPES);
+  const shapes = join(project, "src/Shape.elm");
+  writeFileSync(shapes, SHAPES);
+  return { project, shapes };
+}
+
+test("a rename that gives a stored variant another place in the order of the names comes with a warning", async (t) => {
+  const { project, shapes } = lamderaProject(t);
+  const client = await connect(t, { cwd: project });
+  const rename = async (type, name, new_name) => {
+    const answer = await client.callTool({ name: "elm_rename", arguments: { file: shapes, type, name, new_name } });
+    assert.equal(answer.isError ?? false, false, answer.content[0].text);
+    return answer.content[0].text;
+  };
+
+  assert.match(
+    await rename("Shape", "Circle", "Triangle"),
+    /WARNING, stored data: in Shape\.Shape \(from BackendModel\), Circle was number 1 in the order of the names and Triangle is number 2\. .*lamdera check can miss/
+  );
+  // One that keeps its place, and a type that Lamdera does not keep
+  assert.doesNotMatch(await rename("Shape", "Triangle", "Tile"), /WARNING/);
+  assert.doesNotMatch(await rename("Tool", "Pen", "Airbrush"), /WARNING/);
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES.replace("Circle", "Tile").replace("Pen", "Airbrush"));
+});
+
+test("with --no-migrations a change that affects stored values is refused, and any other is made", async (t) => {
+  const { project, shapes } = lamderaProject(t);
+  const careful = await connect(t, { cwd: project, args: ["--no-migrations", `/nowhere${delimiter}${project}`] });
+  const call = async (name, args) => {
+    const { isError = false, content } = await careful.callTool({ name, arguments: { file: shapes, ...args } });
+    return { isError, text: content[0].text };
+  };
+
+  for (const [name, args, reason] of [
+    ["elm_rename", { type: "Shape", name: "Circle", new_name: "Triangle" }, /Circle was number 1 .* A name that keeps the place is safe\. Once this is decided, make the change with node .*cli\.mjs$/],
+    ["elm_add_variant", { type: "Shape", variant: "Line" }, /: Shape\.Shape \(from BackendModel\) needs a migration\. Once this is decided/],
+    ["elm_remove_variant", { type: "Shape", name: "Square" }, /: Shape\.Shape \(from BackendModel\) needs a migration\. Once this is decided/],
+  ]) {
+    const refused = await call(name, args);
+    assert.equal(refused.isError, true, name);
+    assert.match(refused.text, /^No file was changed\. Lamdera keeps or sends the values of what this changes/);
+    assert.match(refused.text, reason);
+  }
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES);
+
+  for (const args of [
+    { type: "Shape", name: "Circle", new_name: "Disc" },
+    { type: "Tool", name: "Pen", new_name: "Airbrush" },
+  ]) {
+    const made = await call("elm_rename", args);
+    assert.equal(made.isError, false, made.text);
+  }
+  assert.equal(readFileSync(shapes, "utf-8"), SHAPES.replace("Circle", "Disc").replace("Pen", "Airbrush"));
+
+  // In any other project the server makes such a change
+  const client = await connect(t, { cwd: project, args: ["--no-migrations", "/nowhere"] });
+  const added = await client.callTool({ name: "elm_add_variant", arguments: { file: shapes, type: "Shape", variant: "Line" } });
+  assert.equal(added.isError ?? false, false, added.content[0].text);
+});
+
+test("with --build-memory the compiler starts only while that much memory is available", async (t) => {
+  const project = copyFixture(t);
+  const file_path = join(project, "src/Main.elm");
+
+  const short = await connect(t, { cwd: project, args: ["--build-memory", "1000000"] });
+  const refused = await callTool(short, "elm_diagnostics", { file_path });
+  assert.equal(refused.isError, true);
+  assert.match(
+    refused.text,
+    /^Not compiled: this machine has [\d.]+ GB of memory available, and the server starts the compiler from 1000000 GB on\. This says nothing about the code\./
+  );
+  // What needs no compiler works as before
+  assert.equal((await callTool(short, "elm_symbols", { file_path })).isError, false);
+
+  const enough = await connect(t, { cwd: project, args: ["--build-memory", "0.001"] });
+  assert.equal((await callTool(enough, "elm_diagnostics", { file_path })).isError, false);
+});
+
+test("a build whose compiler finds its own cache locked is run again, three times at most", async (t) => {
+  const project = copyFixture(t);
+  const file_path = join(project, "src/Main.elm");
+  const locked = "elm: elm-stuff/0.19.1/d.dat: openBinaryFile: resource busy (file is locked)";
+  const diagnosticsAfter = async (failures) => {
+    const globalBin = tempDir(t);
+    const runs = join(globalBin, "runs");
+    installTool(globalBin, "elm", `echo run >> '${runs}'; [ $(wc -l < '${runs}') -gt ${failures} ] || { echo '${locked}' >&2; exit 1; }`);
+    const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
+    const answer = await callTool(client, "elm_diagnostics", { file_path });
+    return { ...answer, runs: readFileSync(runs, "utf-8").trim().split("\n").length };
+  };
+
+  assert.deepEqual(await diagnosticsAfter(2), { text: "No errors or warnings", isError: false, runs: 3 });
+  const { text, isError, runs } = await diagnosticsAfter(3);
+  assert.equal(isError, true);
+  assert.ok(text.includes(locked), text);
+  assert.equal(runs, 3);
 });
 
 test("a call the client cancelled does not keep the server once its input has closed", async (t) => {

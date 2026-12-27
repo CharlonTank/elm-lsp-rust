@@ -16,6 +16,7 @@ import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
 import { z } from "zod";
 import { ToolError } from "./errors.mjs";
+import { checkKeptTypes } from "./kept-types.mjs";
 import { ensureClient } from "./lsp-client.mjs";
 import { moveFunction, sharedLinesError, signatureBelowError, unreadError } from "./move-function.mjs";
 import {
@@ -155,6 +156,7 @@ function assertName(kind, name, letterCase) {
 const relPath = (workspaceRoot, absPath) => relative(workspaceRoot, absPath) || absPath;
 
 async function applyEdits(changes, client, workspaceRoot, options) {
+  const warning = await checkKeptTypes(changes, client, workspaceRoot);
   const applied = await applyWorkspaceEdit(changes, client, workspaceRoot, options);
   const shown = applied.slice(0, 10).map((a) => `  ${relPath(workspaceRoot, a.path)}: ${a.edits} edits`);
   if (applied.length > 10) shown.push(`  ... and ${applied.length - 10} more file(s)`);
@@ -175,6 +177,7 @@ async function applyEdits(changes, client, workspaceRoot, options) {
     totalEdits: applied.reduce((sum, a) => sum + a.edits, 0),
     summary: shown.join("\n"),
     lineSummary: lineEntries.join("\n"),
+    warning,
   };
 }
 
@@ -203,14 +206,14 @@ export async function locateDeclarations(filePath, symbol, kinds, container) {
 }
 
 async function finishRename({ client, workspaceRoot, kind, oldName, newName, typeName, changes }) {
-  const { fileCount, totalEdits, summary } = await applyEdits(changes, client, workspaceRoot, { readsIndexAfter: true });
+  const { fileCount, totalEdits, summary, warning } = await applyEdits(changes, client, workspaceRoot, { readsIndexAfter: true });
   const leftovers = await formatLeftovers(client, oldName);
   const owner = kind === "variant" && typeName ? ` in type ${typeName}` : "";
   const heading =
     kind === "field"
       ? `Renamed field "${oldName}" to "${newName}" in ${fileCount} files (${totalEdits} total edits):`
       : `Renamed ${kind} "${oldName}" to "${newName}"${owner}\nApplied ${totalEdits} edit(s) in ${fileCount} file(s):`;
-  return `${heading}\n${summary}${leftovers}\nAll Elm references updated; leave comments, strings, unrelated symbols, and non-Elm files untouched. Skip git diff/grep; run the compiler once and stop if it passes.`;
+  return `${heading}\n${summary}${leftovers}\nAll Elm references updated; leave comments, strings, unrelated symbols, and non-Elm files untouched. Skip git diff/grep; run the compiler once and stop if it passes.${warning}`;
 }
 
 // Auto-detect rename (type, variant, function, or field) when `kind` is omitted in `elm_rename`.
@@ -358,28 +361,34 @@ function projectOf(args) {
 // How long elm-format may take. It runs in its project's turn, and a hung one would hold every later call.
 const FORMAT_TIMEOUT_MS = 30_000;
 
-// The last call for each project, by the real path of its root
+// The calls of each project, by the real path of its root: `written` settles when the last one that may
+// write has ended, `over` when they all have
 const turns = new Map();
+const NO_CALLS = { written: Promise.resolve(), over: Promise.resolve() };
 
 /**
- * Run a tool with its arguments. The calls for one project run one at a time,
- * in the order they came. Each one brings the index in step with the disk,
- * computes its edits from that and writes them. A second call that did the
- * same in between would write its edits into text the first has just changed.
+ * Run a tool with its arguments. A call that may write runs alone in its
+ * project, and the calls take their turns in the order they came. Each one
+ * brings the index in step with the disk, computes its edits from that and
+ * writes them. A second call that did the same in between would write its
+ * edits into text the first has just changed. Calls that only read run
+ * together, so that none waits for the compiler another one started.
  * A harness may send calls together, and an HTTP server has several clients.
  */
 export function runInTurn(tool, args) {
   const root = projectOf(args);
   if (root === null) return tool.run(args);
 
-  const call = (turns.get(root) ?? Promise.resolve()).then(() => tool.run(args));
-  const over = call.then(
+  const { written, over } = turns.get(root) ?? NO_CALLS;
+  const call = (tool.readOnly ? written : over).then(() => tool.run(args));
+  const ended = call.then(
     () => {},
     () => {}
   );
-  turns.set(root, over);
-  over.then(() => {
-    if (turns.get(root) === over) turns.delete(root);
+  const calls = { written: tool.readOnly ? written : ended, over: Promise.all([over, ended]).then(() => {}) };
+  turns.set(root, calls);
+  calls.over.then(() => {
+    if (turns.get(root) === calls) turns.delete(root);
   });
   return call;
 }

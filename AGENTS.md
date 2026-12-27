@@ -42,6 +42,8 @@ The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or new
 - `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
 - `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it
 - `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
+- `mcp-wrapper/builds.mjs` - Runs the compiles of all projects one at a time, and refuses one where memory is short
+- `mcp-wrapper/kept-types.mjs` - The warning or refusal for a change that affects values Lamdera has stored, found by `src/workspace/kept_types.rs`
 - `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
 - `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
 - `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)

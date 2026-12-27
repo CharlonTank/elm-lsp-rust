@@ -7,6 +7,7 @@ import { spawn } from "child_process";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import { existsSync } from "fs";
+import { buildInTurn } from "./builds.mjs";
 import { ToolError } from "./errors.mjs";
 import { toFileUri, toolPath } from "./workspace.mjs";
 
@@ -31,20 +32,16 @@ export function serveOneCall(on = true) {
   serversStay = !on;
 }
 
-// What a request for diagnostics says when it runs out of time. A language server that stays reads
-// no other message until the compiler ends. One that stops with its call leaves the compiler
-// running without it, and the next call starts a compiler of its own.
+// What a request for diagnostics says when it runs out of time. The next one waits for the compiler that
+// goes on, whose work it then finds done. A language server that stops with its call leaves the
+// compiler running without it, and the next call starts a compiler of its own.
 const compilerTimedOut = () =>
-  `The Elm compiler did not finish within ${REQUEST_TIMEOUT_MS / 1000} seconds. ` +
+  `The Elm compiler did not finish within ${REQUEST_TIMEOUT_MS / 1000} seconds, so nothing is known about the code yet. ` +
   (serversStay
-    ? "It is still running, and the language server answers no call for this project until it ends. " +
-      "Make the same call again once it has ended to get its diagnostics"
+    ? "It goes on, and the other calls for this project are answered meanwhile. " +
+      "Make the same call again now or later: it waits for that compiler and then builds what is left"
     : "It goes on in the background after this command ends. " +
       "Wait for it to end before you ask for diagnostics again, because each call starts a compiler of its own");
-// What any request says when it runs out of time while the compiler of an earlier one goes on
-const COMPILER_STILL_RUNNING =
-  "The Elm compiler of an earlier elm_diagnostics call is still running, and the language server answers no call for this project until it ends. " +
-  "Make the call again once it has ended";
 
 // A language server that no call has used for this long is stopped. The next call starts it again.
 export const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -64,9 +61,10 @@ export class ElmLspClient {
     this.process = null;
     this.requestId = 0;
     this.pendingRequests = new Map(); // id -> { resolve, reject, timer }
-    // The id of the last request for diagnostics that ran out of time, until its answer arrives after
-    // all. The server takes its messages in order, so until then it answers none that came after it.
+    // The id of the last request for diagnostics that ran out of time, until its answer arrives after all
     this.lateCompile = null;
+    // Called when that answer arrives, or the process ends without it
+    this.onLateCompileEnd = () => {};
     this.buffer = Buffer.alloc(0);
     // Until a server answers that it does not know elm.filesChanged
     this.knowsFilesChanged = true;
@@ -116,6 +114,7 @@ export class ElmLspClient {
           reject(new ToolError(`LSP process exited with code ${code}`));
         }
         this.pendingRequests.clear();
+        this.onLateCompileEnd();
         this.onExit();
       });
 
@@ -162,6 +161,7 @@ export class ElmLspClient {
         const message = JSON.parse(content);
         if (message.id === this.lateCompile) {
           this.lateCompile = null;
+          this.onLateCompileEnd();
         }
         const pending = this.pendingRequests.get(message.id);
         if (pending) {
@@ -189,8 +189,7 @@ export class ElmLspClient {
     this.process.stdin.write(header + content);
   }
 
-  // A request that runs the compiler goes on in the server after its wait is over, and holds up every
-  // message behind it. It says so when it runs out of time, and so do the requests behind it.
+  // A request that runs the compiler goes on in the server after its wait is over
   sendRequest(method, params, { runsCompiler = false } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.requestId;
@@ -198,14 +197,8 @@ export class ElmLspClient {
 
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
-        if (this.lateCompile !== null) {
-          reject(new ToolError(COMPILER_STILL_RUNNING));
-        } else {
-          reject(new ToolError(runsCompiler ? compilerTimedOut() : `Request ${method} timed out`));
-        }
-        if (runsCompiler) {
-          this.lateCompile = id;
-        }
+        reject(new ToolError(runsCompiler ? compilerTimedOut() : `Request ${method} timed out`));
+        if (runsCompiler) this.lateCompile = id;
       }, REQUEST_TIMEOUT_MS);
       this.pendingRequests.set(id, { resolve, reject, timer });
     });
@@ -331,13 +324,24 @@ export class ElmLspClient {
   }
 
   async getDiagnostics(uri) {
-    // The server runs the compiler before it answers, and reads no other message until the
-    // compiler ends. A first build that downloads packages can take longer than a request waits.
-    return this.sendRequest(
-      "workspace/executeCommand",
-      { command: "elm.getDiagnostics", arguments: [uri] },
-      { runsCompiler: true }
-    );
+    // The server runs the compiler before it answers. The first build of a large application, or one
+    // that downloads packages, can take longer than a request waits.
+    return buildInTurn(() => {
+      const answer = this.sendRequest(
+        "workspace/executeCommand",
+        { command: "elm.getDiagnostics", arguments: [uri] },
+        { runsCompiler: true }
+      );
+      return { answer, ended: answer.then(() => {}, () => this.lateCompileEnd()) };
+    });
+  }
+
+  // Settles when no compiler of an earlier request is running in the server
+  lateCompileEnd() {
+    if (this.lateCompile === null || !this.process) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.onLateCompileEnd = resolve;
+    });
   }
 
   async executeCommand(command, args) {

@@ -3,11 +3,12 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio::sync::Mutex;
 use tower_lsp::jsonrpc::{Error, Result};
 use tower_lsp::lsp_types::*;
 use tower_lsp::LanguageServer;
 
-use crate::diagnostics::{get_diagnostics, NoVerdict};
+use crate::diagnostics::{get_diagnostics, CompileReport, NoVerdict};
 use crate::document::{Document, ElmSymbol};
 use crate::parallel::in_parallel;
 use crate::parser::ElmParser;
@@ -71,6 +72,7 @@ const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 const CMD_LOCATE: &str = "elm.locate";
 const CMD_LEFTOVERS: &str = "elm.leftovers";
 const CMD_FILES_CHANGED: &str = "elm.filesChanged";
+const CMD_KEPT_TYPES_CHANGED: &str = "elm.keptTypesChanged";
 
 /// A file whose new text the client sends with `elm.filesChanged`
 #[derive(serde::Deserialize)]
@@ -95,9 +97,31 @@ pub struct ElmLanguageServer {
     /// The files beyond the source directories that the last index held,
     /// kept while there is none, for the next one to take over
     beyond_the_walk: RwLock<Vec<PathBuf>>,
+    /// Held while a build runs. Two at once would clash in the project's elm-stuff.
+    build: Arc<Mutex<()>>,
 }
 
 impl ElmLanguageServer {
+    /// Build a file on a thread of its own. The first build of a large application
+    /// takes a minute or more, and the server goes on answering meanwhile. Its
+    /// handlers all share one task, so a build that ran in the handler would hold
+    /// up every message behind it.
+    async fn build_aside(
+        &self,
+        root: PathBuf,
+        uri: Url,
+    ) -> std::result::Result<CompileReport, NoVerdict> {
+        // The thread keeps the turn, also when the client no longer waits for the answer
+        let turn = self.build.clone().lock_owned().await;
+        let build = move || {
+            let _turn = turn;
+            get_diagnostics(&root, &uri)
+        };
+        tokio::task::spawn_blocking(build)
+            .await
+            .unwrap_or_else(|error| Err(NoVerdict::Other(format!("The build stopped: {error}"))))
+    }
+
     /// Run on the index. There is none while elm.json cannot be read.
     fn with_workspace<T>(
         &self,
@@ -811,9 +835,10 @@ impl LanguageServer for ElmLanguageServer {
                 // Expected arguments: [file_uri]
                 let uri: Url = argument(&params, 0)?;
                 let root = self.root.read().ok().and_then(|root| root.clone());
-                let report = root
-                    .ok_or_else(|| NoVerdict::Other(format!("No elm.json found for {}", uri)))
-                    .and_then(|root| get_diagnostics(&root, &uri));
+                let report = match root {
+                    Some(root) => self.build_aside(root, uri.clone()).await,
+                    None => Err(NoVerdict::Other(format!("No elm.json found for {}", uri))),
+                };
                 Ok(Some(match report {
                     Ok(report) => json!({
                         "uri": uri,
@@ -1297,6 +1322,14 @@ impl LanguageServer for ElmLanguageServer {
                 let count = files.len();
                 self.take_in_files(files.into_iter().map(IngestItem::Memory).collect());
                 Ok(Some(json!({ "changed": count })))
+            }
+            CMD_KEPT_TYPES_CHANGED => {
+                // Expected arguments: [changes], the edits of a refactoring by file, before they are made
+                let changes: HashMap<Url, Vec<TextEdit>> = argument(&params, 0)?;
+                match self.with_workspace(|workspace| workspace.kept_types_changed(&changes)) {
+                    Ok(kept) => Ok(Some(json!({ "kept": kept }))),
+                    Err(e) => Ok(Some(json!({ "error": e.to_string() }))),
+                }
             }
             CMD_LEFTOVERS => {
                 // Expected arguments: [name]

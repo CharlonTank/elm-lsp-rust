@@ -6,7 +6,7 @@ use std::fs;
 use tempfile::TempDir;
 use tower_lsp::lsp_types::{TextEdit, Url};
 
-use super::Workspace;
+use super::{text_with_edits, Workspace};
 
 /// A project with these files below src, read into a workspace
 pub(super) fn project(files: &[(&str, &str)]) -> (TempDir, Workspace) {
@@ -31,26 +31,11 @@ pub(super) fn uri_of(dir: &TempDir, path: &str) -> Url {
     Url::from_file_path(dir.path().join("src").join(path)).unwrap()
 }
 
-/// The text of a file below src with the edits applied as the MCP server
-/// applies them: from the last position to the first, and of two edits at
-/// one position the later one in the list first. Columns count bytes.
+/// The text of a file below src with the edits applied
 pub(super) fn edited(dir: &TempDir, changes: &HashMap<Url, Vec<TextEdit>>, path: &str) -> String {
-    let mut text = fs::read_to_string(dir.path().join("src").join(path)).unwrap();
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-        .collect();
-    let offset = |line: u32, character: u32| line_starts[line as usize] + character as usize;
-    let mut edits = changes.get(&uri_of(dir, path)).cloned().unwrap_or_default();
-    edits
-        .sort_by_key(|edit| std::cmp::Reverse((edit.range.start.line, edit.range.start.character)));
-    for edit in edits {
-        text.replace_range(
-            offset(edit.range.start.line, edit.range.start.character)
-                ..offset(edit.range.end.line, edit.range.end.character),
-            &edit.new_text,
-        );
-    }
-    text
+    let source = fs::read_to_string(dir.path().join("src").join(path)).unwrap();
+    let edits = changes.get(&uri_of(dir, path));
+    text_with_edits(&source, edits.map_or(&[], Vec::as_slice))
 }
 
 /// A declaration that does not parse, with a pattern of a constructor in it

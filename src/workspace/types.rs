@@ -2,6 +2,7 @@
 //!
 //! Contains result types for move, rename, and removal operations.
 
+use serde::Serialize;
 use std::collections::HashMap;
 use tower_lsp::lsp_types::{Range, TextEdit, Url};
 
@@ -237,6 +238,37 @@ impl AddVariantResult {
             prepare_info: None,
         }
     }
+}
+
+// ============================================================================
+// Kept Types
+// ============================================================================
+
+/// A type whose values Lamdera keeps or sends, and what a change does to them
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptType {
+    pub module: String,
+    pub name: String,
+    /// The first of Lamdera's own types that reaches it, or is it
+    pub reached_from: &'static str,
+    pub effect: KeptTypeEffect,
+}
+
+/// What a change to a type does to its values that are stored or on their way
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum KeptTypeEffect {
+    /// `lamdera check` asks for a migration
+    Migration,
+    /// A renamed variant or field changes its place in the order of the
+    /// names. `lamdera check` sees that only where the types in that order
+    /// change with it. The places count from 1.
+    Reorder {
+        old_name: String,
+        new_name: String,
+        old_place: usize,
+        new_place: usize,
+    },
 }
 
 // ============================================================================
