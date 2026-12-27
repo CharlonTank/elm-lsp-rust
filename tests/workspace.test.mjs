@@ -111,6 +111,27 @@ test("a change that names a file outside the project, or one that is gone, chang
   assert.equal(readFileSync(outside, "utf-8"), "old = 1\n");
 });
 
+test("the server has time for other calls while it reads and writes the files of a large change", async (t) => {
+  const root = tempDir(t);
+  const files = Array.from({ length: 200 }, (_, i) => join(root, `Module${i}.elm`));
+  for (const file of files) writeFileSync(file, "old = 1\n");
+  const client = { notifyFilesChanged: async () => {} };
+  const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
+
+  let turns = 0;
+  const count = () => {
+    turns++;
+    next = setImmediate(count);
+  };
+  let next = setImmediate(count);
+  const applied = await applyWorkspaceEdit(Object.fromEntries(files.map((file) => [toFileUri(file), [rename]])), client, root);
+  clearImmediate(next);
+
+  assert.deepEqual(applied, files.map((path) => ({ path, edits: 1 })));
+  for (const file of files) assert.equal(readFileSync(file, "utf-8"), "fresh = 1\n");
+  assert.ok(turns > 10, `${turns} turns of the event loop`);
+});
+
 // What a call says that was cancelled, though nobody listens any more
 const CANCELLED = new ToolError("The call was cancelled, so no file was changed.");
 
