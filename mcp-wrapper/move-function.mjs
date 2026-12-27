@@ -22,29 +22,27 @@ const MODULE_DECLARATION = /^(?:port\s+)?module\s+([\p{L}\d_.]+)\s+exposing\s*\(
 // string is not told from code, which does no harm here, because the module declaration and the
 // imports stand above the first string of a file, and nothing below them is read.
 function withoutComments(text) {
-  let code = "";
-  let depth = 0;
-  let at = 0;
-  while (at < text.length) {
-    if (text.startsWith("{-", at)) {
-      depth++;
-      code += "  ";
-      at += 2;
-    } else if (depth > 0 && text.startsWith("-}", at)) {
-      depth--;
-      code += "  ";
-      at += 2;
-    } else if (depth === 0 && text.startsWith("--", at)) {
-      const lineEnd = text.indexOf("\n", at);
-      const end = lineEnd === -1 ? text.length : lineEnd;
-      code += " ".repeat(end - at);
-      at = end;
-    } else {
-      code += depth > 0 && text[at] !== "\n" ? " " : text[at];
-      at++;
-    }
+  const pieces = [];
+  let done = 0;
+  for (const { 0: mark, index } of text.matchAll(/\{-|--/g)) {
+    // Within the comment before
+    if (index < done) continue;
+    const end = mark === "{-" ? blockEnd(text, index) : text.indexOf("\n", index);
+    pieces.push(text.slice(done, index));
+    done = end === -1 ? text.length : end;
+    pieces.push(text.slice(index, done).replace(/[^\n]/g, " "));
   }
-  return code;
+  return pieces.join("") + text.slice(done);
+}
+
+// Where the block comment that opens at `open` ends, or -1 where nothing closes it
+function blockEnd(text, open) {
+  let depth = 0;
+  for (const { 0: mark, index } of text.slice(open).matchAll(/\{-|-\}/g)) {
+    depth += mark === "{-" ? 1 : -1;
+    if (depth === 0) return open + index + mark.length;
+  }
+  return -1;
 }
 
 // The name that a file declares, as a module or as a port module.
@@ -490,14 +488,15 @@ async function planOf(client, absPath, functionName, absTargetModule) {
   if (answer.error) throw new ToolError(`Cannot move function: ${answer.error}`);
   const { edits, targetImports, calledAtHome, users } = answer.plan;
   const editsOf = new Map(Object.entries(edits).map(([path, fileEdits]) => [fileAt(path), fileEdits]));
+  const userOf = new Map(users.map((user) => [fileAt(user.path), user]));
   const editsAt = (path) => editsOf.get(fileAt(path)) ?? [];
   return {
     targetImports,
     calledAtHome,
     editsAt,
     userAt: (path) => {
-      const file = fileAt(path);
-      return { ...users.find((each) => fileAt(each.path) === file), edits: editsAt(path) };
+      const user = userOf.get(fileAt(path));
+      return user && { ...user, edits: editsAt(path) };
     },
   };
 }
@@ -580,9 +579,17 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   // a link to the target would put the target back as it was, and the function would be in no file.
   const seen = new Set([fileAt(absPath), fileAt(absTargetModule)]);
   const others = projectDirectories(workspaceRoot).flatMap((directory) => elmFilesIn(directory, seen));
-  const users = others
-    .map((elmFile) => [elmFile, retargeted(readForEdit(elmFile), functionName, sourceModuleName, targetModuleName, plan.userAt(elmFile))])
-    .filter(([, newContent]) => newContent !== null);
+  const users = others.flatMap((elmFile) => {
+    const content = readForEdit(elmFile);
+    const user = plan.userAt(elmFile);
+    // A file that the plan does not name, such as one beyond the source directories, can still list
+    // the function in an import. That takes the names of the function and of its module, and to see
+    // that a file lacks one of them, as almost every file of a large project does, takes far less
+    // time than to read its imports.
+    if (!user && !(content.includes(functionName) && content.includes(sourceModuleName))) return [];
+    const newContent = retargeted(content, functionName, sourceModuleName, targetModuleName, user ?? { edits: [] });
+    return newContent === null ? [] : [[elmFile, newContent]];
+  });
   const filesUpdated = users.length;
 
   const written = [[absPath, hidden], [absTargetModule, exposed ?? appended], ...users];

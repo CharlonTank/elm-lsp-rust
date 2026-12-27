@@ -5,7 +5,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import fs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { syncBuiltinESMExports } from "module";
 import { dirname, join } from "path";
 import { workFor } from "../mcp-wrapper/cancellation.mjs";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
@@ -140,4 +141,32 @@ test("a diagram that arrives after its call was cancelled is not written", async
   harness.abort();
   await assert.rejects(call, CANCELLED);
   assert.equal(existsSync(join(project, "erd.mmd")), false);
+});
+
+test("a move looks each file up a few times, however many files use the function", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", `${name}.elm`);
+  const consumers = Array.from({ length: 40 }, (_, i) => `Consumer${i}`);
+  for (const name of consumers) {
+    writeFileSync(at(name), `module ${name} exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n`);
+  }
+  writeFileSync(at("Spare"), "module Spare exposing (spare)\n\n\nspare =\n    0\n");
+
+  const { statSync } = fs;
+  const setStatSync = (look) => {
+    fs.statSync = look;
+    syncBuiltinESMExports();
+  };
+  t.after(() => setStatSync(statSync));
+  let looks = 0;
+  setStatSync((...args) => {
+    looks++;
+    return statSync(...args);
+  });
+
+  const { run } = tools.find((tool) => tool.name === "elm_move_function");
+  await run({ file_path: at("Utils"), line: 6, function_name: "formatName", target_module: at("Spare") });
+  for (const name of consumers) assert.match(readFileSync(at(name), "utf-8"), /^import Spare exposing \(formatName\)$/m);
+  assert.ok(looks < 10 * consumers.length, `${looks} looks`);
 });
