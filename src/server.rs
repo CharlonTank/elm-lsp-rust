@@ -911,15 +911,12 @@ impl LanguageServer for ElmLanguageServer {
                         }
                         fresh.adopt(&kept);
                         kept.clear();
-                        let incomplete = fresh.unreadable_files();
                         *ws = Some(fresh);
                         self.documents.clear();
-                        return match incomplete {
-                            Some(problem) => not_synced(problem),
-                            None => Ok(Some(json!({ "synced": true, "reindexed": true }))),
-                        };
                     }
 
+                    // A new index is compared as well: it takes seconds to build on a large
+                    // project, and a file can change or go after it was listed or read
                     ws.as_mut()
                         .map(|workspace| workspace.take_disk_changes())
                         .unwrap_or_default()
@@ -953,6 +950,7 @@ impl LanguageServer for ElmLanguageServer {
                     Some(problem) => not_synced(problem),
                     None => Ok(Some(json!({
                         "synced": true,
+                        "reindexed": !current,
                         "changed": changed_count,
                         "deleted": changes.deleted.len()
                     }))),

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { readFileSync, writeFileSync } from "fs";
+import { readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
 import { toFileUri } from "../mcp-wrapper/workspace.mjs";
@@ -51,6 +51,21 @@ test("the index of a project is built for the first call that has a use for it",
   assert.match((await uses(client)).error, /not initialized/);
   assert.equal(await ensureClient(project), client);
   assert.ok((await uses(client)).codeCount > 0);
+});
+
+test("a new index is compared with the disk, which can change while the project is read", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const client = await ensureClient(project, { indexed: false });
+  const sync = () => client.executeCommand("elm.syncWithDisk", []);
+
+  // The counts are those of the comparison
+  const first = await sync();
+  assert.deepEqual(first, { synced: true, reindexed: true, changed: first.changed, deleted: 0 });
+  assert.equal(typeof first.changed, "number");
+  rmSync(join(project, "src/Utils.elm"));
+  const second = await sync();
+  assert.deepEqual(second, { synced: true, reindexed: false, changed: second.changed, deleted: 1 });
 });
 
 test("a call whose time runs out while the project is read leaves the index to the next call", async (t) => {
