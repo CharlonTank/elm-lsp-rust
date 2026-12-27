@@ -11,13 +11,14 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "fs";
@@ -1147,14 +1148,26 @@ test("with --build-memory the compiler starts only while that much memory is ava
   assert.equal((await callTool(enough, "elm_diagnostics", { file_path })).isError, false);
 });
 
+// What elm prints about a file of its cache that it cannot read, before the report of the build
+const corrupt = (file) =>
+  ["+----------", `|  Corrupt File: ${file}`, "+----------", "", '{"type":"error","path":null,"title":"CORRUPT CACHE","message":["Try deleting elm-stuff/"]}'].join("\n");
+
 test("a build whose compiler finds its own cache locked is run again, three times at most", async (t) => {
   const project = copyFixture(t);
   const file_path = join(project, "src/Main.elm");
+  // The compiler leaves half of its cache behind, and every later one stumbles over that
+  const cache = join(project, "elm-stuff/0.19.1");
   const locked = "elm: elm-stuff/0.19.1/d.dat: openBinaryFile: resource busy (file is locked)";
   const diagnosticsAfter = async (failures) => {
     const globalBin = tempDir(t);
     const runs = join(globalBin, "runs");
-    installTool(globalBin, "elm", `echo run >> '${runs}'; [ $(wc -l < '${runs}') -gt ${failures} ] || { echo '${locked}' >&2; exit 1; }`);
+    installTool(
+      globalBin,
+      "elm",
+      `echo run >> '${runs}'
+[ ! -e '${cache}/d.dat' ] || { echo '${corrupt(join(cache, "i.dat"))}' >&2; exit 1; }
+[ $(wc -l < '${runs}') -gt ${failures} ] || { mkdir -p '${cache}'; echo > '${cache}/d.dat'; echo '${locked}' >&2; exit 1; }`
+    );
     const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
     const answer = await callTool(client, "elm_diagnostics", { file_path });
     return { ...answer, runs: readFileSync(runs, "utf-8").trim().split("\n").length };
@@ -1165,6 +1178,32 @@ test("a build whose compiler finds its own cache locked is run again, three time
   assert.equal(isError, true);
   assert.ok(text.includes(locked), text);
   assert.equal(runs, 3);
+});
+
+test("a build starts over where a compiler that was stopped left half of its cache", async (t) => {
+  const project = copyFixture(t);
+  const client = await connect(t, { cwd: project });
+  const diagnostics = () => callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") });
+  const clean = { text: "No errors or warnings", isError: false };
+  assert.deepEqual(await diagnostics(), clean);
+  // What another compiler keeps next to it is none of this one's
+  const lamdera = join(project, "elm-stuff/lamdera-1.5.1-0.19.3/d.dat");
+  mkdirSync(dirname(lamdera));
+  writeFileSync(lamdera, "");
+
+  const interfaces = join(project, "elm-stuff/0.19.1/i.dat");
+  truncateSync(interfaces, Math.floor(statSync(interfaces).size / 2));
+  assert.deepEqual(await diagnostics(), clean);
+  assert.ok(existsSync(lamdera));
+});
+
+test("a cache that stays corrupt is told in the words of the compiler", async (t) => {
+  const project = copyFixture(t);
+  const globalBin = tempDir(t);
+  installTool(globalBin, "elm", `echo '${corrupt("i.dat")}' >&2; exit 1`);
+  const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
+  const { text } = await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") });
+  assert.match(text, /CORRUPT CACHE: Try deleting elm-stuff\//);
 });
 
 test("a call the client cancelled does not keep the server once its input has closed", async (t) => {
