@@ -144,6 +144,34 @@ test("two calls for one project at the same time run one after the other", async
   assert.match(readFileSync(utils, "utf-8"), /^module Utils exposing \(formatTheName, welcome, helper\)$/m);
 });
 
+test("calls that read are answered while the compiler of another one runs, and a refactoring waits for its end", async (t) => {
+  const project = copyFixture(t);
+  const bin = tempDir(t);
+  const done = join(bin, "done");
+  installTool(bin, "elm", `until [ -e '${done}' ]; do sleep 0.05; done`);
+  const client = await connect(t, { cwd: project, env: { PATH: `${bin}:${process.env.PATH}` } });
+  const order = [];
+  const noted = async (name, call) => {
+    const { text } = await call;
+    order.push(name);
+    return text;
+  };
+  const symbols = () => callTool(client, "elm_symbols", { file_path: join(project, "src/Utils.elm") });
+
+  const report = noted("diagnostics", callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") }));
+  const before = noted("symbols", symbols());
+  const renamed = noted("rename", renameFormatName(client, project));
+  const after = noted("symbols again", symbols());
+  assert.match(await before, /^formatName \(Function\)/m);
+  assert.deepEqual(order, ["symbols"]);
+
+  writeFileSync(done, "");
+  assert.equal(await report, "No errors or warnings");
+  assert.match(await renamed, /Applied 6 edit\(s\)/);
+  assert.match(await after, /^shout \(Function\)/m);
+  assert.deepEqual(order, ["symbols", "diagnostics", "rename", "symbols again"]);
+});
+
 test("calls that arrive in one write take their turns in the order they were written", async (t) => {
   const project = copyFixture(t);
   const utils = join(project, "src/Utils.elm");

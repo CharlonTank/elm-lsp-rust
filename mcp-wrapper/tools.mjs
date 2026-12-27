@@ -361,28 +361,34 @@ function projectOf(args) {
 // How long elm-format may take. It runs in its project's turn, and a hung one would hold every later call.
 const FORMAT_TIMEOUT_MS = 30_000;
 
-// The last call for each project, by the real path of its root
+// The calls of each project, by the real path of its root: `written` settles when the last one that may
+// write has ended, `over` when they all have
 const turns = new Map();
+const NO_CALLS = { written: Promise.resolve(), over: Promise.resolve() };
 
 /**
- * Run a tool with its arguments. The calls for one project run one at a time,
- * in the order they came. Each one brings the index in step with the disk,
- * computes its edits from that and writes them. A second call that did the
- * same in between would write its edits into text the first has just changed.
+ * Run a tool with its arguments. A call that may write runs alone in its
+ * project, and the calls take their turns in the order they came. Each one
+ * brings the index in step with the disk, computes its edits from that and
+ * writes them. A second call that did the same in between would write its
+ * edits into text the first has just changed. Calls that only read run
+ * together, so that none waits for the compiler another one started.
  * A harness may send calls together, and an HTTP server has several clients.
  */
 export function runInTurn(tool, args) {
   const root = projectOf(args);
   if (root === null) return tool.run(args);
 
-  const call = (turns.get(root) ?? Promise.resolve()).then(() => tool.run(args));
-  const over = call.then(
+  const { written, over } = turns.get(root) ?? NO_CALLS;
+  const call = (tool.readOnly ? written : over).then(() => tool.run(args));
+  const ended = call.then(
     () => {},
     () => {}
   );
-  turns.set(root, over);
-  over.then(() => {
-    if (turns.get(root) === over) turns.delete(root);
+  const calls = { written: tool.readOnly ? written : ended, over: Promise.all([over, ended]).then(() => {}) };
+  turns.set(root, calls);
+  calls.over.then(() => {
+    if (turns.get(root) === calls) turns.delete(root);
   });
   return call;
 }
