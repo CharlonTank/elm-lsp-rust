@@ -10,7 +10,7 @@ import { readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
 import { toFileUri } from "../mcp-wrapper/workspace.mjs";
-import { copyFixture, installTool, tempDir } from "./support.mjs";
+import { copyFixture, installTool, runsUntil, tempDir } from "./support.mjs";
 
 const uriOf = (...segments) => toFileUri(join(...segments));
 
@@ -150,7 +150,7 @@ test("the other requests of a project are answered while its compiler runs", asy
   t.after(stopClients);
   const project = copyFixture(t);
   const done = join(tempDir(t), "done");
-  compileWith(t, `until [ -e '${done}' ]; do sleep 0.05; done`);
+  compileWith(t, runsUntil(done));
   const client = await ensureClient(project);
   let built = false;
 

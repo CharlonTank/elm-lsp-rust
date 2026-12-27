@@ -38,6 +38,7 @@ import {
   installTool,
   REPO,
   runNode,
+  runsUntil,
   SERVER,
   tempDir,
   wrapperCopy,
@@ -148,7 +149,7 @@ test("calls that read are answered while the compiler of another one runs, and a
   const project = copyFixture(t);
   const bin = tempDir(t);
   const done = join(bin, "done");
-  installTool(bin, "elm", `until [ -e '${done}' ]; do sleep 0.05; done`);
+  installTool(bin, "elm", runsUntil(done));
   const client = await connect(t, { cwd: project, env: { PATH: `${bin}:${process.env.PATH}` } });
   const order = [];
   const noted = async (name, call) => {

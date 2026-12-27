@@ -143,6 +143,15 @@ export function installTool(bin, name, script) {
   chmodSync(join(bin, name), 0o755);
 }
 
+/**
+ * The shell script of a tool that runs until the file `done` exists. A test
+ * that fails before it writes the file removes the directory at its end, and
+ * the tool ends with it.
+ */
+export function runsUntil(done) {
+  return `while [ -d '${dirname(done)}' ] && ! [ -e '${done}' ]; do sleep 0.05; done`;
+}
+
 // Put an executable shell script into dir/node_modules/.bin, as npm does for a project's tools.
 export function installLocalTool(dir, name, script) {
   installTool(join(dir, "node_modules", ".bin"), name, script);
