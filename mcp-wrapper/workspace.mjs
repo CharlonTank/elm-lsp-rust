@@ -5,6 +5,7 @@
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { fileURLToPath } from "url";
+import { assertNotCancelled } from "./cancellation.mjs";
 import { ToolError } from "./errors.mjs";
 
 /**
@@ -222,6 +223,7 @@ export function readForEdit(filePath) {
 // the types of the deployed versions under src/Evergreen and compares them with
 // what is deployed, so they stay as they are.
 export function writeEdited(files) {
+  assertNotCancelled();
   for (const [filePath] of files) {
     if (filePath.split(sep).includes("Evergreen")) {
       throw new ToolError(`The change reaches ${filePath}, which belongs to a deployed version, so no file was changed.`);

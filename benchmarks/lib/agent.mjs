@@ -21,6 +21,7 @@ export const BENCHMARK_SOURCES = [
   "benchmarks/bench.mjs",
   "benchmarks/lib",
   "mcp-wrapper/builds.mjs",
+  "mcp-wrapper/cancellation.mjs",
   "mcp-wrapper/doctor.mjs",
   "mcp-wrapper/errors.mjs",
   "mcp-wrapper/harnesses.mjs",

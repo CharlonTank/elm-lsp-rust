@@ -5,10 +5,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
+import { workFor } from "../mcp-wrapper/cancellation.mjs";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
-import { ElmLspClient } from "../mcp-wrapper/lsp-client.mjs";
+import { ElmLspClient, stopClients } from "../mcp-wrapper/lsp-client.mjs";
+import { tools } from "../mcp-wrapper/tools.mjs";
 import { applyWorkspaceEdit, projectDirectories, toFileUri } from "../mcp-wrapper/workspace.mjs";
 import { copyFixture, tempDir } from "./support.mjs";
 
@@ -106,4 +108,36 @@ test("a change that names a file outside the project, or one that is gone, chang
   await assert.rejects(apply(inside, gone), (error) => error instanceof ToolError && error.message.startsWith(`Cannot read ${gone}, so no file was changed. `));
   assert.equal(readFileSync(inside, "utf-8"), "old = 1\n");
   assert.equal(readFileSync(outside, "utf-8"), "old = 1\n");
+});
+
+// What a call says that was cancelled, though nobody listens any more
+const CANCELLED = new ToolError("The call was cancelled, so no file was changed.");
+
+test("edits that arrive after their call was cancelled are not written", async (t) => {
+  const file = join(tempDir(t), "Main.elm");
+  writeFileSync(file, "old = 1\n");
+  const client = { notifyFilesChanged: async () => assert.fail("no file was to be changed") };
+  const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
+  const harness = new AbortController();
+  const call = workFor(harness.signal, async () => {
+    // The language server works the edits out, and the harness gives up in the meantime
+    await new Promise(setImmediate);
+    return applyWorkspaceEdit({ [toFileUri(file)]: [rename] }, client, dirname(file));
+  });
+
+  harness.abort();
+  await assert.rejects(call, CANCELLED);
+  assert.equal(readFileSync(file, "utf-8"), "old = 1\n");
+});
+
+test("a diagram that arrives after its call was cancelled is not written", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const { run } = tools.find((tool) => tool.name === "elm_generate_erd");
+  const harness = new AbortController();
+  const call = workFor(harness.signal, () => run({ file_path: join(project, "src/Types.elm"), type_name: "User" }));
+
+  harness.abort();
+  await assert.rejects(call, CANCELLED);
+  assert.equal(existsSync(join(project, "erd.mmd")), false);
 });

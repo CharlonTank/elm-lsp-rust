@@ -480,7 +480,7 @@ function createMcpServer({ readOnly }) {
   }));
 
   // Validate synchronously so two calls that arrive together take their turns in arrival order.
-  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
     try {
       if (readOnly && params.name === "elm_edit") {
         throw new McpError(ErrorCode.InvalidParams, 'Tool "elm_edit" is disabled in --read-only mode');
@@ -523,10 +523,11 @@ function createMcpServer({ readOnly }) {
               return tool.run(validateArgs(tool.name, schema, mapped));
             },
           },
-          mapped
+          mapped,
+          signal
         );
       } else {
-        call = runInTurn(tool, validateArgs(tool.name, schema, mapped));
+        call = runInTurn(tool, validateArgs(tool.name, schema, mapped), signal);
       }
 
       runningCalls.add(call);

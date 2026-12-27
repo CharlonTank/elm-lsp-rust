@@ -173,6 +173,39 @@ test("calls that read are answered while the compiler of another one runs, and a
   assert.deepEqual(order, ["symbols", "diagnostics", "rename", "symbols again"]);
 });
 
+test("calls that are cancelled while they wait change no file and start no program", async (t) => {
+  const project = copyFixture(t);
+  const [main, utils] = [join(project, "src/Main.elm"), join(project, "src/Utils.elm")];
+  const bin = tempDir(t);
+  const [done, started] = [join(bin, "done"), join(bin, "started")];
+  installTool(bin, "elm", `echo "elm make $2" >> '${started}'\n${runsUntil(done)}`);
+  installTool(bin, "elm-format", `echo "elm-format $2" >> '${started}'`);
+  const client = await connect(t, { cwd: project, env: { PATH: `${bin}:${process.env.PATH}` } });
+  const before = sourcesOf(project);
+  const symbols = () => callTool(client, "elm_symbols", { file_path: utils });
+  const harness = new AbortController();
+  const givenUp = { signal: harness.signal };
+
+  const report = callTool(client, "elm_diagnostics", { file_path: main });
+  const waiting = [callTool(client, "elm_diagnostics", { file_path: utils }, givenUp)];
+  const answered = symbols();
+  waiting.push(
+    callTool(client, "elm_rename", { file: utils, old_name: "formatName", new_name: "shout" }, givenUp),
+    callTool(client, "elm_format", { file_path: utils }, givenUp)
+  );
+  // By then one of them waits for the compiler of the first call, and two for their turns
+  await answered;
+  harness.abort();
+  await Promise.all(waiting.map((call) => assert.rejects(call, /abort/i)));
+
+  writeFileSync(done, "");
+  assert.equal((await report).text, "No errors or warnings");
+  // The turn of this call comes after theirs
+  assert.match((await symbols()).text, /^formatName \(Function\)/m);
+  assert.deepEqual(sourcesOf(project), before);
+  assert.equal(readFileSync(started, "utf-8"), `elm make ${main}\n`);
+});
+
 test("calls that arrive in one write take their turns in the order they were written", async (t) => {
   const project = copyFixture(t);
   const utils = join(project, "src/Utils.elm");

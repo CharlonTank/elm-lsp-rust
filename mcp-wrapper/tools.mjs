@@ -15,6 +15,7 @@ import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSyn
 import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
 import { z } from "zod";
+import { assertNotCancelled, workFor } from "./cancellation.mjs";
 import { ToolError } from "./errors.mjs";
 import { checkKeptTypes } from "./kept-types.mjs";
 import { ensureClient } from "./lsp-client.mjs";
@@ -374,13 +375,18 @@ const NO_CALLS = { written: Promise.resolve(), over: Promise.resolve() };
  * edits into text the first has just changed. Calls that only read run
  * together, so that none waits for the compiler another one started.
  * A harness may send calls together, and an HTTP server has several clients.
+ * A call that `signal` cancels before its turn does not run at all.
  */
-export function runInTurn(tool, args) {
+export function runInTurn(tool, args, signal) {
   const root = projectOf(args);
   if (root === null) return tool.run(args);
 
   const { written, over } = turns.get(root) ?? NO_CALLS;
-  const call = (tool.readOnly ? written : over).then(() => tool.run(args));
+  const call = workFor(signal, async () => {
+    await (tool.readOnly ? written : over);
+    assertNotCancelled();
+    return tool.run(args);
+  });
   const ended = call.then(
     () => {},
     () => {}
@@ -962,6 +968,7 @@ export const tools = [
         throw new ToolError(`Failed to generate ERD: ${result?.error || "Unknown error"}`);
       }
 
+      assertNotCancelled();
       const erdPath = join(workspaceRoot, "erd.mmd");
       writeFileSync(erdPath, result.mermaid, "utf-8");
 

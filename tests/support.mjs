@@ -117,12 +117,13 @@ const READ_ONLY_LEGACY = new Set([
   "elm_prepare_remove_field",
 ]);
 
-export async function callTool(client, name, args) {
+// The options are those of a request in the SDK, such as the signal that cancels it.
+export async function callTool(client, name, args, options) {
   const dispatcher = READ_ONLY_LEGACY.has(name) ? "elm_query" : "elm_edit";
   const payload = MCP_TOOLS.has(name)
     ? { name, arguments: args }
     : { name: dispatcher, arguments: { action: name, ...(args !== undefined && { params: args }) } };
-  const result = await client.callTool(payload);
+  const result = await client.callTool(payload, undefined, options);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }
 
