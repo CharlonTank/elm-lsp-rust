@@ -8,10 +8,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawnSync } from "child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import { callTool, connect, REPO, tempDir } from "./support.mjs";
+import { callTool, connect, elmMake, REPO, tempDir } from "./support.mjs";
 
 const ELM_JSON = readFileSync(join(REPO, "tests/fixture/elm.json"), "utf-8");
 
@@ -902,8 +901,8 @@ function packageWith(t, exposed) {
 
 // Whether the package builds as the compiler builds it for its users, every exposed module in it
 function assertPackageBuilds(project) {
-  const built = spawnSync("elm", ["make", "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
-  assert.equal(built.status, 0, built.stdout + built.stderr);
+  const { status, stdout, stderr } = elmMake(project);
+  assert.equal(status, 0, stdout + stderr);
 }
 
 test("a module rename and a module move change the module's name where a package lists the modules it exposes", async (t) => {

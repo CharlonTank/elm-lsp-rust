@@ -5,7 +5,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { execFile, spawn } from "child_process";
+import { execFile, spawn, spawnSync } from "child_process";
 import { once } from "events";
 import { createServer } from "net";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
@@ -135,6 +135,20 @@ export function runNode(script, args = [], { cwd, env, input } = {}) {
     });
     child.stdin.end(input);
   });
+}
+
+/**
+ * Build files of a project with elm, or the package that it is. On a busy
+ * machine elm can stop because one of its threads finds a file of the cache
+ * locked by another one. That says nothing about the code, so it starts over
+ * without the cache then, three times at most.
+ */
+export function elmMake(project, ...files) {
+  for (let left = 3; ; left--) {
+    const built = spawnSync("elm", ["make", ...files, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
+    if (left === 1 || !built.stderr.includes("resource busy (file is locked)")) return built;
+    rmSync(join(project, "elm-stuff"), { recursive: true, force: true });
+  }
 }
 
 // Put an executable shell script called `name` into the directory `bin`.
