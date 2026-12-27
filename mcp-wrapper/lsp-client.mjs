@@ -43,6 +43,14 @@ const compilerTimedOut = () =>
     : "It goes on in the background after this command ends. " +
       "Wait for it to end before you ask for diagnostics again, because each call starts a compiler of its own");
 
+// What a call says when its time runs out while the language server is still reading the project. The
+// server goes on with the index, and the next call finds it done or waits for it.
+const readingTimedOut = () =>
+  `The language server did not finish reading the project within ${REQUEST_TIMEOUT_MS / 1000} seconds, so nothing was done. ` +
+  (serversStay
+    ? "It goes on. Make the same call again: it waits for that work instead of starting over"
+    : "It stopped with this command. Run the command again when the machine is less busy");
+
 // A language server that no call has used for this long is stopped. The next call starts it again.
 export const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -191,15 +199,16 @@ export class ElmLspClient {
     this.process.stdin.write(header + content);
   }
 
-  // A request that runs the compiler goes on in the server after its wait is over
-  sendRequest(method, params, { runsCompiler = false } = {}) {
+  // A request that runs the compiler goes on in the server after its wait is over.
+  // `timedOut` is what the call says then.
+  sendRequest(method, params, { runsCompiler = false, timedOut = () => `Request ${method} timed out` } = {}) {
     return new Promise((resolve, reject) => {
       const id = ++this.requestId;
       this.sendMessage({ jsonrpc: "2.0", id, method, params });
 
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id);
-        reject(new ToolError(runsCompiler ? compilerTimedOut() : `Request ${method} timed out`));
+        reject(new ToolError(timedOut()));
         if (runsCompiler) this.lateCompile = id;
       }, REQUEST_TIMEOUT_MS);
       this.pendingRequests.set(id, { resolve, reject, timer });
@@ -332,7 +341,7 @@ export class ElmLspClient {
       const answer = this.sendRequest(
         "workspace/executeCommand",
         { command: "elm.getDiagnostics", arguments: [uri] },
-        { runsCompiler: true }
+        { runsCompiler: true, timedOut: compilerTimedOut }
       );
       return { answer, ended: answer.then(() => {}, () => this.lateCompileEnd()) };
     });
@@ -346,11 +355,8 @@ export class ElmLspClient {
     });
   }
 
-  async executeCommand(command, args) {
-    const result = await this.sendRequest("workspace/executeCommand", {
-      command,
-      arguments: args,
-    });
+  async executeCommand(command, args, options) {
+    const result = await this.sendRequest("workspace/executeCommand", { command, arguments: args }, options);
     // A server built before the command existed does not know it
     if (result?.error?.startsWith("Unknown command")) throw new ToolError(OLDER_BINARY);
     return result;
@@ -358,13 +364,13 @@ export class ElmLspClient {
 
   /**
    * Have the server compare its index with the project's source files and read
-   * the ones that changed. It reads them once, when it starts. An agent edits,
-   * creates and deletes files with its own tools between calls, and a
+   * the ones that changed, or all of them where it has no index yet. An agent
+   * edits, creates and deletes files with its own tools between calls, and a
    * refactoring computed from the old text would put its edits in the wrong
    * places.
    */
   async syncWithDisk() {
-    const result = await this.executeCommand("elm.syncWithDisk", []);
+    const result = await this.executeCommand("elm.syncWithDisk", [], { timedOut: readingTimedOut });
     // The server says why it has no index, for instance an elm.json it cannot read
     if (!result?.synced) throw new ToolError(result?.error);
   }

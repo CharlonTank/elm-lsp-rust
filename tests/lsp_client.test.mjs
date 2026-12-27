@@ -53,6 +53,28 @@ test("the index of a project is built for the first call that has a use for it",
   assert.ok((await uses(client)).codeCount > 0);
 });
 
+test("a call whose time runs out while the project is read leaves the index to the next call", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = copyFixture(t);
+  const client = await ensureClient(project, { indexed: false });
+
+  // A frozen server stands for one that reads a large project on a busy machine
+  client.process.kill("SIGSTOP");
+  const late = ensureClient(project);
+  await requestSent(client);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, {
+    message:
+      "The language server did not finish reading the project within 30 seconds, so nothing was done. " +
+      "It goes on. Make the same call again: it waits for that work instead of starting over",
+  });
+
+  client.process.kill("SIGCONT");
+  assert.equal(await ensureClient(project), client);
+  assert.ok((await symbolNames(client, join(project, "src/Types.elm"))).includes("defaultUser"));
+});
+
 test("each project gets its own language server", async (t) => {
   t.after(stopClients);
   const [one, two] = [copyFixture(t, "one"), copyFixture(t, "two")];
