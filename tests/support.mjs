@@ -168,10 +168,11 @@ async function freePort() {
 }
 
 // Start the MCP server over HTTP and connect a client to it. The nodeArgs are for Node.js itself.
-export async function connectOverHttp(t, { args = [], nodeArgs = [] } = {}) {
+export async function connectOverHttp(t, { args = [], nodeArgs = [], env } = {}) {
   const port = await freePort();
   const server = spawn(process.execPath, [...nodeArgs, SERVER, "--http", "--port", String(port), ...args], {
     stdio: ["ignore", "pipe", "ignore"],
+    env,
   });
   t.after(() => server.kill());
   // The server prints its address once it accepts connections

@@ -26,7 +26,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { SESSION_IDLE_MS } from "../mcp-wrapper/sessions.mjs";
+import { KEEP_ALIVE_MS, SESSION_IDLE_MS } from "../mcp-wrapper/sessions.mjs";
 import { PATH_ARGUMENTS, tools } from "../mcp-wrapper/tools.mjs";
 import {
   callTool,
@@ -1267,12 +1267,15 @@ for (const host of ["127.0.0.1", "127.1"]) {
   });
 }
 
+// The arguments that have Node.js run a timer of `ms` milliseconds after a moment
+function hurried(timer, ms) {
+  const hurry = `const start = globalThis.${timer};
+    globalThis.${timer} = (run, ms, ...rest) => start(run, ms === ${ms} ? 100 : ms, ...rest);`;
+  return ["--import", `data:text/javascript,${encodeURIComponent(hurry)}`];
+}
+
 test("the HTTP server forgets the session of a client that is gone, and keeps that of one that listens", async (t) => {
-  // In this server the time a session may be idle is over after a moment
-  const hurry = `const wait = globalThis.setTimeout;
-    globalThis.setTimeout = (run, ms, ...rest) => wait(run, ms === ${SESSION_IDLE_MS} ? 100 : ms, ...rest);`;
-  const nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent(hurry)}`];
-  const { client, port } = await connectOverHttp(t, { nodeArgs });
+  const { client, port } = await connectOverHttp(t, { nodeArgs: hurried("setTimeout", SESSION_IDLE_MS) });
   const post = (message, headers = {}) =>
     fetch(`http://127.0.0.1:${port}/mcp`, {
       method: "POST",
@@ -1299,6 +1302,46 @@ test("the HTTP server forgets the session of a client that is gone, and keeps th
 
   // The client that connected first has been listening all along
   assert.equal((await client.listTools()).tools.length, 7);
+});
+
+// Without them the test would wait for good
+test("a stream of the HTTP server that has nothing to say gives signs of life", { timeout: 30_000 }, async (t) => {
+  const project = copyFixture(t);
+  const bin = tempDir(t);
+  const done = join(bin, "done");
+  installTool(bin, "elm", runsUntil(done));
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const { port } = await connectOverHttp(t, { nodeArgs: hurried("setInterval", KEEP_ALIVE_MS), env });
+  const send = async (method, headers, message) => {
+    const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method,
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
+      body: message && JSON.stringify({ jsonrpc: "2.0", ...message }),
+    });
+    assert.equal(response.status, 200);
+    return response;
+  };
+  const opened = await send("POST", {}, {
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "listener", version: "1" } },
+  });
+  await opened.text();
+  const session = { "Mcp-Session-Id": opened.headers.get("mcp-session-id") };
+  const nextOf = async (reader) => Buffer.from((await reader.read()).value ?? "").toString();
+
+  // The stream on which a client listens for messages, and the one that answers a long call
+  const listening = (await send("GET", session)).body.getReader();
+  const params = { name: "elm_query", arguments: { action: "diagnostics", params: { file: join(project, "src/Main.elm") } } };
+  const answering = (await send("POST", session, { id: 2, method: "tools/call", params })).body.getReader();
+  for (const reader of [listening, answering, listening]) {
+    assert.equal(await nextOf(reader), ": keep-alive\n\n");
+  }
+
+  writeFileSync(done, "");
+  let rest = "";
+  for (let part = await nextOf(answering); part; part = await nextOf(answering)) rest += part;
+  assert.match(rest.replaceAll(": keep-alive\n\n", ""), /^event: message\ndata: .*No errors or warnings.*\n\n$/);
 });
 
 test("a port that is taken is reported in one line", async (t) => {
