@@ -99,9 +99,9 @@ function locate(filePath) {
 }
 
 // locate(), plus a language server running for that project.
-async function connect(filePath) {
+async function connect(filePath, options) {
   const { absPath, workspaceRoot } = locate(filePath);
-  const client = await ensureClient(workspaceRoot);
+  const client = await ensureClient(workspaceRoot, options);
   return { client, uri: toFileUri(absPath), absPath, workspaceRoot };
 }
 
@@ -518,7 +518,8 @@ export const tools = [
       "A test module under tests/ is built as elm-test builds it, with the modules in tests/ and the test-dependencies of elm.json.",
     input: { file_path: elmFile() },
     async run({ file_path }) {
-      const { client, uri, workspaceRoot } = await connect(file_path);
+      // The compiler reads the project itself
+      const { client, uri, workspaceRoot } = await connect(file_path, { indexed: false });
 
       const result = await client.getDiagnostics(uri);
       // Without a verdict from the compiler the answer must not read like a clean build

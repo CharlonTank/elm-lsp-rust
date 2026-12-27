@@ -42,6 +42,17 @@ test("concurrent calls for one project share one language server", async (t) => 
   assert.equal(first, second);
 });
 
+test("the index of a project is built for the first call that has a use for it", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const uses = (client) => client.executeCommand("elm.leftovers", ["formatName"]);
+
+  const client = await ensureClient(project, { indexed: false });
+  assert.match((await uses(client)).error, /not initialized/);
+  assert.equal(await ensureClient(project), client);
+  assert.ok((await uses(client)).codeCount > 0);
+});
+
 test("each project gets its own language server", async (t) => {
   t.after(stopClients);
   const [one, two] = [copyFixture(t, "one"), copyFixture(t, "two")];

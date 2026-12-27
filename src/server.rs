@@ -13,7 +13,8 @@ use crate::document::{Document, ElmSymbol};
 use crate::parallel::in_parallel;
 use crate::parser::ElmParser;
 use crate::workspace::{
-    FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace, FILES_PER_GROUP,
+    unreadable_elm_json, FieldUsageType, Namespace, PrepareAddVariantResult, Target, Workspace,
+    FILES_PER_GROUP,
 };
 
 /// The argument of a command at this place. One that is missing reads as null.
@@ -516,19 +517,26 @@ impl LanguageServer for ElmLanguageServer {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         tracing::info!("initialize: received request");
 
+        // A client can leave the index to its first elm.syncWithDisk: a build needs none
+        let index_on_sync = params
+            .initialization_options
+            .is_some_and(|options| options["indexOnSync"] == true);
+
         // Index the project if the client names its directory
         if let Some(path) = params.root_uri.and_then(|uri| uri.to_file_path().ok()) {
-            let mut workspace = Workspace::new(path.clone());
             if let Ok(mut root) = self.root.write() {
-                *root = Some(path);
+                *root = Some(path.clone());
             }
-            match workspace.initialize() {
-                Ok(()) => {
-                    if let Ok(mut ws) = self.workspace.write() {
-                        *ws = Some(workspace);
+            if !index_on_sync {
+                let mut workspace = Workspace::new(path);
+                match workspace.initialize() {
+                    Ok(()) => {
+                        if let Ok(mut ws) = self.workspace.write() {
+                            *ws = Some(workspace);
+                        }
                     }
+                    Err(e) => tracing::error!("Failed to initialize workspace: {}", e),
                 }
-                Err(e) => tracing::error!("Failed to initialize workspace: {}", e),
             }
         }
 
@@ -899,11 +907,7 @@ impl LanguageServer for ElmLanguageServer {
                         if let Err(e) = read {
                             // An index built from another elm.json would answer for a project that no longer is
                             *ws = None;
-                            return not_synced(format!(
-                                "Cannot read {}: {}.",
-                                root.join("elm.json").display(),
-                                e
-                            ));
+                            return not_synced(unreadable_elm_json(&root, e));
                         }
                         fresh.adopt(&kept);
                         kept.clear();

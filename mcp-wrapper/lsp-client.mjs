@@ -75,8 +75,9 @@ export class ElmLspClient {
     this.onExit = () => {};
   }
 
-  // Spawn the server and complete the LSP handshake.
-  start() {
+  // Spawn the server and complete the LSP handshake. With `indexOnSync` the first syncWithDisk()
+  // builds the index, so that a call which needs none does not wait for it.
+  start({ indexOnSync = false } = {}) {
     this.started = new Promise((resolve, reject) => {
       if (!existsSync(RUST_LSP_PATH)) {
         reject(new ToolError(`Rust LSP binary not found at ${RUST_LSP_PATH}. Run node scripts/setup.mjs to build it.`));
@@ -122,6 +123,7 @@ export class ElmLspClient {
         processId: process.pid,
         rootUri: toFileUri(this.workspaceRoot),
         capabilities: {},
+        initializationOptions: { indexOnSync },
       })
         .then(() => this.sendNotification("initialized", {}))
         .then(resolve, reject);
@@ -401,9 +403,11 @@ const clients = new Map(); // workspace root -> ElmLspClient
 
 /**
  * The language server for a project, with its index in step with the
- * project's files as they are on disk right now.
+ * project's files as they are on disk right now. A call that has no use for
+ * the index says so: on a large project it takes seconds to build and
+ * hundreds of megabytes to keep.
  */
-export async function ensureClient(workspaceRoot) {
+export async function ensureClient(workspaceRoot, { indexed = true } = {}) {
   let client = clients.get(workspaceRoot);
   if (!client) {
     client = new ElmLspClient(workspaceRoot);
@@ -415,12 +419,12 @@ export async function ensureClient(workspaceRoot) {
       }
     };
     client.onExit = forget;
-    client.start().catch(forget);
+    client.start({ indexOnSync: true }).catch(forget);
   }
 
   await client.started;
   client.keepAlive();
-  await client.syncWithDisk();
+  if (indexed) await client.syncWithDisk();
   return client;
 }
 

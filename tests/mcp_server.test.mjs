@@ -615,6 +615,21 @@ test("only elm_diagnostics runs the compiler", async (t) => {
   assert.equal(readFileSync(runs, "utf-8"), "run\n");
 });
 
+test("elm_diagnostics leaves the project to the compiler, which needs no index of it", async (t) => {
+  const project = copyFixture(t);
+  const utils = join(project, "src/Utils.elm");
+  // No module imports this file, and no index is complete without it
+  const stray = join(project, "src/Stray.elm");
+  writeFileSync(stray, Buffer.from([0xff]));
+  const client = await connect(t, { cwd: tempDir(t) });
+
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: utils }), { text: "No errors or warnings", isError: false });
+  assert.deepEqual(await callTool(client, "elm_symbols", { file_path: utils }), {
+    text: `Cannot read ${stray}: stream did not contain valid UTF-8.`,
+    isError: true,
+  });
+});
+
 test("with --project-tools, tools at the root of a monorepo are found from the Elm project inside it", async (t) => {
   const project = copyFixture(t, "client");
   const monorepo = dirname(project);
@@ -2150,7 +2165,10 @@ test("while elm.json cannot be read every tool says so, and the index is built o
 
   // Broken again while the server is running
   writeFileSync(elmJson, "{");
-  assert.ok((await usesOfFormatName(client)).text.startsWith(`Cannot read ${elmJson}: `));
+  const unread = await usesOfFormatName(client);
+  assert.ok(unread.text.startsWith(`Cannot read ${elmJson}: `), unread.text);
+  // The compiler answers such an elm.json with an internal error
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Utils.elm") }), unread);
   // There and not readable as text is no missing elm.json, whose modules would be looked for in src
   writeFileSync(elmJson, Buffer.from([0xff, 0xfe]));
   assert.equal((await usesOfFormatName(client)).text, `Cannot read ${elmJson}: stream did not contain valid UTF-8.`);
@@ -2158,7 +2176,7 @@ test("while elm.json cannot be read every tool says so, and the index is built o
   assert.deepEqual(await usesOfFormatName(client), found);
 });
 
-test("while a source file cannot be read every tool says so, and the file is indexed once it can", async (t) => {
+test("while a source file cannot be read every tool that goes by the index says so, and the file is indexed once it can", async (t) => {
   const project = copyFixture(t);
   const main = join(project, "src/Main.elm");
   const utils = join(project, "src/Utils.elm");
@@ -2195,7 +2213,7 @@ test("while a source file cannot be read every tool says so, and the file is ind
   assert.equal((await rename(client, "shout", "formatName")).text, `Cannot read ${main}: stream did not contain valid UTF-8.`);
 });
 
-test("while a directory of sources cannot be listed every tool says so", { skip: asRoot }, async (t) => {
+test("while a directory of sources cannot be listed every tool that goes by the index says so", { skip: asRoot }, async (t) => {
   const project = copyFixture(t);
   const utils = join(project, "src/Utils.elm");
   const hidden = join(project, "src/Hidden");

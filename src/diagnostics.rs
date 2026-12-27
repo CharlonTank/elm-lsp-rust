@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
-use crate::workspace::{compilers_for, TEST_DIRECTORY};
+use crate::workspace::{compilers_for, unreadable_elm_json, TEST_DIRECTORY};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -102,16 +102,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The compilers to try for a project, in order. A Lamdera project needs
-/// `lamdera`. Every other project is built with `elm`, the compiler its
-/// elm.json names and its node_modules may pin. The other one is a
-/// stand-in for a machine that has only one of them installed.
-fn compilers_of(workspace_root: &Path) -> [&'static str; 2] {
-    let elm_json = std::fs::read_to_string(workspace_root.join("elm.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .unwrap_or_default();
-    compilers_for(&elm_json)
+/// The elm.json of a project. A build starts with it, because the compiler
+/// answers one that is no JSON with an internal error that names no file.
+fn elm_json_of(workspace_root: &Path) -> Result<serde_json::Value, NoVerdict> {
+    std::fs::read_to_string(workspace_root.join("elm.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+        .map_err(|reason| NoVerdict::Other(unreadable_elm_json(workspace_root, reason)))
 }
 
 /// What the compiler says when it opens a file of its cache that another of
@@ -138,8 +135,9 @@ fn built(mut build: impl FnMut() -> Option<Output>) -> Option<Output> {
 
 /// Run elm/lamdera make on a file and report what the compiler said.
 ///
-/// An `Err` means there is no verdict: no compiler could be started, or
-/// its report could not be read. That must never look like a clean build.
+/// An `Err` means there is no verdict: elm.json could not be read, no
+/// compiler could be started, or its report could not be read. That must
+/// never look like a clean build.
 pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileReport, NoVerdict> {
     let file_path = file_uri
         .to_file_path()
@@ -147,12 +145,13 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
         .to_string_lossy()
         .to_string();
 
+    let elm_json = elm_json_of(workspace_root)?;
     // A test module is built where its imports can be found
-    let build_root = test_project_for(workspace_root, &file_path)?
+    let build_root = test_project_for(workspace_root, &elm_json, &file_path)?
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
     // The first compiler that can be started does the build
-    let output = compilers_of(workspace_root)
+    let output = compilers_for(&elm_json)
         .into_iter()
         .find_map(|compiler| {
             built(|| {
@@ -182,7 +181,11 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
 /// test module runs in a project of its own under elm-stuff, where elm-test
 /// has its own too, whose elm.json adds those two the way elm-test does. Its
 /// paths are relative, so every copy of a repository has the same elm.json.
-fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoVerdict> {
+fn test_project_for(
+    root: &Path,
+    elm_json: &serde_json::Value,
+    file_path: &str,
+) -> Result<Option<PathBuf>, NoVerdict> {
     let tests = root.join(TEST_DIRECTORY);
     let file = Path::new(file_path);
     let under = |dir: &Path| {
@@ -192,16 +195,6 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
     if !under(&tests) {
         return Ok(None);
     }
-    let unreadable = |reason: String| {
-        NoVerdict::Other(format!(
-            "{} is a test module, and elm.json could not be read to build it: {}",
-            file_path, reason
-        ))
-    };
-    let text =
-        std::fs::read_to_string(root.join("elm.json")).map_err(|e| unreadable(e.to_string()))?;
-    let mut elm_json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| unreadable(e.to_string()))?;
     let listed: Vec<String> = elm_json
         .get("source-directories")
         .and_then(|dirs| dirs.as_array())
@@ -223,6 +216,7 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
         )));
     }
 
+    let mut elm_json = elm_json.clone();
     // An absolute path stays what it is when it is joined
     let directories: Vec<String> = listed
         .iter()
@@ -264,8 +258,7 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
 
     // The compiler keeps its cache here between builds
     let directory = root.join("elm-stuff").join("elm-lsp-tests");
-    let generated =
-        serde_json::to_string_pretty(&elm_json).map_err(|e| unreadable(e.to_string()))?;
+    let generated = format!("{elm_json:#}");
     let cannot_write = |e: std::io::Error| {
         NoVerdict::Other(format!(
             "{} is a test module, and the project to build it in could not be written at {}: {}",
@@ -434,13 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn test_unreadable_elm_json_falls_back_to_elm_first() {
+    fn test_a_build_names_an_elm_json_that_cannot_be_read() {
         let missing = tempfile::tempdir().unwrap();
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join("elm.json"), "not json").unwrap();
 
         for dir in [&missing, &broken] {
-            assert_eq!(compilers_of(dir.path()), ["elm", "lamdera"]);
+            let main = Url::from_file_path(dir.path().join("src/Main.elm")).unwrap();
+            let problem = get_diagnostics(dir.path(), &main).unwrap_err().to_string();
+            let named = format!("Cannot read {}: ", dir.path().join("elm.json").display());
+            assert!(problem.starts_with(&named), "{}", problem);
         }
     }
 }
