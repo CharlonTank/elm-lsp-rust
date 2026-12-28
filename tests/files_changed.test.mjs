@@ -114,13 +114,12 @@ test("a large change goes in messages of FILES_CHANGED_MAX_BYTES at most, in its
   ]);
 });
 
-// A client whose server answers each elm.filesChanged with `answer`, and
-// which keeps the notifications it would send
+// A client whose server answers each command with `answer`, and which keeps
+// the notifications it would send
 function standIn(answer) {
   const client = new ElmLspClient("/nowhere");
   const notifications = [];
-  let requests = 0;
-  client.sendRequest = async () => answer(++requests);
+  client.sendRequest = async (method, { command }) => answer(command);
   client.sendNotification = (method, params) => notifications.push([method, params.textDocument.uri]);
   return { client, notifications };
 }
@@ -141,7 +140,8 @@ test("a server that does not know elm.filesChanged is told by didChange", async 
 test("written files stay written and reported where the server cannot be told of them", async (t) => {
   const project = copyFixture(t);
   const main = join(project, "src/Main.elm");
-  const { client } = standIn(() => {
+  const { client } = standIn((command) => {
+    if (command === "elm.changedOnDisk") return { changed: [] };
     throw new ToolError("Request workspace/executeCommand timed out");
   });
   const before = readFileSync(main, "utf-8");

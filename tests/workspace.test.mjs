@@ -15,6 +15,9 @@ import { tools } from "../mcp-wrapper/tools.mjs";
 import { applyWorkspaceEdit, projectDirectories, toFileUri } from "../mcp-wrapper/workspace.mjs";
 import { copyFixture, tempDir } from "./support.mjs";
 
+// A language server as a change of files needs it, where nobody else writes any
+const quiet = (notifyFilesChanged = async () => {}) => ({ changedOnDisk: async () => [], notifyFilesChanged });
+
 test("the wrapper spells a file URI exactly as the language server does", async (t) => {
   // Every printable ASCII character a directory name can hold, and some that are not ASCII
   const ascii = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).filter((c) => c !== "/");
@@ -43,13 +46,14 @@ test("the files that a refactoring writes reach the language server's index", as
   const sent = [];
   const execute = client.executeCommand.bind(client);
   client.executeCommand = (command, args) => {
-    sent.push([command, args[0].map?.((file) => file.uri)]);
+    sent.push([command, args[0].map?.((file) => file.uri ?? toFileUri(file)).sort()]);
     return execute(command, args);
   };
   const applied = await applyWorkspaceEdit(changes, client, project);
   assert.deepEqual(applied.map(({ path }) => path).sort(), [main, utils].sort());
   // Both files in one message
-  assert.deepEqual(sent.map(([command, uris]) => [command, uris?.sort()]), [["elm.filesChanged", [toFileUri(main), toFileUri(utils)].sort()]]);
+  const both = [toFileUri(main), toFileUri(utils)].sort();
+  assert.deepEqual(sent, [["elm.changedOnDisk", both], ["elm.filesChanged", both]]);
 
   // The open file's symbols and the index of the other file have the new text
   const symbols = (await client.getSymbols(toFileUri(utils))).map((symbol) => symbol.name);
@@ -64,7 +68,7 @@ test("an edit listed under two spellings of one file is applied once", async (t)
   const file = join(root, "Main.elm");
   writeFileSync(file, "old = 1\nmain = old\n");
   const told = [];
-  const client = { notifyFilesChanged: async (files) => told.push(...files.map(([filePath]) => toFileUri(filePath))) };
+  const client = quiet(async (files) => told.push(...files.map(([filePath]) => toFileUri(filePath))));
   const rename = (line, character) => ({
     range: { start: { line, character }, end: { line, character: character + 3 } },
     newText: "fresh",
@@ -94,7 +98,7 @@ test("a change that names a file outside the project, or one that is gone, chang
   mkdirSync(dirname(outside));
   writeFileSync(inside, "old = 1\n");
   writeFileSync(outside, "old = 1\n");
-  const client = { notifyFilesChanged: async () => assert.fail("no file was to be changed") };
+  const client = quiet(async () => assert.fail("no file was to be changed"));
   const rename = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" }];
   const apply = (...files) => applyWorkspaceEdit(Object.fromEntries(files.map((file) => [toFileUri(file), rename])), client, root);
 
@@ -115,7 +119,7 @@ test("the server has time for other calls while it reads and writes the files of
   const root = tempDir(t);
   const files = Array.from({ length: 200 }, (_, i) => join(root, `Module${i}.elm`));
   for (const file of files) writeFileSync(file, "old = 1\n");
-  const client = { notifyFilesChanged: async () => {} };
+  const client = quiet();
   const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
 
   let turns = 0;
@@ -124,8 +128,8 @@ test("the server has time for other calls while it reads and writes the files of
     next = setImmediate(count);
   };
   let next = setImmediate(count);
+  t.after(() => clearImmediate(next));
   const applied = await applyWorkspaceEdit(Object.fromEntries(files.map((file) => [toFileUri(file), [rename]])), client, root);
-  clearImmediate(next);
 
   assert.deepEqual(applied, files.map((path) => ({ path, edits: 1 })));
   for (const file of files) assert.equal(readFileSync(file, "utf-8"), "fresh = 1\n");
@@ -138,7 +142,7 @@ const CANCELLED = new ToolError("The call was cancelled, so no file was changed.
 test("edits that arrive after their call was cancelled are not written", async (t) => {
   const file = join(tempDir(t), "Main.elm");
   writeFileSync(file, "old = 1\n");
-  const client = { notifyFilesChanged: async () => assert.fail("no file was to be changed") };
+  const client = quiet(async () => assert.fail("no file was to be changed"));
   const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
   const harness = new AbortController();
   const call = workFor(harness.signal, async () => {

@@ -16,7 +16,7 @@ import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
 import { z } from "zod";
 import { assertNotCancelled, workFor } from "./cancellation.mjs";
-import { ToolError } from "./errors.mjs";
+import { FilesChangedError, ToolError } from "./errors.mjs";
 import { checkKeptTypes } from "./kept-types.mjs";
 import { ensureClient } from "./lsp-client.mjs";
 import { moveFunction, sharedLinesError, signatureBelowError, unreadError } from "./move-function.mjs";
@@ -362,6 +362,22 @@ function projectOf(args) {
 // How long elm-format may take. It runs in its project's turn, and a hung one would hold every later call.
 const FORMAT_TIMEOUT_MS = 30_000;
 
+// How often a call computes its change, where somebody else writes to the same files every time
+const MOST_STARTS = 3;
+
+// Run a tool, and again where its change was for files that somebody else wrote in the meantime. None is
+// written then.
+async function runOnSteadyFiles(tool, args) {
+  for (let start = 1; ; start++) {
+    try {
+      return await tool.run(args);
+    } catch (error) {
+      if (!(error instanceof FilesChangedError) || start === MOST_STARTS) throw error;
+      assertNotCancelled();
+    }
+  }
+}
+
 // The calls of each project, by the real path of its root: `written` settles when the last one that may
 // write has ended, `over` when they all have
 const turns = new Map();
@@ -385,7 +401,7 @@ export function runInTurn(tool, args, signal) {
   const call = workFor(signal, async () => {
     await (tool.readOnly ? written : over);
     assertNotCancelled();
-    return tool.run(args);
+    return runOnSteadyFiles(tool, args);
   });
   const ended = call.then(
     () => {},

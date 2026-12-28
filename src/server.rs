@@ -73,6 +73,7 @@ const CMD_UNREAD_RANGES: &str = "elm.unreadRanges";
 const CMD_LOCATE: &str = "elm.locate";
 const CMD_LEFTOVERS: &str = "elm.leftovers";
 const CMD_FILES_CHANGED: &str = "elm.filesChanged";
+const CMD_CHANGED_ON_DISK: &str = "elm.changedOnDisk";
 const CMD_KEPT_TYPES_CHANGED: &str = "elm.keptTypesChanged";
 
 /// A file whose new text the client sends with `elm.filesChanged`
@@ -1324,6 +1325,14 @@ impl LanguageServer for ElmLanguageServer {
                 let count = files.len();
                 self.take_in_files(files.into_iter().map(IngestItem::Memory).collect());
                 Ok(Some(json!({ "changed": count })))
+            }
+            CMD_CHANGED_ON_DISK => {
+                // Expected arguments: [paths]. The reply has "changed", those of the files that
+                // somebody has written or deleted since the last elm.syncWithDisk.
+                let paths: Vec<PathBuf> = argument(&params, 0)?;
+                let changed =
+                    self.with_workspace(|workspace| Ok(workspace.changed_on_disk(&paths)));
+                Ok(Some(json!({ "changed": changed.unwrap_or_default() })))
             }
             CMD_KEPT_TYPES_CHANGED => {
                 // Expected arguments: [changes], the edits of a refactoring by file, before they are made

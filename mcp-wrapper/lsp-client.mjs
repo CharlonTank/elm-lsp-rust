@@ -366,6 +366,12 @@ export class ElmLspClient {
     });
   }
 
+  // Those of some files that somebody has written since the last syncWithDisk(). What the server computed
+  // since is for the texts that they had.
+  async changedOnDisk(filePaths) {
+    return (await this.executeCommand("elm.changedOnDisk", [filePaths])).changed;
+  }
+
   async executeCommand(command, args, options) {
     const result = await this.sendRequest("workspace/executeCommand", { command, arguments: args }, options);
     // A server built before the command existed does not know it

@@ -7,7 +7,7 @@ import { constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSy
 import { access, readFile, writeFile } from "fs/promises";
 import { fileURLToPath } from "url";
 import { assertNotCancelled } from "./cancellation.mjs";
-import { ToolError } from "./errors.mjs";
+import { FilesChangedError, ToolError } from "./errors.mjs";
 
 /**
  * The file URI of an absolute path, spelled the way the language server
@@ -235,12 +235,21 @@ export async function readForEdit(filePath) {
   }
 }
 
-// Write the files of a refactoring, given as [path, content] pairs. One that
-// stops after its first file leaves a project that does not compile, so a file
-// without write permission is found before anything has changed. Lamdera keeps
-// the types of the deployed versions under src/Evergreen and compares them with
-// what is deployed, so they stay as they are.
-export async function writeEdited(files) {
+// What the language server computes is for the texts that it has read. In a file that somebody has
+// written since, the edits would go to the wrong places.
+async function assertUnchanged(client, filePaths) {
+  const [changed, ...others] = await client.changedOnDisk(filePaths);
+  if (changed === undefined) return;
+  const more = others.length > 0 ? ` and ${others.length} more file(s)` : "";
+  throw new FilesChangedError(`No file was changed: somebody else wrote ${changed}${more} in the meantime. Repeat the call.`);
+}
+
+// Write the files of a refactoring, given as [path, content] pairs, which
+// `client` has computed. One that stops after its first file leaves a project
+// that does not compile, so a file without write permission is found before
+// anything has changed. Lamdera keeps the types of the deployed versions under
+// src/Evergreen and compares them with what is deployed, so they stay as they are.
+export async function writeEdited(files, client) {
   await mapFiles(files, async ([filePath]) => {
     if (filePath.split(sep).includes("Evergreen")) {
       throw new ToolError(`The change reaches ${filePath}, which belongs to a deployed version, so no file was changed.`);
@@ -251,6 +260,7 @@ export async function writeEdited(files) {
       throw new ToolError(`Cannot write ${filePath}, so no file was changed. ${error.message}`);
     }
   });
+  await assertUnchanged(client, files.map(([filePath]) => filePath));
   // The last moment to give up: once the first file is written, the others follow
   assertNotCancelled();
   await mapFiles(files, ([filePath, content]) => writeFile(filePath, content, "utf-8"));
@@ -304,7 +314,7 @@ export async function applyWorkspaceEdit(changes, client, workspaceRoot, { reads
   }
 
   const edited = await mapFiles(perFile, async ([filePath, edits]) => [filePath, withEdits(await readForEdit(filePath), edits)]);
-  await writeEdited(edited);
+  await writeEdited(edited, client);
   await client.notifyFilesChanged(edited, { readsIndexAfter });
 
   return perFile.map(([filePath, edits]) => ({ path: filePath, edits: edits.length }));
