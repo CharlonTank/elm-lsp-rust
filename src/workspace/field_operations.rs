@@ -1327,7 +1327,7 @@ useIt =
             "module Types exposing (Model)\n\ntype alias Model = { count : Int, other : Int }\n";
         let declarations = "count : Int\ncount =\n    3\n\n\nmake : (Int -> Int -> Model) -> Model\nmake f =\n    f 1 2\n\n\nfull : Model\nfull =\n    Model 1 2\n\n\nbare : Model\nbare =\n    make Model\n\n\npartial : Int -> Model\npartial =\n    Model count\n\n\nnested : List Model\nnested =\n    [ make (\\a b -> Model a b), (Model 4) 5 ]\n";
         let header = "module Page exposing (..)\n\nimport Types exposing (Model)\n\n\n";
-        let broken = "one x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\n\n";
+        let broken = "one x =\n    (case x of\n        _ -> x\n\n\n";
         let removed = |page: &str| {
             let (dir, ws) = project(&[("Types.elm", types), ("Page.elm", page)]);
             let (tn, fn_, af, usages) = ws
@@ -1355,7 +1355,7 @@ useIt =
         // Removing `count` when an unrelated earlier declaration has a tree-sitter
         // parse error must edit `two` and `three` cleanly without corrupting `one`.
         let types = "module Types exposing (Model)\n\ntype alias Model = { count : Int, other : Int }\n";
-        let page = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\ntwo : Model -> Int\ntwo { count } = count\n\nthree : Model -> Model\nthree m = { m | count = 1 }\n";
+        let page = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> x\n\ntwo : Model -> Int\ntwo { count } = count\n\nthree : Model -> Model\nthree m = { m | count = 1 }\n";
         let (dir, ws) = project(&[("Types.elm", types), ("Page.elm", page)]);
         let types_uri = uri_of(&dir, "Types.elm");
         let page_uri = uri_of(&dir, "Page.elm");
@@ -1364,7 +1364,7 @@ useIt =
         let (_, changes) = Workspace::remove_field(&tn, &fn_, af.len(), &usages).unwrap();
         let page_after = apply_edits(page, changes.get(&page_uri).unwrap());
         assert!(
-            page_after.contains("one x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)"),
+            page_after.contains("one x =\n    (case x of\n        _ -> x"),
             "unrelated declaration `one` must stay intact:\n{page_after}"
         );
         assert!(
@@ -1377,7 +1377,7 @@ useIt =
         );
 
         // Two-declaration variant (`one` and `two` only): must still update `{ count }` to `_`
-        let page_two = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\ntwo : Model -> Int\ntwo { count } = count\n";
+        let page_two = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> x\n\ntwo : Model -> Int\ntwo { count } = count\n";
         let (dir2, ws2) = project(&[("Types.elm", types), ("Page.elm", page_two)]);
         let types_uri2 = uri_of(&dir2, "Types.elm");
         let page_uri2 = uri_of(&dir2, "Page.elm");
@@ -1393,7 +1393,7 @@ useIt =
         );
 
         // Parse error inside a declaration spelling `count` must refuse
-        let page_err = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> { a : Model -> Model, b : Int }\none x =\n    { a = (\\p ->\n            case p of\n                _ -> p)\n    , b = x.count\n    }\n\ntwo : Model -> Int\ntwo model =\n    model.count\n";
+        let page_err = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> { a : Model -> Model, b : Int }\none x =\n    { a = (\\p ->\n            case p of\n                _ -> p))\n    , b = x.count\n    }\n\ntwo : Model -> Int\ntwo model =\n    model.count\n";
         let (dir3, ws3) = project(&[("Types.elm", types), ("Page.elm", page_err)]);
         let types_uri3 = uri_of(&dir3, "Types.elm");
         assert!(
@@ -1404,7 +1404,7 @@ useIt =
         );
 
         // Broken declaration calling `Model` without spelling `count` must refuse
-        let page_ctor = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity)\n        (Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n";
+        let page_ctor = "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity))\n        (Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n";
         let (dir4, ws4) = project(&[("Types.elm", types), ("Page.elm", page_ctor)]);
         let types_uri4 = uri_of(&dir4, "Types.elm");
         assert!(
@@ -1417,7 +1417,7 @@ useIt =
         // Many occurrences inside one declaration in fallback mode parse the slice once
         let accesses = (0..400).map(|_| "m.count").collect::<Vec<_>>().join(" + ");
         let page_many = format!(
-            "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\nmany : Model -> Int\nmany m =\n    {accesses}\n"
+            "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> x\n\nmany : Model -> Int\nmany m =\n    {accesses}\n"
         );
         let (dir5, ws5) = project(&[("Types.elm", types), ("Page.elm", &page_many)]);
         let types_uri5 = uri_of(&dir5, "Types.elm");
@@ -1431,7 +1431,7 @@ useIt =
 
         // File combining an unrelated parse error with syntax declined by `scan_elm_decls`
         // (such as a parenthesized record alias) still edits clean declarations via root fallback.
-        let page_declined = "module Page exposing (..)\n\nimport Types exposing (Model)\n\ntype alias Other = ({ a : Int })\n\ntwo : Model -> Int\ntwo model =\n    model.count\n\none x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n";
+        let page_declined = "module Page exposing (..)\n\nimport Types exposing (Model)\n\ntype alias Other = ({ a : Int })\n\ntwo : Model -> Int\ntwo model =\n    model.count\n\none x =\n    (case x of\n        _ -> x\n";
         let (dir6, ws6) = project(&[("Types.elm", types), ("Page.elm", page_declined)]);
         let types_uri6 = uri_of(&dir6, "Types.elm");
         let page_uri6 = uri_of(&dir6, "Page.elm");

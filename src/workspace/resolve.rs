@@ -229,7 +229,7 @@ pub(super) fn split_qid<'s>(
     qid: tree_sitter::Node<'s>,
     source: &'s str,
 ) -> Option<(Option<&'s str>, tree_sitter::Node<'s>)> {
-    let last = qid.child(qid.child_count().checked_sub(1)?)?;
+    let last = qid.child(u32::try_from(qid.child_count().checked_sub(1)?).ok()?)?;
     let qualifier = (last.start_byte() > qid.start_byte())
         .then(|| source[qid.start_byte()..last.start_byte()].trim_end_matches('.'));
     Some((qualifier, last))

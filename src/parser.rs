@@ -456,8 +456,8 @@ mod tests {
 
     #[test]
     fn test_a_layout_that_the_grammar_does_not_know_is_an_unread_stretch() {
-        // The compiler accepts a case in parentheses that close on the line of its last branch
-        let source = "module Main exposing (..)\n\n\none n =\n    n\n        |> (\\p ->\n             case p of\n              1 -> 2\n              _ -> p)\n\n\ntwo =\n    2\n";
+        // Elm accepts a top-level value named `infix`, which tree-sitter-elm fails to parse
+        let source = "module Main exposing (..)\n\n\ninfix =\n    1\n\n\ntwo =\n    2\n";
         let unread = unread_lines(source);
         assert_eq!(
             unread.first().map(|(start, _)| *start),
