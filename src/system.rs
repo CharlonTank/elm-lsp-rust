@@ -193,11 +193,11 @@ pub(crate) fn reason_of(error: &io::Error) -> String {
     first.unwrap_or_default() + letters.as_str()
 }
 
-#[cfg(test)]
+// These tests look at what Unix does
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_directory_is_held_by_all_that_read_it_or_by_one_that_writes() {
         use std::thread;
@@ -219,7 +219,6 @@ mod tests {
         assert_eq!(count(&hold([&*root.join("none")], true)), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_reason_is_told_without_its_number() {
         let missing = std::fs::metadata("/no/such/file").unwrap_err();
@@ -227,7 +226,6 @@ mod tests {
         assert_eq!(reason_of(&io::Error::other("Too late")), "too late");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_file_is_the_same_under_all_its_names() {
         let directory = tempfile::TempDir::new().unwrap();
@@ -249,7 +247,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn what_may_be_changed_is_told_apart() {
         use std::os::unix::fs::PermissionsExt;

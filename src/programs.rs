@@ -166,18 +166,17 @@ fn read_aside(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Rece
     receive
 }
 
-#[cfg(test)]
+// These tests need sh
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn shell(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_program_gives_what_it_prints_and_is_stopped_where_it_hangs() {
         let long = "x".repeat(300_000);
@@ -200,7 +199,6 @@ mod tests {
         assert!(ended_within(Duration::from_secs(1), Command::new("no-such-program"), "").is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_project_s_own_programs_are_found_where_that_is_allowed() {
         use std::os::unix::fs::PermissionsExt;

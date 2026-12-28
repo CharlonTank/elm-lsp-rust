@@ -5,13 +5,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Where a directory of a test really is: macOS has its temporary files behind a link.
-/// Windows writes such a place in a form of its own, which no agent gives.
+/// Where a directory of a test really is, as the program names it: macOS has its temporary
+/// files behind a link, and Windows can name their directory by a short name, as RUNNER~1
 pub(crate) fn real_place(directory: &Path) -> PathBuf {
-    match cfg!(windows) {
-        true => directory.to_path_buf(),
-        false => directory.canonicalize().unwrap(),
-    }
+    let real = directory.canonicalize().unwrap();
+    // What Windows puts in front of such a place, no agent gives
+    let plain = real.to_str().and_then(|it| it.strip_prefix(r"\\?\"));
+    plain.map(PathBuf::from).unwrap_or(real)
 }
 
 /// Write a file, and make the directories that it is in
