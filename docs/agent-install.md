@@ -11,7 +11,7 @@ the Elm tools for the harness you are running in.
 
 Run every command from the root of the clone.
 
-1. Check the requirements. `cargo --version` must find a Rust toolchain and `node --version` must print 18 or newer. If either is missing, stop and tell the user what to install.
+1. Check the requirements. `cargo --version` must print 1.90 or newer and `node --version` must print 18 or newer. If either is missing or older, stop and tell the user what to install.
 
 2. Build.
 
