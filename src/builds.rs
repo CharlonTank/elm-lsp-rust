@@ -204,25 +204,31 @@ fn available_memory() -> Option<f64> {
     Some(kilobytes * 1024.0 / GIGABYTE)
 }
 
-/// The memory that no program uses, in gigabytes, where the system tells
+/// The memory that programs can still take, in gigabytes, where the system tells
 #[cfg(not(target_os = "linux"))]
 fn available_memory() -> Option<f64> {
     let output = std::process::Command::new("vm_stat").output().ok()?;
-    let told = String::from_utf8(output.stdout).ok()?;
+    of_vm_stat(&String::from_utf8(output.stdout).ok()?)
+}
+
+/// What macOS can hand out at once: the pages that are free, those that hold what it has
+/// read of files, which are most of them after a while, and those that programs have
+/// given up until somebody needs them
+#[cfg(any(test, not(target_os = "linux")))]
+fn of_vm_stat(told: &str) -> Option<f64> {
     let number = |text: &str| -> Option<f64> {
-        text.chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>()
-            .parse()
-            .ok()
+        let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    };
+    let pages_of = |name: &str| {
+        let line = told.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(number)
     };
     let page = number(told.lines().next()?)?;
-    let pages_of = |name: &str| told.lines().find_map(|line| line.strip_prefix(name));
-    let free = number(pages_of("Pages free:")?)?
-        + pages_of("Pages speculative:")
-            .and_then(number)
-            .unwrap_or(0.0);
-    Some(free * page / GIGABYTE)
+    let free = pages_of("Pages free:")?;
+    let others = ["File-backed pages:", "Pages purgeable:"];
+    let others: f64 = others.into_iter().filter_map(pages_of).sum();
+    Some((free + others) * page / GIGABYTE)
 }
 
 #[cfg(test)]
@@ -231,6 +237,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const LONG: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn what_macos_keeps_of_files_can_still_be_taken() {
+        let told = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    14761.
+Pages active:                                 642744.
+Pages inactive:                               639420.
+Pages speculative:                              2180.
+Pages purgeable:                               13922.
+File-backed pages:                            503223.
+Anonymous pages:                              781121.
+";
+        let known = of_vm_stat(told).unwrap();
+        assert_eq!(format!("{known:.1}"), "8.1");
+        assert_eq!(of_vm_stat("vm_stat: command not found"), None);
+    }
 
     /// A build of a project, for a call that waits this long
     fn of<'c>(project: &'c str, call: &'c Call, patience: Duration) -> Asked<'c> {
