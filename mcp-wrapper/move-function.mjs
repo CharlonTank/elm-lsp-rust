@@ -598,7 +598,7 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   const filesUpdated = users.length;
 
   const written = [[absPath, hidden], [absTargetModule, exposed ?? appended], ...users];
-  await writeEdited(written);
+  await writeEdited(written, client);
   await client.notifyFilesChanged(written);
 
   // A list that needed no change gets no line, such as one that exposes everything or one that never held the function

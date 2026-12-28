@@ -4,3 +4,6 @@
  * Any other thrown error is a bug in the wrapper or the language server.
  */
 export class ToolError extends Error {}
+
+/** Files that changed on disk while a change to them was computed. The call can start over with them. */
+export class FilesChangedError extends ToolError {}

@@ -4,7 +4,7 @@
 
 use serde::Serialize;
 use std::collections::HashMap;
-use tower_lsp::lsp_types::{Range, TextEdit, Url};
+use tower_lsp::lsp_types::{Position, Range, TextEdit, Url};
 
 /// Result of a file rename/move operation
 #[derive(Debug)]
@@ -77,6 +77,18 @@ pub struct CaseExpressionInfo {
     /// The patterns of the branches that the case needs, none where a
     /// catch-all takes the new variant already
     pub patterns: Vec<BranchPattern>,
+    /// That catch-all
+    pub catch_all: Option<CatchAll>,
+}
+
+/// A branch that takes what the ones above it do not name, and so a new variant
+/// without a word from the compiler
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CatchAll {
+    pub uri: String,
+    pub at: Position,
+    /// Its pattern as it is written, `_` for one
+    pub pattern: String,
 }
 
 /// The pattern of a new branch, written around the new variant. In a case
@@ -206,6 +218,8 @@ pub struct AddVariantResult {
     pub success: bool,
     pub message: String,
     pub changes: Option<HashMap<Url, Vec<TextEdit>>>,
+    /// The branches that take the new variant unasked
+    pub taken_by: Vec<CatchAll>,
     /// When there's an error about the number of branches, include the prepare info
     /// so the caller knows exactly how many are needed
     pub prepare_info: Option<PrepareAddVariantResult>,
@@ -217,24 +231,28 @@ impl AddVariantResult {
             success: false,
             message: message.to_string(),
             changes: None,
+            taken_by: Vec::new(),
             prepare_info: None,
         }
     }
 
     pub fn error_with_info(message: &str, prep: PrepareAddVariantResult) -> Self {
         Self {
-            success: false,
-            message: message.to_string(),
-            changes: None,
             prepare_info: Some(prep),
+            ..Self::error(message)
         }
     }
 
-    pub fn success(message: &str, changes: HashMap<Url, Vec<TextEdit>>) -> Self {
+    pub fn success(
+        message: &str,
+        changes: HashMap<Url, Vec<TextEdit>>,
+        taken_by: Vec<CatchAll>,
+    ) -> Self {
         Self {
             success: true,
             message: message.to_string(),
             changes: Some(changes),
+            taken_by,
             prepare_info: None,
         }
     }

@@ -369,33 +369,41 @@ fn file_at(path: &Path) -> Result<(), Absent> {
 struct FileStamp {
     modified: SystemTime,
     len: u64,
+    /// Whether the next change is sure to give the file another stamp
+    is_settled: bool,
 }
 
 /// File systems round modification times, some to two seconds. A file that
 /// changed more recently than this can change again without a new stamp, so
-/// it gets none and is read again at the next look.
+/// it is read again at the next look.
 const UNSETTLED: Duration = Duration::from_secs(2);
 
 impl FileStamp {
-    /// The stamp of a file, or `None` while the file is too fresh to have a reliable one.
+    /// The stamp of a file, or `None` where it cannot be looked at
     fn of(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
         let modified = metadata.modified().ok()?;
         // A date well ahead of the clock is as far from the next write as one well behind it
-        let settled = match modified.elapsed() {
+        let is_settled = match modified.elapsed() {
             Ok(age) => age > UNSETTLED,
             Err(ahead) => ahead.duration() > UNSETTLED,
         };
-        settled.then_some(FileStamp {
+        Some(FileStamp {
             modified,
             len: metadata.len(),
+            is_settled,
         })
     }
 
     /// Whether a file that had the stamp `before` and has the stamp `now` is
-    /// known to be the same. Without a stamp it may have changed unnoticed.
+    /// known to be the same. A fresh one may have changed unnoticed.
     fn unchanged(before: &Option<Self>, now: &Option<Self>) -> bool {
-        now.is_some() && before == now
+        now.is_some_and(|now| now.is_settled) && before == now
+    }
+
+    /// Whether a file with this stamp is known to have changed since
+    fn is_outdated(&self, path: &Path) -> bool {
+        !Self::of(path).is_some_and(|now| (now.modified, now.len) == (self.modified, self.len))
     }
 }
 
@@ -1035,6 +1043,14 @@ impl Workspace {
 
         self.file_stamps = current;
         changes
+    }
+
+    /// Those of some files that were written, or deleted, since the last
+    /// comparison. What is computed from the index is for the texts from before.
+    pub fn changed_on_disk<'p>(&self, paths: &'p [PathBuf]) -> Vec<&'p PathBuf> {
+        let stamp = |path: &PathBuf| self.file_stamps.get(path).copied().flatten();
+        let is_changed = |path: &&PathBuf| stamp(path).is_some_and(|it| it.is_outdated(path));
+        paths.iter().filter(is_changed).collect()
     }
 
     /// The indexed files that a walk of the source directories does not
@@ -2086,6 +2102,26 @@ mod tests {
             }
         );
         assert_eq!(workspace.take_disk_changes(), DiskChanges::default());
+    }
+
+    #[test]
+    fn a_file_that_was_written_since_the_index_read_it_is_told_apart() {
+        let (temp_dir, mut workspace) = create_test_workspace();
+        let all = ["Old", "Fresh", "Gone", "New"];
+        let all = all.map(|name| temp_dir.path().join("src").join(format!("{name}.elm")));
+        let [old, fresh, gone, new] = &all;
+        write_settled(old, "module Old exposing (..)\n");
+        fs::write(fresh, "module Fresh exposing (..)\n").unwrap();
+        write_settled(gone, "module Gone exposing (..)\n");
+        workspace.take_disk_changes();
+        assert!(workspace.changed_on_disk(&all).is_empty());
+
+        write_settled(old, "module Old exposing (a)\n");
+        fs::remove_file(gone).unwrap();
+        fs::write(new, "module New exposing (..)\n").unwrap();
+        assert_eq!(workspace.changed_on_disk(&all), [old, gone]);
+        workspace.take_disk_changes();
+        assert!(workspace.changed_on_disk(&all).is_empty());
     }
 
     #[test]

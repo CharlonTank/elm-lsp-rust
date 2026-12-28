@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { scanSource } from "../benchmarks/lib/elm-source.mjs";
 import { TASK_TYPES, unmetProblems } from "../benchmarks/lib/tasks.mjs";
-import { REPO, runNode, tempDir } from "./support.mjs";
+import { findsCacheLocked, REPO, runNode, tempDir } from "./support.mjs";
 
 export const BENCH = join(REPO, "benchmarks/bench.mjs");
 
@@ -47,7 +47,8 @@ export async function planOf(t, repo, { bench = BENCH, variables = {}, ...codeba
 }
 
 export async function planned(...options) {
-  const plan = await planOf(...options);
+  let plan = await planOf(...options);
+  for (let left = 2; left > 0 && findsCacheLocked(plan); left--) plan = await planOf(...options);
   assert.equal(plan.code, 0, plan.stderr);
   return plan;
 }

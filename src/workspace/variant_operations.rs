@@ -659,7 +659,11 @@ impl Workspace {
             new_variant_name, type_name, branches_text, import_suffix
         );
 
-        Ok(super::AddVariantResult::success(&message, changes))
+        let cases = prep.case_expressions.into_iter();
+        let taken_by = cases.filter_map(|case| case.catch_all).collect();
+        Ok(super::AddVariantResult::success(
+            &message, changes, taken_by,
+        ))
     }
 }
 
@@ -754,7 +758,8 @@ fn cases_in_module(
         };
 
         let mut new_patterns = Vec::new();
-        if !patterns.iter().any(|pattern| is_catch_all(*pattern)) {
+        let catch_all = patterns.iter().find(|pattern| is_catch_all(**pattern));
+        if catch_all.is_none() {
             let mut rows: Vec<Vec<Pat>> = patterns
                 .iter()
                 .map(|pattern| vec![read_pattern(*pattern, module, &in_patterns, variants)])
@@ -788,6 +793,11 @@ fn cases_in_module(
             insert_range: Range::new(at, at),
             indentation: " ".repeat(last_branch.start_position().column),
             patterns: new_patterns,
+            catch_all: catch_all.map(|pattern| super::CatchAll {
+                uri: module.uri.to_string(),
+                at: to_position(pattern.start_position()),
+                pattern: content[pattern.byte_range()].to_string(),
+            }),
         });
     }
 

@@ -16,7 +16,7 @@ import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
 import { z } from "zod";
 import { assertNotCancelled, workFor } from "./cancellation.mjs";
-import { ToolError } from "./errors.mjs";
+import { FilesChangedError, ToolError } from "./errors.mjs";
 import { checkKeptTypes } from "./kept-types.mjs";
 import { ensureClient } from "./lsp-client.mjs";
 import { moveFunction, sharedLinesError, signatureBelowError, unreadError } from "./move-function.mjs";
@@ -180,6 +180,26 @@ async function applyEdits(changes, client, workspaceRoot, options) {
     lineSummary: lineEntries.join("\n"),
     warning,
   };
+}
+
+// How many branches an answer names
+const MOST_BRANCHES = 10;
+
+// The lines of an answer for the branches that take a new variant unasked
+function branchesToRead(workspaceRoot, variant, { takenBy, changes }) {
+  if (takenBy.length === 0) return "";
+  const lines = takenBy.slice(0, MOST_BRANCHES).map(({ uri, at, pattern }) => {
+    return `  ${relPath(workspaceRoot, fileURLToPath(uri))}:${lineAfter(changes[uri], at)} \`${pattern}\` takes it`;
+  });
+  if (takenBy.length > MOST_BRANCHES) lines.push(`  ... and ${takenBy.length - MOST_BRANCHES} more`);
+  return `The compiler takes these as they are, so see whether each is right for ${variant}:\n${lines.join("\n")}\n`;
+}
+
+// The line of a file that a place is on once these edits of it are made, counted from one
+function lineAfter(edits = [], { line }) {
+  const above = edits.filter(({ range }) => range.start.line < line);
+  const added = above.map(({ range, newText }) => newText.split("\n").length - 1 - (range.end.line - range.start.line));
+  return added.reduce((sum, count) => sum + count, line + 1);
 }
 
 async function formatLeftovers(client, name) {
@@ -362,6 +382,22 @@ function projectOf(args) {
 // How long elm-format may take. It runs in its project's turn, and a hung one would hold every later call.
 const FORMAT_TIMEOUT_MS = 30_000;
 
+// How often a call computes its change, where somebody else writes to the same files every time
+const MOST_STARTS = 3;
+
+// Run a tool, and again where its change was for files that somebody else wrote in the meantime. None is
+// written then.
+async function runOnSteadyFiles(tool, args) {
+  for (let start = 1; ; start++) {
+    try {
+      return await tool.run(args);
+    } catch (error) {
+      if (!(error instanceof FilesChangedError) || start === MOST_STARTS) throw error;
+      assertNotCancelled();
+    }
+  }
+}
+
 // The calls of each project, by the real path of its root: `written` settles when the last one that may
 // write has ended, `over` when they all have
 const turns = new Map();
@@ -385,7 +421,7 @@ export function runInTurn(tool, args, signal) {
   const call = workFor(signal, async () => {
     await (tool.readOnly ? written : over);
     assertNotCancelled();
-    return tool.run(args);
+    return runOnSteadyFiles(tool, args);
   });
   const ended = call.then(
     () => {},
@@ -1191,6 +1227,7 @@ export const tools = [
       return (
         `Successfully: ${result.message}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s) (appended last to ${type_name}):\n${lineSummary}\n` +
+        branchesToRead(workspaceRoot, new_variant_name, result) +
         `Skip git diff/grep; run the compiler once and stop if it passes.`
       );
     },

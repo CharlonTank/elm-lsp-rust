@@ -138,15 +138,19 @@ export function runNode(script, args = [], { cwd, env, input } = {}) {
 }
 
 /**
- * Build files of a project with elm, or the package that it is. On a busy
- * machine elm can stop because one of its threads finds a file of the cache
- * locked by another one. That says nothing about the code, so it starts over
- * without the cache then, three times at most.
+ * Whether elm stopped because one of its threads found a file of the cache locked by another one, as it can
+ * on a busy machine. That says nothing about the code.
+ */
+export const findsCacheLocked = ({ stderr }) => stderr.includes("resource busy (file is locked)");
+
+/**
+ * Build files of a project with elm, or the package that it is. Where elm finds its cache locked it starts
+ * over without the cache, three times at most.
  */
 export function elmMake(project, ...files) {
   for (let left = 3; ; left--) {
     const built = spawnSync("elm", ["make", ...files, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
-    if (left === 1 || !built.stderr.includes("resource busy (file is locked)")) return built;
+    if (left === 1 || !findsCacheLocked(built)) return built;
     rmSync(join(project, "elm-stuff"), { recursive: true, force: true });
   }
 }
