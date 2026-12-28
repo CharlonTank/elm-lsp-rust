@@ -1,0 +1,75 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  # The oldest one that Cargo.toml promises, so that a newer Rust brings no surprise here
+  RUSTUP_TOOLCHAIN: "1.90"
+  ELM: https://github.com/elm/compiler/releases/download/0.19.1
+  ELM_FORMAT: https://github.com/avh4/elm-format/releases/download/0.8.7
+  LAMDERA: https://static.lamdera.com/bin/lamdera-1.4.0
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: Linux
+            runner: ubuntu-latest
+            elm: binary-for-linux-64-bit
+            elm-format: linux-x64
+            lamdera: linux-x86_64
+          - system: macOS
+            runner: macos-latest
+            elm: binary-for-mac-64-bit-ARM
+            elm-format: mac-arm64
+            lamdera: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - name: Install elm, elm-format and lamdera
+        run: |
+          mkdir "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 "$ELM/${{ matrix.elm }}.gz" | gunzip > elm
+          curl -fsSL --retry 3 "$ELM_FORMAT/elm-format-0.8.7-${{ matrix.elm-format }}.tgz" | tar -xz
+          curl -fsSL --retry 3 "$LAMDERA-${{ matrix.lamdera }}" -o lamdera
+          chmod +x elm lamdera && echo "$PWD" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  # The other suites start programs and read permissions as Unix has them
+  windows:
+    name: Unit tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - name: Install elm-format
+        run: |
+          mkdir "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 "$ELM_FORMAT/elm-format-0.8.7-win-x64.zip" -o elm-format.zip
+          unzip elm-format.zip && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --lib
+      - run: cargo run --locked -- tools

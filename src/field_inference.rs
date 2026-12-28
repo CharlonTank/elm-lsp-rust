@@ -26,15 +26,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tower_lsp::lsp_types::{Position, Range, Url};
+use lsp_types::{Position, Range, Url};
 use tree_sitter::{Node, Tree};
 
 use crate::elm_scan::{
-    scan_elm_decls, scan_elm_header, strip_annotated_package_bodies, DeclEntry, DeclKind, DeclSpan,
-    HeaderExposing,
+    code_of, place_in, scan_elm_decls, scan_elm_header, strip_annotated_package_bodies, DeclEntry,
+    DeclKind, DeclSpan, HeaderExposing,
 };
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use crate::parser::{child_of_kind, is_closed_record_alias, ElmParser, TreeCache};
+use crate::parser::{child_of_kind, is_closed_record_alias, ElmParser, TreeCache, LONG_SOURCE};
 
 type Name = Rc<str>;
 
@@ -97,6 +97,50 @@ pub struct PackageCache {
     dir_index: Mutex<HashMap<PathBuf, Vec<(String, PathBuf)>>>,
 }
 
+/// The uses of a field that the inference found
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found<T> {
+    pub uses: T,
+    /// Why there can be more of them, where code that it could not type names such a field
+    pub doubt: Option<Doubt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doubt {
+    pub reason: String,
+    /// The answer to somebody who has to know every use
+    pub refusal: String,
+}
+
+impl<T> Found<T> {
+    /// The uses, for a caller that nothing tells of a missing one later on
+    pub fn all(self) -> Result<T, String> {
+        match self.doubt {
+            Some(doubt) => Err(doubt.refusal),
+            None => Ok(self.uses),
+        }
+    }
+
+    /// The uses for a draft, which is compiled before it is written, so that a
+    /// missing one comes out. Without a draft, a doubt is a refusal.
+    pub fn in_draft(self, is_draft: bool) -> Result<Self, String> {
+        match self.doubt {
+            Some(doubt) if !is_draft => Err(doubt.refusal),
+            doubt => Ok(Found {
+                uses: self.uses,
+                doubt,
+            }),
+        }
+    }
+
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> Found<U> {
+        Found {
+            uses: change(self.uses),
+            doubt: self.doubt,
+        }
+    }
+}
+
 /// The uses of a field that removing it from its record changes
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldRemoval {
@@ -121,7 +165,7 @@ pub fn rename_field(
     uri: &str,
     at: tree_sitter::Point,
     new_name: &str,
-) -> Option<Result<Vec<FieldEdit>, String>> {
+) -> Option<Result<Found<Vec<FieldEdit>>, String>> {
     infer_field(
         modules,
         package_dirs,
@@ -146,7 +190,7 @@ pub fn field_references(
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
-) -> Option<Result<Vec<FieldEdit>, String>> {
+) -> Option<Result<Found<Vec<FieldEdit>>, String>> {
     infer_field(
         modules,
         package_dirs,
@@ -195,7 +239,7 @@ pub fn remove_field(
     tree_cache: Option<&Mutex<TreeCache>>,
     uri: &str,
     at: tree_sitter::Point,
-) -> Option<Result<FieldRemoval, String>> {
+) -> Option<Result<Found<FieldRemoval>, String>> {
     infer_field(
         modules,
         package_dirs,
@@ -245,8 +289,10 @@ fn infer_field<T: Send>(
             None
         };
         let owned = if start_module.tree.is_none() && cached.is_none() {
-            let parsed = Arc::new(ElmParser::new().parse(start_module.source)?);
-            if let (Some(tc), Some(arc)) = (tree_cache, start_module.source_arc) {
+            let source = start_module.source;
+            let parsed = Arc::new(ElmParser::new().parse_around(source, at)?);
+            let is_whole = source.len() <= LONG_SOURCE;
+            if let (Some(tc), Some(arc), true) = (tree_cache, start_module.source_arc, is_whole) {
                 if let Ok(mut guard) = tc.lock() {
                     guard.insert(
                         start_module.uri.to_string(),
@@ -854,11 +900,10 @@ pub(crate) fn parse_decl_span(
     Some((DeclTree::Owned(tree), false))
 }
 
-/// The words that a module's text spells, a word being a longest run of
+/// The words that a module's code spells, a word being a longest run of
 /// letters, digits and underscores, so that looking for a name in a module
-/// does not read its whole text again. A name spells itself in a text where
-/// `contains_ident` finds it, and these lists answer that for any name made
-/// of such characters alone.
+/// does not read its whole text again. These lists answer for any name made of
+/// such characters alone what `code_names` does.
 struct Words<'t> {
     source: &'t str,
     /// The words of the whole text, sorted, each once
@@ -884,7 +929,7 @@ impl<'t> Words<'t> {
         // Sorted as words, which compares faster than places in the text,
         // and then kept as places
         let span = |word: &str| {
-            let start = word.as_ptr() as usize - source.as_ptr() as usize;
+            let start = place_in(source, word);
             Span {
                 start: start as u32,
                 end: (start + word.len()) as u32,
@@ -897,13 +942,14 @@ impl<'t> Words<'t> {
                 let slice = source
                     .get(entry.span.start_byte..entry.span.end_byte)
                     .unwrap_or("");
-                words(slice).map(move |w| (w, index as u32))
+                let words = code_of(slice).into_iter().flat_map(words);
+                words.map(move |w| (w, index as u32))
             })
             .collect();
         by_word.sort_unstable();
         by_word.dedup();
         let by_word = by_word.into_iter().map(|(w, i)| (span(w), i)).collect();
-        let mut all: Vec<&str> = words(source).collect();
+        let mut all: Vec<&str> = code_of(source).into_iter().flat_map(words).collect();
         all.sort_unstable();
         all.dedup();
         let all = all.into_iter().map(span).collect();
@@ -960,12 +1006,12 @@ fn is_word(name: &str) -> bool {
     !name.is_empty() && name.chars().all(is_ident_char)
 }
 
-fn is_ident_char(c: char) -> bool {
+pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// The longest runs of letters, digits and underscores of a text
-fn words(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !is_ident_char(c))
         .filter(|word| !word.is_empty())
 }
@@ -1463,13 +1509,13 @@ impl<'t> Module<'t> {
             .get_or_init(|| Words::read(self.source(), self.body().entries.clone()))
     }
 
-    /// Whether the module's text spells `name` as a word of its own (for
-    /// identifiers) or as a substring (for operator tokens like `<.>` that may
-    /// sit adjacent to identifiers without whitespace, e.g. `u<.>v`).
+    /// Whether the module's code spells `name` as a word of its own (for
+    /// identifiers) or its text as a substring (for operator tokens like `<.>`
+    /// that may sit adjacent to identifiers without whitespace, e.g. `u<.>v`).
     fn spells(&self, name: &str) -> bool {
         match self.words_for(name) {
             Some(words) => words.has(name),
-            None if is_word(name) => contains_ident(self.source(), name),
+            None if is_word(name) => code_names(self.source(), name),
             None => {
                 count_work!("text read", self.source().len());
                 self.source().contains(name)
@@ -1477,8 +1523,8 @@ impl<'t> Module<'t> {
         }
     }
 
-    /// The top-level declarations whose text spells `name` (word-bounded for
-    /// identifiers, substring for operator tokens), in source order.
+    /// The top-level declarations that spell `name` (a word of their code for
+    /// identifiers, a substring for operator tokens), in source order.
     fn declarations_spelling(&self, name: &str) -> Vec<DeclEntry> {
         match self.words_for(name) {
             Some(words) => words.declarations_spelling(name),
@@ -1493,7 +1539,7 @@ impl<'t> Module<'t> {
                             .get(entry.span.start_byte..entry.span.end_byte)
                             .unwrap_or("");
                         if word {
-                            contains_ident(slice, name)
+                            code_names(slice, name)
                         } else {
                             count_work!("text read", slice.len());
                             slice.contains(name)
@@ -1921,7 +1967,7 @@ struct Occurrence {
     module: usize,
     /// Real byte offset in the file (invariant across per-declaration parses)
     byte_start: usize,
-    /// Real LSP range in the file
+    /// Real range in the file
     range: Range,
     owner: Owner,
     slot: u32,
@@ -2216,7 +2262,10 @@ struct Inference<'t> {
     /// from the workspace byte-budgeted `TreeCache`) while checking a batch of
     /// modules; always cleared at the end of each chunk (~32 trees max).
     active_trees: HashMap<usize, Arc<Tree>>,
-    /// Optional shared workspace `TreeCache` reused across warm LSP calls.
+    /// What `parse_decl_span` gave for the values of long modules that are
+    /// about to be checked, by module and first byte
+    ready_values: HashMap<(usize, usize), Option<(DeclTree, bool)>>,
+    /// Optional shared workspace `TreeCache` reused across warm calls.
     tree_cache: Option<&'t Mutex<TreeCache>>,
 }
 
@@ -2279,12 +2328,14 @@ impl<'t> Inference<'t> {
             failed_decls: Vec::new(),
             constructor_watch: Vec::new(),
             active_trees: HashMap::default(),
+            ready_values: HashMap::default(),
             tree_cache: store.tree_cache,
         }
     }
 
     fn preparse_chunk(&mut self, mods: &[usize]) {
         self.active_trees.clear();
+        self.ready_values.clear();
         if mods.is_empty() {
             return;
         }
@@ -2314,6 +2365,18 @@ impl<'t> Inference<'t> {
             for &m in mods {
                 misses.push((m, self.modules[m].source()));
             }
+        }
+        // Of a long module only the values that will be checked are parsed
+        let is_long = |(_, source): &(usize, &str)| source.len() > LONG_SOURCE;
+        let (long, misses): (Vec<_>, Vec<_>) = misses.into_iter().partition(is_long);
+        for (m, source) in long {
+            let mut entries = self.modules[m].declarations_spelling(&self.field);
+            entries.retain(|entry| entry.kind == DeclKind::Value);
+            let parsed = crate::parallel::in_parallel(&entries, |entry| {
+                let tree = parse_decl_span(source, entry.span, &["value_declaration"]);
+                ((m, entry.span.start_byte), tree)
+            });
+            self.ready_values.extend(parsed);
         }
         if misses.is_empty() {
             return;
@@ -2399,7 +2462,10 @@ impl<'t> Inference<'t> {
                 }
             }
         }
-        let parsed = parse_decl_span(full, span, expected_kinds);
+        let parsed = match self.ready_values.remove(&(m, span.start_byte)) {
+            Some(parsed) => parsed,
+            None => parse_decl_span(full, span, expected_kinds),
+        };
         let is_clean = parsed.as_ref().is_some_and(|(_, clean)| *clean);
         if !is_clean {
             self.record_failed_decl(m, span);
@@ -2608,6 +2674,7 @@ impl<'t> Inference<'t> {
                         }
                     }
                     self.active_trees.clear();
+                    self.ready_values.clear();
                 }
             }
 
@@ -3406,54 +3473,7 @@ impl<'t> Inference<'t> {
 
     fn unify_or_taint(&mut self, a: &Ty, b: &Ty) {
         if !self.unify(a, b) {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                let place = self
-                    .current
-                    .map(|p| self.place_of_range(p.module, p.range))
-                    .unwrap_or_default();
-                let (a, b) = (self.show(a), self.show(b));
-                tracing::debug!("field inference: at {place}, {a} does not unify with {b}");
-            }
             self.taint();
-        }
-    }
-
-    /// A type as Elm writes it, for the log
-    fn show(&mut self, ty: &Ty) -> String {
-        match self.prune(ty) {
-            Ty::Var(v) => {
-                let cell = &self.vars[v as usize];
-                let name = cell.name.as_deref().unwrap_or("t");
-                format!("{}{}{}", if cell.rigid { "'" } else { "" }, name, v)
-            }
-            Ty::Con(c) => {
-                let args: Vec<String> = c.args.iter().map(|t| self.show(t)).collect();
-                if args.is_empty() {
-                    format!("{}.{}", c.module, c.name)
-                } else {
-                    format!("({}.{} {})", c.module, c.name, args.join(" "))
-                }
-            }
-            Ty::Fun(f) => format!("({} -> {})", self.show(&f.param), self.show(&f.ret)),
-            Ty::Tuple(t) => {
-                let parts: Vec<String> = t.elems.iter().map(|t| self.show(t)).collect();
-                format!("( {} )", parts.join(", "))
-            }
-            Ty::Unit => "()".to_string(),
-            Ty::Record(r) => {
-                let fields: Vec<String> = r
-                    .fields
-                    .iter()
-                    .map(|f| format!("{} : {}", f.name, self.show(&f.ty)))
-                    .collect();
-                let row = r
-                    .row
-                    .as_ref()
-                    .map(|row| format!("{} | ", self.show(row)))
-                    .unwrap_or_default();
-                format!("{{ {}{} }}", row, fields.join(", "))
-            }
-            Ty::Unknown => "?".to_string(),
         }
     }
 
@@ -3614,10 +3634,7 @@ impl<'t> Inference<'t> {
                         let f = &r.fields[idx];
                         return Some((f.slot, f.ty.clone()));
                     }
-                    match &r.row {
-                        Some(row) => current = self.prune(row),
-                        None => return None,
-                    }
+                    current = self.prune(r.row.as_ref()?);
                 }
                 _ => return None,
             }
@@ -4139,10 +4156,6 @@ impl<'t> Inference<'t> {
                     ty
                 }
                 None => {
-                    tracing::debug!(
-                        "field inference: at {}, no type `{full}`",
-                        self.place_of_range(m, ctx.range_of(node))
-                    );
                     vars.tainted = true;
                     Ty::Unknown
                 }
@@ -4658,14 +4671,7 @@ impl<'t> Inference<'t> {
         };
         match scheme {
             Some(scheme) => self.instantiate(&scheme),
-            None => {
-                tracing::debug!(
-                    "field inference: at {}, no value `{full}`",
-                    self.place_of_range(m, ctx.range_of(use_node))
-                );
-                self.taint();
-                Ty::Unknown
-            }
+            None => self.unknown(),
         }
     }
 
@@ -5257,11 +5263,15 @@ impl<'t> Inference<'t> {
         uri: &str,
         node_byte: usize,
         new_name: &str,
-    ) -> Result<Vec<FieldEdit>, String> {
+    ) -> Result<Found<Vec<FieldEdit>>, String> {
         let field = self.field.clone();
-        let class = self.one_record(uri, node_byte).map_err(|reason| {
+        let refusal = |reason: &str| {
             format!("Renaming the field `{field}` is not possible: {reason}. Nothing was changed.")
-        })?;
+        };
+        let class = self
+            .one_record(uri, node_byte)
+            .map_err(|reason| refusal(&reason))?;
+        let doubt = self.doubt(refusal);
 
         // The new name must not be one that the records or the bound variables have already
         for &i in &class {
@@ -5280,35 +5290,52 @@ impl<'t> Inference<'t> {
             }
         }
 
-        let removal = self.uses_of(&class);
-        let mut edits = removal.fields;
-        edits.extend(removal.bound);
-        sort_edits(&mut edits);
-        Ok(edits)
+        Ok(Found {
+            uses: self.places_of(&class),
+            doubt,
+        })
     }
 
     /// Every place of the field that belongs to the record of the field at
     /// the node, whatever other records the values pass through
-    fn plan_references(&mut self, uri: &str, node_byte: usize) -> Result<Vec<FieldEdit>, String> {
+    fn plan_references(
+        &mut self,
+        uri: &str,
+        node_byte: usize,
+    ) -> Result<Found<Vec<FieldEdit>>, String> {
         let field = self.field.clone();
-        let class = self.class_of(uri, node_byte).map_err(|reason| {
+        let refusal = |reason: &str| {
             format!("The server cannot list the uses of the field `{field}`: {reason}")
-        })?;
-        let removal = self.uses_of(&class);
+        };
+        let class = self
+            .class_of(uri, node_byte)
+            .map_err(|reason| refusal(&reason))?;
+        Ok(Found {
+            uses: self.places_of(&class),
+            doubt: self.doubt(refusal),
+        })
+    }
+
+    /// The occurrences and the uses of the variables that they bind, in their order
+    fn places_of(&self, class: &[usize]) -> Vec<FieldEdit> {
+        let removal = self.uses_of(class);
         let mut edits = removal.fields;
         edits.extend(removal.bound);
         sort_edits(&mut edits);
-        Ok(edits)
+        edits
     }
 
     /// The uses that removing the field from its record changes, including
     /// uses of the record alias's constructor whose arguments follow its fields.
-    fn plan_removal(&mut self, uri: &str, node_byte: usize) -> Result<FieldRemoval, String> {
+    fn plan_removal(&mut self, uri: &str, node_byte: usize) -> Result<Found<FieldRemoval>, String> {
         let field = self.field.clone();
-        let refusal = |reason: String| {
+        let refusal = |reason: &str| {
             format!("Removing the field `{field}` is not possible: {reason}. Nothing was changed.")
         };
-        let class = self.one_record(uri, node_byte).map_err(refusal)?;
+        let class = self
+            .one_record(uri, node_byte)
+            .map_err(|reason| refusal(&reason))?;
+        let doubt = self.doubt(refusal);
         let mut removal = self.uses_of(&class);
         // The record has one type at most; if it is a record alias whose direct
         // constructor fields include `field`, collect all uses of that constructor
@@ -5345,12 +5372,14 @@ impl<'t> Inference<'t> {
         }
         sort_edits(&mut removal.fields);
         sort_edits(&mut removal.bound);
-        Ok(removal)
+        Ok(Found {
+            uses: removal,
+            doubt,
+        })
     }
 
     /// The occurrences of the field in the record of the one at the node,
-    /// where that record is the record of a single type of the project and
-    /// the server can tell every use of it
+    /// where that record is the record of a single type of the project
     fn one_record(&mut self, uri: &str, node_byte: usize) -> Result<Vec<usize>, String> {
         let class = self.class_of(uri, node_byte)?;
         let root = self.find(self.occurrences[class[0]].slot);
@@ -5500,15 +5529,22 @@ impl<'t> Inference<'t> {
         Ok(())
     }
 
-    /// The occurrences of the field in the record of the one at the node,
-    /// where the server can tell every use of it
+    /// Why the inference can have missed uses of the field, with the answer that `refusal` makes of it
+    fn doubt(&mut self, refusal: impl Fn(&str) -> String) -> Option<Doubt> {
+        let reason = self.check_sure().err()?;
+        Some(Doubt {
+            refusal: refusal(&reason),
+            reason,
+        })
+    }
+
+    /// The occurrences of the field in the record of the one at the node
     fn class_of(&mut self, uri: &str, node_byte: usize) -> Result<Vec<usize>, String> {
         let target = self.occurrence_at(uri, node_byte)?;
         let root = self.find(self.occurrences[target].slot);
         let class: Vec<usize> = (0..self.occurrences.len())
             .filter(|i| self.find(self.occurrences[*i].slot) == root)
             .collect();
-        self.check_sure()?;
         Ok(class)
     }
 
@@ -5809,8 +5845,17 @@ fn record_has_field(container: Node, source: &str, name: &str) -> bool {
     })
 }
 
+/// Whether the code of a text has the name. Many names of fields are words of
+/// strings and comments too, as `rounded` is of "rounded-lg".
+fn code_names(text: &str, name: &str) -> bool {
+    contains_ident(text, name)
+        && code_of(text)
+            .iter()
+            .any(|piece| contains_ident(piece, name))
+}
+
 /// Whether `haystack` contains `needle` as a standalone identifier word (not inside a longer identifier).
-fn contains_ident(haystack: &str, needle: &str) -> bool {
+pub(crate) fn contains_ident(haystack: &str, needle: &str) -> bool {
     count_work!("text read", haystack.len());
     haystack.match_indices(needle).any(|(at, _)| {
         let before_ok = haystack[..at]
@@ -6015,7 +6060,8 @@ type alias Page msg =
                 &uri,
                 point,
             )
-            .expect("a field at the marker")?;
+            .expect("a field at the marker")
+            .and_then(Found::all)?;
             Ok(places(&edits))
         }
 
@@ -6031,6 +6077,7 @@ type alias Page msg =
                 point,
             )
             .expect("a field at the marker")
+            .and_then(Found::all)
         }
 
         /// The places that renaming the field at the first `marker` in `path` changes
@@ -6046,6 +6093,7 @@ type alias Page msg =
                 "fresh",
             )
             .expect("a field at the marker")
+            .and_then(Found::all)
             .unwrap();
             places(&edits)
         }
@@ -6067,7 +6115,8 @@ type alias Page msg =
                 point,
                 new_name,
             )
-            .expect("a field at the marker")?;
+            .expect("a field at the marker")
+            .and_then(Found::all)?;
             let mut changed = Vec::new();
             for (uri, source, _) in &self.files {
                 let mut lines: Vec<String> = source.split('\n').map(str::to_string).collect();
@@ -7136,7 +7185,7 @@ show account =
         let mut inference = Inference::new(&store, &field, None);
         inference.run_scoped(&uri, node.start_byte(), RunMode::FieldClass);
         let found = inference.plan_references(&uri, node.start_byte()).unwrap();
-        (found.len(), WORK.with(|work| work.borrow().clone()))
+        (found.uses.len(), WORK.with(|work| work.borrow().clone()))
     }
 
     #[test]
@@ -7426,79 +7475,51 @@ show account =
     }
 
     #[test]
-    fn a_module_spells_a_name_where_its_text_holds_it_as_a_word() {
+    fn a_module_spells_a_name_where_its_code_holds_it_as_a_word() {
         let source = "module Kart exposing (..)\n\n-- onlyInComment and élan\nimport Html exposing (text)\n\n\nview : { a | title : String } -> String\nview r =\n    r.title ++ \"title_x\" ++ titleOf r\n\n\n{- block onlyInBlock -}\ncafé : Int\ncafé =\n    ñame_2 + 1\n\n\nñame_2 =\n    2\n";
-        let tree = {
-            let mut parser = tree_sitter::Parser::new();
-            parser
-                .set_language(&tree_sitter_elm::LANGUAGE.into())
-                .unwrap();
-            parser.parse(source, None).unwrap()
-        };
-        let names = [
-            "title",
-            "titleOf",
-            "title_x",
-            "view",
-            "r",
-            "café",
-            "ñame_2",
-            "élan",
-            "onlyInComment",
-            "onlyInBlock",
-            "text",
-            "Html",
-            "missing",
-            "itle",
-            "titl",
-            "a | title",
-            "r.title",
-            "++",
-            "",
-            "1",
+        // Each name with the declarations that spell it, None where nothing does
+        let expected: [(&str, Option<&[usize]>); 17] = [
+            ("title", Some(&[0, 1])),
+            ("titleOf", Some(&[1])),
+            ("view", Some(&[0, 1])),
+            ("r", Some(&[1])),
+            ("café", Some(&[2, 3])),
+            ("ñame_2", Some(&[3, 4])),
+            ("1", Some(&[3])),
+            ("text", Some(&[])),
+            ("Html", Some(&[])),
+            ("title_x", None),
+            ("élan", None),
+            ("onlyInBlock", None),
+            ("missing", None),
+            ("itle", None),
+            ("titl", None),
+            // No words, which are looked for as they are
+            ("a | title", Some(&[0])),
+            ("++", Some(&[1])),
         ];
         let sources = [SourceModule {
             uri: "file:///Kart.elm",
             source,
             source_arc: None,
-            tree: Some(&tree),
+            tree: None,
         }];
         let store = LazyStore::new(&sources, &[], None, None);
         let module = Module::project("file:///Kart.elm", source, None, &store).unwrap();
-        let declarations: Vec<Node> = {
-            let root = tree.root_node();
-            let mut cursor = root.walk();
-            root.named_children(&mut cursor)
-                .filter(|c| {
-                    matches!(
-                        c.kind(),
-                        "type_alias_declaration"
-                            | "type_declaration"
-                            | "type_annotation"
-                            | "port_annotation"
-                            | "value_declaration"
-                    )
-                })
-                .collect()
-        };
+        let entries = scan_elm_decls(source).unwrap().entries;
         // Asked often enough, the module gathers its words; the answers stay
         for round in 0..2 * READS_BEFORE_WORDS {
-            for name in names {
+            for (name, declarations) in expected {
                 assert_eq!(
                     module.spells(name),
-                    contains_ident(source, name),
+                    declarations.is_some(),
                     "{name} in round {round}"
                 );
-                let expected: Vec<usize> = declarations
-                    .iter()
-                    .filter(|d| contains_ident(text(**d, source), name))
-                    .map(|d| d.start_byte())
-                    .collect();
-                let found: Vec<usize> = module
-                    .declarations_spelling(name)
-                    .iter()
-                    .map(|d| d.span.start_byte)
-                    .collect();
+                let expected = declarations.unwrap_or_default().iter();
+                let expected: Vec<usize> =
+                    expected.map(|at| entries[*at].span.start_byte).collect();
+                let found = module.declarations_spelling(name);
+                let found: Vec<usize> = found.iter().map(|d| d.span.start_byte).collect();
                 assert_eq!(found, expected, "{name} in round {round}");
             }
         }

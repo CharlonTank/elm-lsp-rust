@@ -6,10 +6,11 @@
 //! startup. Anything unusual returns `None` so the caller can fall back to
 //! tree-sitter on that single file.
 
+use lsp_types::{Position, Range};
 use std::collections::HashMap;
-use tower_lsp::lsp_types::{Position, Range, SymbolKind};
+use std::ops::Range as Span;
 
-use crate::document::{ElmSymbol, VariantInfo};
+use crate::symbol::{ElmSymbol, SymbolKind, VariantInfo};
 use crate::workspace::{ExposingInfo, ImportInfo};
 
 /// Indexed metadata extracted from one Elm source file without building an AST.
@@ -752,17 +753,15 @@ impl<'a> Scanner<'a> {
         let mut paren_depth = 0usize;
         let mut saw_first_rhs = false;
         let mut saw_pipe_in_record = false;
+        // Of a right side that begins with a bracket, as that of a tuple does
+        let mut in_brackets = false;
+        let mut is_tuple = false;
+        let mut saw_brace = false;
 
         while !self.eof() {
             match self.step_decl_body()? {
                 DeclBodyStep::Trivia => continue,
-                DeclBodyStep::TopLevel => {
-                    return Some((
-                        last_end,
-                        last_end_byte,
-                        is_record && !saw_pipe_in_record && after_record_close,
-                    ));
-                }
+                DeclBodyStep::TopLevel => break,
                 DeclBodyStep::Literal => {
                     last_end = self.position();
                     last_end_byte = self.pos;
@@ -787,6 +786,7 @@ impl<'a> Scanner<'a> {
                     } else if after_record_close {
                         is_record = false;
                     }
+                    saw_brace = true;
                     brace_depth += 1;
                     self.advance_byte();
                     last_end = self.position();
@@ -809,9 +809,8 @@ impl<'a> Scanner<'a> {
                 }
                 b'(' if saw_eq => {
                     if !saw_first_rhs {
-                        // Parenthesized alias bodies like `type alias A = ({ x : Int })`
-                        // fall back to tree-sitter for exact record-alias classification.
-                        return None;
+                        saw_first_rhs = true;
+                        in_brackets = true;
                     } else if after_record_close {
                         is_record = false;
                     }
@@ -827,6 +826,9 @@ impl<'a> Scanner<'a> {
                     last_end_byte = self.pos;
                 }
                 _ => {
+                    if self.peek() == Some(b',') && paren_depth == 1 && brace_depth == 0 {
+                        is_tuple |= in_brackets;
+                    }
                     if saw_eq {
                         if !saw_first_rhs {
                             saw_first_rhs = true;
@@ -840,6 +842,10 @@ impl<'a> Scanner<'a> {
                     last_end_byte = self.pos;
                 }
             }
+        }
+        // Whether `type alias A = ({ x : Int })` is a record alias is for tree-sitter to tell
+        if in_brackets && !is_tuple && saw_brace {
+            return None;
         }
         Some((
             last_end,
@@ -1267,6 +1273,53 @@ pub fn scan_elm_decls(source: &str) -> Option<ScannedDecls> {
     Some(out)
 }
 
+/// The lines of a declaration by the fields of the first record in it that
+/// stands in no other brackets and has a line for each: those up to its second
+/// field, those of each further field, and the rest from its last line on.
+/// `None` where there is no such record.
+pub fn scan_fields(declaration: &str) -> Option<Vec<Span<usize>>> {
+    let mut s = Scanner::new(declaration);
+    let mut open: Vec<u8> = Vec::new();
+    let mut cuts = vec![0];
+    let mut has_lines = true;
+    while let Some(byte) = s.peek() {
+        if s.step_comment(false)? || !matches!(s.step_literal()?, LiteralStep::None) {
+            continue;
+        }
+        let begins_line = s.bytes[s.line_start..s.pos]
+            .iter()
+            .all(|byte| *byte == b' ');
+        match byte {
+            b'(' | b'[' | b'{' => open.push(byte),
+            b',' if open == *b"{" => {
+                has_lines &= begins_line;
+                cuts.push(s.line_start);
+            }
+            b')' | b']' | b'}' => {
+                if open == *b"{" {
+                    if has_lines && cuts.len() > 1 {
+                        cuts.extend(begins_line.then_some(s.line_start));
+                        let ends = cuts[1..].iter().copied().chain([declaration.len()]);
+                        return Some(
+                            cuts.iter()
+                                .copied()
+                                .zip(ends)
+                                .map(|(from, to)| from..to)
+                                .collect(),
+                        );
+                    }
+                    cuts.truncate(1);
+                    has_lines = true;
+                }
+                open.pop()?;
+            }
+            _ => {}
+        }
+        s.advance_byte();
+    }
+    None
+}
+
 /// Fast-scan an Elm file for its module header, imports, exposing list, and
 /// top-level symbols. Returns `None` if anything looks malformed or outside
 /// the scanner's subset so the caller can fall back to `ElmParser::parse`.
@@ -1296,7 +1349,7 @@ pub fn scan_elm_file(source: &str) -> Option<ScannedFile> {
             ..
         } => symbols.push(ElmSymbol {
             name,
-            kind: SymbolKind::INTERFACE,
+            kind: SymbolKind::Port,
             range: Range::new(start_pos, end_pos),
             definition_range: def_range,
             type_annotation_range: None,
@@ -1313,7 +1366,7 @@ pub fn scan_elm_file(source: &str) -> Option<ScannedFile> {
             ..
         } => symbols.push(ElmSymbol {
             name,
-            kind: SymbolKind::STRUCT,
+            kind: SymbolKind::Alias,
             range: Range::new(start_pos, end_pos),
             definition_range: def_range,
             type_annotation_range: None,
@@ -1330,7 +1383,7 @@ pub fn scan_elm_file(source: &str) -> Option<ScannedFile> {
             ..
         } => symbols.push(ElmSymbol {
             name,
-            kind: SymbolKind::ENUM,
+            kind: SymbolKind::Type,
             range: Range::new(start_pos, end_pos),
             definition_range: def_range,
             type_annotation_range: None,
@@ -1351,7 +1404,7 @@ pub fn scan_elm_file(source: &str) -> Option<ScannedFile> {
             ..
         } => symbols.push(ElmSymbol {
             name,
-            kind: SymbolKind::FUNCTION,
+            kind: SymbolKind::Function,
             range: Range::new(start_pos, end_pos),
             definition_range: def_range,
             type_annotation_range: None,
@@ -1363,7 +1416,7 @@ pub fn scan_elm_file(source: &str) -> Option<ScannedFile> {
 
     // Attach type annotations regardless of whether they appeared before or after the value
     for sym in &mut symbols {
-        if sym.kind == SymbolKind::FUNCTION {
+        if sym.kind == SymbolKind::Function {
             if let Some(&ann) = type_annotations.get(&sym.name) {
                 sym.type_annotation_range = Some(ann);
                 sym.range.start = ann.start;
@@ -1489,7 +1542,7 @@ pub(crate) fn contains_whole_word(text: &str, word: &str) -> bool {
     false
 }
 
-fn is_elm_reserved_keyword(word: &str) -> bool {
+pub(crate) fn is_elm_reserved_keyword(word: &str) -> bool {
     matches!(
         word,
         "module"
@@ -1512,6 +1565,55 @@ fn is_elm_reserved_keyword(word: &str) -> bool {
             | "command"
             | "subscription"
     )
+}
+
+/// Where a piece of a text begins in it
+pub(crate) fn place_in(text: &str, piece: &str) -> usize {
+    piece.as_ptr() as usize - text.as_ptr() as usize
+}
+
+/// The pieces of a text between its comments, strings and characters, where a
+/// name is a name. A shader stays in them, as it names fields. A text in which
+/// one of those does not end is one piece.
+pub(crate) fn code_of(source: &str) -> Vec<&str> {
+    match pieces_of_code(source) {
+        (pieces, true) => pieces,
+        _ => vec![source],
+    }
+}
+
+/// The same pieces and whether all of the others end. One that does not takes
+/// up the rest of the text.
+pub(crate) fn pieces_of_code(source: &str) -> (Vec<&str>, bool) {
+    let mut pieces = Vec::new();
+    let mut begins = 0;
+    let mut s = Scanner::new(source);
+    while let Some(found) = source[s.pos..].find(['"', '\'', '{', '-', '[']) {
+        let at = s.pos + found;
+        // Its line is of no interest here
+        s.pos = at;
+        let is_shader = s.starts_with("[glsl|");
+        let passed = match s.step_comment(false) {
+            Some(false) => s
+                .step_literal()
+                .map(|step| !matches!(step, LiteralStep::None)),
+            commented => commented,
+        };
+        match passed {
+            Some(true) if is_shader => {}
+            Some(true) => {
+                pieces.push(&source[begins..at]);
+                begins = s.pos;
+            }
+            Some(false) => s.pos = at + 1,
+            None => {
+                pieces.push(&source[begins..at]);
+                return (pieces, false);
+            }
+        }
+    }
+    pieces.push(&source[begins..]);
+    (pieces, true)
 }
 
 /// Lex `source` in a single pass to count code identifiers, comments, and
@@ -1657,6 +1759,15 @@ mod tests {
         assert!(scan_elm_file(paren_alias).is_none());
         assert!(scan_elm_decls(paren_alias).is_none());
 
+        // One of a tuple or of a function in brackets is no record alias
+        let tuple_alias = "module A exposing (..)\n\ntype alias A =\n    ( { x : Int }, List ( Int, Int ) )\n\ntype alias F = (Int -> Int)\n\nmain = 1\n";
+        let decls = scan_elm_decls(tuple_alias).unwrap();
+        let names: Vec<&str> = decls.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["A", "F", "main"]);
+        assert!(decls.record_aliases.is_empty());
+        let file = scan_elm_file(tuple_alias).unwrap();
+        assert!(file.symbols.iter().all(|symbol| !symbol.is_record_alias));
+
         // Infix with inline trailing comment parses clean identifier
         let infix_comment =
             "module A exposing (..)\n\ninfix left 0 (|>) = apR--comment\n\nmain = 1\n";
@@ -1670,6 +1781,38 @@ mod tests {
         let file = scan_elm_file(after_ann).unwrap();
         assert_eq!(file.symbols.len(), 1);
         assert!(file.symbols[0].type_annotation_range.is_some());
+    }
+
+    #[test]
+    fn the_fields_of_a_record_with_a_line_for_each() {
+        let fields = |code: &str| {
+            let fields = scan_fields(code)?;
+            let texts = fields.into_iter().map(|field| code[field].to_string());
+            Some(texts.collect::<Vec<_>>())
+        };
+        let record = "entrée { a, élève } =\n    { x = [ 1, 2 ]\n    -- , no\n    , y =\n        { z = \"}\"\n        , u = ','\n        }\n\n    , v = ( 1\n        , 2 )\n    }\n        |> run\n";
+        assert_eq!(
+            fields(record).unwrap(),
+            [
+                "entrée { a, élève } =\n    { x = [ 1, 2 ]\n    -- , no\n",
+                "    , y =\n        { z = \"}\"\n        , u = ','\n        }\n\n",
+                "    , v = ( 1\n        , 2 )\n",
+                "    }\n        |> run\n",
+            ]
+        );
+        let closed_at_once = "a =\n    { x = 1\n    , y = 2 } |> run\n";
+        let parts = ["a =\n    { x = 1\n", "    , y = 2 } |> run\n"];
+        assert_eq!(fields(closed_at_once).unwrap(), parts);
+        for other in [
+            "a =\n    { x = 1, y = 2 }\n",
+            "a =\n    { x = 1\n    , y = 2, z = 3\n    }\n",
+            "a =\n    [ { x = 1\n      , y = 2\n      }\n    ]\n",
+            "a =\n    [ 1\n    , 2\n    ]\n",
+            "a =\n    {}\n",
+            "a =\n    { x = 1\n    , y = 2\n",
+        ] {
+            assert_eq!(fields(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -1753,6 +1896,59 @@ unannotated x =
     }
 
     #[test]
+    fn the_code_of_a_text_is_what_its_strings_and_comments_leave() {
+        let code = |source: &str| code_of(source).concat();
+        assert_eq!(
+            code("a = \"b\\\"c\" -- d\ne = '\\'' {- f {- g -} -} ++ h"),
+            "a =  \ne =   ++ h"
+        );
+        assert_eq!(
+            code("a = \"\"\"b \"c\" -- \"\"\" - { d | e = '\"' }"),
+            "a =  - { d | e =  }"
+        );
+        assert_eq!(code("a = [glsl| b \" |] c"), "a = [glsl| b \" |] c");
+        assert_eq!(code("a = \"b\nc = d"), "a = \"b\nc = d");
+
+        // The syntax tree has the same strings and comments
+        fn left_by<'s>(
+            node: tree_sitter::Node,
+            source: &'s str,
+            at: &mut usize,
+            left: &mut Vec<&'s str>,
+        ) {
+            let kind = node.kind();
+            if kind.contains("comment")
+                || kind.starts_with("string_c")
+                || kind.starts_with("char_c")
+            {
+                left.push(&source[*at..node.start_byte()]);
+                *at = node.end_byte();
+                return;
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                left_by(child, source, at, left);
+            }
+        }
+        let parser = ElmParser::new();
+        let mut checked = 0;
+        for (place, source) in crate::workspace::test_support::fixture_sources() {
+            let tree = parser.parse(&source).unwrap();
+            if tree.root_node().has_error() {
+                continue;
+            }
+            let (mut at, mut left) = (0, Vec::new());
+            left_by(tree.root_node(), &source, &mut at, &mut left);
+            left.push(&source[at..]);
+            // A line comment takes its line break along in the tree
+            let shown = |code: String| code.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(shown(code(&source)), shown(left.concat()), "{place}");
+            checked += 1;
+        }
+        assert!(checked > 5, "{checked} files checked");
+    }
+
+    #[test]
     fn scan_matches_tree_sitter_on_meetdown() {
         let parser = ElmParser::new();
         let meetdown = std::path::Path::new("tests/meetdown/src");
@@ -1794,7 +1990,7 @@ unannotated x =
                     .into_iter()
                     .filter(|sym| {
                         sym.definition_range.start.character == 0
-                            || sym.kind != SymbolKind::FUNCTION
+                            || sym.kind != SymbolKind::Function
                     })
                     .collect();
                 let sc_names: Vec<_> = scanned

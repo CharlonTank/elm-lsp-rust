@@ -1,6 +1,6 @@
 {
   "elr": {
-    "command": "node",
-    "args": ["${CLAUDE_PLUGIN_ROOT}/mcp-wrapper/index.mjs", "--elm-projects-only"]
+    "command": "${CLAUDE_PLUGIN_ROOT}/target/release/elm_lsp",
+    "args": ["mcp", "--elm-projects-only"]
   }
 }

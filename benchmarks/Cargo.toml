@@ -1,0 +1,28 @@
+[package]
+name = "benchmark"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Measures what the server is worth to Claude Code when it refactors Elm code"
+license = "MIT"
+publish = false
+
+# It has nothing of elm_lsp, so that its judgment does not depend on what it measures. Every
+# crate is one that elm_lsp has in its build already.
+[dependencies]
+# Elm parsing
+tree-sitter = "0.27"
+tree-sitter-elm = "5.9"
+
+# Plans, records and what Claude Code prints
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The files of a project
+walkdir = "3"
+
+# Signals and process groups
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

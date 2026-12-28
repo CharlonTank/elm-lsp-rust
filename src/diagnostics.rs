@@ -1,8 +1,10 @@
-use serde::{Deserialize, Serialize};
+use lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
+use std::process::ExitStatus;
+use std::time::Duration;
 
+use crate::programs::{ended_within, Programs};
 use crate::workspace::{compilers_for, unreadable_elm_json, TEST_DIRECTORY};
 
 #[derive(Debug, Deserialize)]
@@ -12,6 +14,9 @@ pub enum ElmMakeOutput {
     CompileErrors { errors: Vec<ElmError> },
     #[serde(rename = "error")]
     GeneralError {
+        /// The file it is about, where it is about one
+        #[serde(default)]
+        path: Option<String>,
         title: String,
         message: Vec<MessagePart>,
     },
@@ -49,6 +54,22 @@ pub enum MessagePart {
     Styled { string: String },
 }
 
+impl ElmProblem {
+    /// Where it is. The compiler counts from 1.
+    pub(crate) fn range(&self) -> Range {
+        let position = |at: &ElmPosition| {
+            Position::new(at.line.saturating_sub(1), at.column.saturating_sub(1))
+        };
+        Range::new(position(&self.region.start), position(&self.region.end))
+    }
+}
+
+/// The text of a message, without its colors and the blanks around it
+pub(crate) fn in_words(message: &[MessagePart]) -> String {
+    let text: String = message.iter().map(MessagePart::to_string).collect();
+    text.trim().to_string()
+}
+
 impl std::fmt::Display for MessagePart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -58,7 +79,7 @@ impl std::fmt::Display for MessagePart {
 }
 
 /// A problem the compiler reported in a file other than the one asked about.
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq)]
 pub struct ProblemElsewhere {
     pub path: String,
     /// 1-indexed, as the compiler prints it
@@ -104,7 +125,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The elm.json of a project. A build starts with it, because the compiler
 /// answers one that is no JSON with an internal error that names no file.
-fn elm_json_of(workspace_root: &Path) -> Result<serde_json::Value, NoVerdict> {
+pub(crate) fn elm_json_of(workspace_root: &Path) -> Result<serde_json::Value, NoVerdict> {
     std::fs::read_to_string(workspace_root.join("elm.json"))
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
@@ -119,32 +140,73 @@ const CACHE_TROUBLE: [&str; 2] = [
     r#""title":"CORRUPT CACHE""#,
 ];
 
-/// How often a build is run that ends in `CACHE_TROUBLE`
+/// How often a build is run that ends in `CACHE_TROUBLE` or in a crash
 const MAX_BUILDS: usize = 3;
 
+/// The signal of a process that reads memory which is not its own
+const SEGMENTATION_FAULT: i32 = 11;
+
+/// Whether the compiler crashed. A script that starts it reports the signal
+/// that it died of as 128 and its number.
+fn crashed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    signal == Some(SEGMENTATION_FAULT) || status.code() == Some(128 + SEGMENTATION_FAULT)
+}
+
+/// How long a compiler may go on. No call waits that long for one, and it is left to end by
+/// itself before, because half of a cache is no use to the next build. This ends one that
+/// hangs.
+const LONGEST_BUILD: Duration = Duration::from_secs(30 * 60);
+
 /// Build a file, and build it again while the compiler stumbles over its own
-/// cache, which says nothing about the code. `None` when the compiler could
-/// not be started.
-fn build(compiler: &str, root: &Path, file_path: &str) -> Option<Output> {
+/// cache or crashes, which says nothing about the code. Gives what it says of
+/// errors, which is nothing where the file compiles.
+fn build(
+    programs: &Programs,
+    compiler: &str,
+    root: &Path,
+    file_path: &str,
+) -> Result<Option<String>, NoVerdict> {
     let run = || {
-        Command::new(compiler)
-            .args(["make", file_path, "--report=json", "--output=/dev/null"])
-            .current_dir(root)
-            .output()
-            .ok()
+        let mut command = programs.command(compiler);
+        command.args(["make", file_path, "--report=json", "--output=/dev/null"]);
+        command.current_dir(root);
+        match ended_within(LONGEST_BUILD, command, "") {
+            Ok(Some((status, _, said))) => Ok((status, said)),
+            Ok(None) => Err(NoVerdict::Other(format!(
+                "The Elm compiler was still at work after {} minutes and was ended. This says nothing about the code",
+                LONGEST_BUILD.as_secs() / 60
+            ))),
+            Err(_) => Err(NoVerdict::NoCompiler),
+        }
     };
-    let mut output = run()?;
+    let (mut status, mut said) = run()?;
     for _ in 1..MAX_BUILDS {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stumbled =
-            !output.status.success() && CACHE_TROUBLE.iter().any(|said| stderr.contains(said));
-        if !stumbled {
+        let stumbled = !status.success() && CACHE_TROUBLE.iter().any(|one| said.contains(one));
+        if !stumbled && !crashed(status) {
             break;
         }
-        forget_cache(root, &stderr);
-        output = run()?;
+        forget_cache(root, &said);
+        (status, said) = run()?;
     }
-    Some(output)
+    Ok((!status.success()).then_some(said))
+}
+
+/// Build a file with the first compiler of the project that can be started
+pub(crate) fn build_with(
+    programs: &Programs,
+    elm_json: &serde_json::Value,
+    root: &Path,
+    file_path: &str,
+) -> Result<Option<String>, NoVerdict> {
+    let [first, other] = compilers_for(elm_json);
+    match build(programs, first, root, file_path) {
+        Err(NoVerdict::NoCompiler) => build(programs, other, root, file_path),
+        built => built,
+    }
 }
 
 /// Have the next build in `root` start without the cache that a compiler names
@@ -169,7 +231,11 @@ fn forget_cache(root: &Path, stderr: &str) {
 /// An `Err` means there is no verdict: elm.json could not be read, no
 /// compiler could be started, or its report could not be read. That must
 /// never look like a clean build.
-pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileReport, NoVerdict> {
+pub fn get_diagnostics(
+    workspace_root: &Path,
+    programs: &Programs,
+    file_uri: &Url,
+) -> Result<CompileReport, NoVerdict> {
     let file_path = file_uri
         .to_file_path()
         .map_err(|_| NoVerdict::Other(format!("{} is not a file", file_uri)))?
@@ -181,20 +247,10 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
     let build_root = test_project_for(workspace_root, &elm_json, &file_path)?
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
-    // The first compiler that can be started does the build
-    let output = compilers_for(&elm_json)
-        .into_iter()
-        .find_map(|compiler| build(compiler, &build_root, &file_path))
-        .ok_or(NoVerdict::NoCompiler)?;
-
-    // If successful, no errors
-    if output.status.success() {
-        return Ok(CompileReport::default());
+    match build_with(programs, &elm_json, &build_root, &file_path)? {
+        None => Ok(CompileReport::default()),
+        Some(said) => parse_elm_output(&said, &file_path, &build_root).map_err(NoVerdict::Other),
     }
-
-    // elm make outputs JSON to stderr
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    parse_elm_output(&stderr, &file_path, &build_root).map_err(NoVerdict::Other)
 }
 
 /// The directory to build a test module in, or `None` for a file that is
@@ -239,7 +295,7 @@ fn test_project_for(
         )));
     }
 
-    let mut elm_json = elm_json.clone();
+    let mut elm_json = with_test_dependencies(elm_json);
     // An absolute path stays what it is when it is joined
     let directories: Vec<String> = listed
         .iter()
@@ -248,6 +304,30 @@ fn test_project_for(
         .map(|dir| Path::new("../..").join(dir).to_string_lossy().to_string())
         .collect();
     elm_json["source-directories"] = directories.into();
+
+    // The compiler keeps its cache here between builds
+    let directory = root.join("elm-stuff").join("elm-lsp-tests");
+    let generated = format!("{elm_json:#}");
+    let cannot_write = |e: std::io::Error| {
+        NoVerdict::Other(format!(
+            "{} is a test module, and the project to build it in could not be written at {}: {}",
+            file_path,
+            directory.display(),
+            e
+        ))
+    };
+    std::fs::create_dir_all(&directory).map_err(cannot_write)?;
+    let target = directory.join("elm.json");
+    if std::fs::read_to_string(&target).ok().as_deref() != Some(generated.as_str()) {
+        std::fs::write(&target, generated).map_err(cannot_write)?;
+    }
+    Ok(Some(directory))
+}
+
+/// The elm.json of an application whose modules can use its test-dependencies,
+/// the way elm-test makes it
+pub(crate) fn with_test_dependencies(elm_json: &serde_json::Value) -> serde_json::Value {
+    let mut elm_json = elm_json.clone();
     let test_dependencies = elm_json
         .get("test-dependencies")
         .cloned()
@@ -278,37 +358,13 @@ fn test_project_for(
         indirect.retain(|name, _| !direct.contains(name));
     }
     elm_json["test-dependencies"] = serde_json::json!({ "direct": {}, "indirect": {} });
-
-    // The compiler keeps its cache here between builds
-    let directory = root.join("elm-stuff").join("elm-lsp-tests");
-    let generated = format!("{elm_json:#}");
-    let cannot_write = |e: std::io::Error| {
-        NoVerdict::Other(format!(
-            "{} is a test module, and the project to build it in could not be written at {}: {}",
-            file_path,
-            directory.display(),
-            e
-        ))
-    };
-    std::fs::create_dir_all(&directory).map_err(cannot_write)?;
-    let target = directory.join("elm.json");
-    if std::fs::read_to_string(&target).ok().as_deref() != Some(generated.as_str()) {
-        std::fs::write(&target, generated).map_err(cannot_write)?;
-    }
-    Ok(Some(directory))
+    elm_json
 }
 
 /// `root` is the directory the compiler ran in. Its relative paths start there.
 fn parse_elm_output(output: &str, file_path: &str, root: &Path) -> Result<CompileReport, String> {
-    // What the compiler has to say about its cache comes before the report
-    let report = match output.find("\n{") {
-        Some(end_of_line) if !output.starts_with('{') => &output[end_of_line + 1..],
-        _ => output,
-    };
-    let parsed: Result<ElmMakeOutput, _> = serde_json::from_str(report);
-
-    match parsed {
-        Ok(ElmMakeOutput::CompileErrors { errors }) => {
+    match read_report(output)? {
+        ElmMakeOutput::CompileErrors { errors } => {
             let mut report = CompileReport::default();
 
             for error in errors {
@@ -328,7 +384,7 @@ fn parse_elm_output(output: &str, file_path: &str, root: &Path) -> Result<Compil
 
             Ok(report)
         }
-        Ok(ElmMakeOutput::GeneralError { title, message }) => {
+        ElmMakeOutput::GeneralError { title, message, .. } => {
             // General error (e.g., elm.json issues)
             let msg: String = message.iter().map(|p| p.to_string()).collect();
             Ok(CompileReport {
@@ -336,32 +392,40 @@ fn parse_elm_output(output: &str, file_path: &str, root: &Path) -> Result<Compil
                 elsewhere: vec![],
             })
         }
-        Err(e) => {
-            tracing::debug!("Failed to parse elm make output ({}): {}", e, output);
-            let first_line = output
-                .lines()
-                .find(|line| line.contains(char::is_alphanumeric))
-                .unwrap_or("it printed nothing");
-            Err(format!(
-                "The compiler failed, and its report could not be read: {}",
-                first_line.chars().take(200).collect::<String>()
-            ))
-        }
     }
 }
 
+/// The report that the compiler printed
+pub(crate) fn read_report(output: &str) -> Result<ElmMakeOutput, String> {
+    // What the compiler has to say about its cache comes before the report
+    let report = match output.find("\n{") {
+        Some(end_of_line) if !output.starts_with('{') => &output[end_of_line + 1..],
+        _ => output,
+    };
+    // It leaves a tab of the code that it shows as it is, which JSON does not know in a string
+    let is_loose = |letter: char| letter.is_ascii_control() && !matches!(letter, '\n' | '\r');
+    let mut escaped = String::with_capacity(report.len());
+    for letter in report.chars() {
+        match is_loose(letter) {
+            true => escaped.push_str(&format!("\\u{:04x}", u32::from(letter))),
+            false => escaped.push(letter),
+        }
+    }
+    serde_json::from_str(&escaped).map_err(|_| {
+        let first_line = output
+            .lines()
+            .find(|line| line.contains(char::is_alphanumeric))
+            .unwrap_or("it printed nothing");
+        format!(
+            "The compiler failed, and its report could not be read: {}",
+            first_line.chars().take(200).collect::<String>()
+        )
+    })
+}
+
 fn problem_to_diagnostic(problem: &ElmProblem) -> Diagnostic {
-    // The compiler counts from 1
-    let position =
-        |at: &ElmPosition| Position::new(at.line.saturating_sub(1), at.column.saturating_sub(1));
-    let message: String = problem.message.iter().map(|p| p.to_string()).collect();
-    error_at(
-        Range::new(
-            position(&problem.region.start),
-            position(&problem.region.end),
-        ),
-        format!("{}\n\n{}", problem.title, message.trim()),
-    )
+    let message = in_words(&problem.message);
+    error_at(problem.range(), format!("{}\n\n{message}", problem.title))
 }
 
 fn error_at(range: Range, message: String) -> Diagnostic {
@@ -430,6 +494,16 @@ mod tests {
     }
 
     #[test]
+    fn test_a_report_with_a_tab_in_the_code_that_it_shows_is_read() {
+        let json = "{\"type\":\"compile-errors\",\"errors\":[{\"path\":\"src/A.elm\",\"name\":\"A\",\"problems\":[{\"title\":\"TYPE MISMATCH\",\"region\":{\"start\":{\"line\":6,\"column\":5},\"end\":{\"line\":6,\"column\":8}},\"message\":[\"6|     1 -- a\tb\u{1}\"]}]}]}\n";
+        let report = parse_elm_output(json, "/test/src/A.elm", Path::new("/test")).unwrap();
+        assert_eq!(
+            report.diagnostics[0].message,
+            "TYPE MISMATCH\n\n6|     1 -- a\tb\u{1}"
+        );
+    }
+
+    #[test]
     fn test_a_report_is_read_after_a_word_about_the_cache() {
         let word = "+----------\n|  Corrupt File: /test/elm-stuff/0.19.1/i.dat\n|   Byte Offset: 9\n+----------\n\n";
         let general =
@@ -484,7 +558,9 @@ mod tests {
 
         for dir in [&missing, &broken] {
             let main = Url::from_file_path(dir.path().join("src/Main.elm")).unwrap();
-            let problem = get_diagnostics(dir.path(), &main).unwrap_err().to_string();
+            let problem = get_diagnostics(dir.path(), &Programs::default(), &main)
+                .unwrap_err()
+                .to_string();
             let named = format!("Cannot read {}: ", dir.path().join("elm.json").display());
             assert!(problem.starts_with(&named), "{}", problem);
         }

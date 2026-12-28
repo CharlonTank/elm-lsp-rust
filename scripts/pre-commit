@@ -1,0 +1,8 @@
+#!/bin/sh
+# A git hook that runs every test before a commit, and stops the commit where one fails.
+# To have it in a clone: ln -s ../../scripts/pre-commit .git/hooks/pre-commit
+
+# Git tells its hooks in these variables which repository it works in, and some tests make
+# repositories of their own
+unset $(git rev-parse --local-env-vars)
+exec cargo test --release --locked --workspace

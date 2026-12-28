@@ -1,7 +1,7 @@
 {
   "name": "elm-lsp-rust",
-  "description": "Fast Elm Language Server (Rust) - go-to-definition, find references, rename, code actions, move function, file rename/move, smart variant add/removal, and field removal",
-  "version": "0.4.1",
+  "description": "Elm refactoring for agents - rename, move functions and types, add and remove variants and fields across a whole project, go to definition, find references and compile",
+  "version": "0.5.0",
   "author": {
     "name": "Charles-Andre Assus",
     "email": "charlonpub@gmail.com"
@@ -14,8 +14,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/setup.mjs\"",
-            "timeout": 300
+            "command": "cargo build --release --locked --quiet --manifest-path \"${CLAUDE_PLUGIN_ROOT}/Cargo.toml\"",
+            "timeout": 600
           }
         ]
       }

@@ -1,6 +1,6 @@
 # elm-lsp-rust
 
-Fast Elm Language Server (Rust) for coding agents. **Not for text editors** - agents reach it through an MCP server or a command-line interface.
+Navigation and project-wide refactoring of Elm code (Rust) for coding agents. **Not for text editors** - agents reach it through an MCP server or a command-line interface, which are one program.
 
 ## IMPORTANT RULE TO ALWAYS KEEP IN MIND/CONTEXT
 
@@ -19,46 +19,47 @@ Fast Elm Language Server (Rust) for coding agents. **Not for text editors** - ag
 ## Commands
 
 ```bash
-cargo build --release --locked
-cargo test --release --locked                                           # Rust unit tests
-(cd tests && npm ci --ignore-scripts)                                   # once per clone
-node tests/run_tests.mjs && node tests/test_meetdown_comprehensive.mjs  # tools and language server
-node --test tests/*.test.mjs                                            # MCP server, CLI, harness config, benchmark
-node mcp-wrapper/cli.mjs config --markdown > docs/harnesses.md          # after editing harnesses.mjs
+cargo build --release --locked                                   # the program, target/release/elm_lsp
+cargo test --release --locked --workspace                        # all tests
+cargo test --release --locked --lib                              # what the modules do, in seconds
+cargo test --release --locked --test program move                # the program from outside, tests with "move" in their name
+cargo run --release --locked -- config --markdown > docs/harnesses.md  # after editing src/harnesses.rs
+ln -s ../../scripts/pre-commit .git/hooks/pre-commit             # all tests before each commit
 ```
 
-The suites need `elm` 0.19.1 and `elm-format` on `PATH`, and Node.js 20.4 or newer. The meetdown suite also needs `lamdera`. The benchmark's tests need `git` and a `ps` that lists the machine's processes.
+The tests of the program need `elm` 0.19.1, `elm-format` and `lamdera` on `PATH`. Those of the benchmark need `git` and a `ps` that lists the machine's processes.
 
 ## Key Files
 
-- `src/workspace/` - Core logic: indexing, name resolution in `resolve.rs`, references, rename, move function, add/remove variant, remove field
+Each file says at its top what it is for.
+
+- `src/workspace/` - The index of a project and what a refactoring changes in it: name resolution in `resolve.rs`, `move_function.rs`, `variant_operations.rs`, `field_operations.rs`, `arguments.rs`, the writing of whole declarations in `declarations.rs`
 - `src/field_inference.rs` - Whole-project type inference for field definition, references, rename and removal
-- `src/server.rs` - LSP protocol handlers
-- `mcp-wrapper/tools.mjs` - Tool definitions, shared by the MCP server and the CLI
-- `mcp-wrapper/move-function.mjs` - `elm_move_function`, which moves the lines of a function and applies the server's move plan across imports and callers
-- `mcp-wrapper/index.mjs` - Minimal-context MCP server (5 direct refactoring tools + `elm_query` + `elm_edit` over stdio and HTTP)
-- `mcp-wrapper/sessions.mjs` - The sessions of the HTTP server, which keeps their streams alive and forgets those whose client is gone
-- `mcp-wrapper/cli.mjs` - Command-line interface
-- `mcp-wrapper/doctor.mjs` - The installation checks of `cli.mjs doctor`
-- `mcp-wrapper/lsp-client.mjs` - Starts the Rust binary and speaks LSP to it
-- `mcp-wrapper/workspace.mjs` - Finds the Elm project of a file, checks that a path lies in it and writes the edits of a refactoring
-- `mcp-wrapper/builds.mjs` - Runs the compiles of all projects one at a time, and refuses one where memory is short
-- `mcp-wrapper/kept-types.mjs` - The warning or refusal for a change that affects values Lamdera has stored, found by `src/workspace/kept_types.rs`
-- `mcp-wrapper/cancellation.mjs` - Keeps a call that the harness gave up from changing files later
-- `mcp-wrapper/errors.mjs` - `ToolError`, a failure that the agent is shown and can act on
-- `mcp-wrapper/harnesses.mjs` - How each harness registers the server, source of `docs/harnesses.md`
-- `benchmarks/` - Claude Code refactoring benchmark (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
+- `src/tools/` - What each tool takes, does and says. `shape.rs` describes and checks the arguments, `work.rs` reads and writes for a running call
+- `src/text/` - Elm code as text: the head of a file, its layout by elm-format, pieces of code, the merge of two changes
+- `src/telling/` - What an agent is shown of a project: declarations with their types and uses
+- `src/asking/` - The changes of `--ask`: a draft with its questions, the answers, and what the compiler says about it
+- `src/mcp/` - The MCP server over stdio and HTTP. `definitions.rs` has all that a model reads of it in every request
+- `src/command_line.rs` - The same tools from a shell, and `doctor`, `config`, `skill`, `guard`
+- `src/service.rs`, `src/turns.rs`, `src/project.rs` - What the calls share: the indexes, and the order in which calls for one project run
+- `src/writing.rs` - The new texts of a change on their way to the disk: all of them or none, and never over what somebody else wrote meanwhile
+- `src/builds.rs`, `src/programs.rs`, `src/diagnostics.rs` - The runs of the compiler and of elm-format, one at a time where memory is short
+- `src/harnesses.rs` - How each harness registers the server, source of `docs/harnesses.md`
+- `tests/program/` - The program from outside: its command line, its server over stdio and HTTP, and an application (`tests/meetdown`) that is refactored and compiled
+- `benchmarks/` - Claude Code refactoring benchmark, a package of its own (`baseline` vs `lsp`, default `claude-haiku-5-5`, 6 task types, levels `10,50`)
 
 ## MCP Tool
 
-Seven minimal MCP tools (~688 tokens vs ~6,290 for 22 verbose tools, -89.1%):
+Seven minimal MCP tools (~708 tokens vs ~6,290 for 22 verbose tools, -88.7%):
 - Direct refactoring tools (auto-locate declarations via Rust tree-sitter AST; accept `type` to disambiguate fields/variants): `elm_rename`, `elm_move_function`, `elm_add_variant`, `elm_remove_variant`, `elm_remove_field`.
 - Read-only query tool (`readOnlyHint: true`): `elm_query` accepting `{ action, params }` for `definition`, `references`, `symbols`, `diagnostics`, `code_actions`, `notify_file_changed`, `help` (sole tool exposed under `--read-only`, ~154 tokens).
 - File-writing tool: `elm_edit` accepting `{ action, params }` for `format`, `apply_code_action`, `rename_file`, `move_file`, `erd`, `help`.
-All 22 underlying `elm_*` tools remain exposed through `mcp-wrapper/cli.mjs`.
+- With `--ask`, six more (~2,270 tokens in all), and every change of code becomes a draft that asks about its places before a file is written: `elm_show`, `elm_change`, `elm_add_field`, `elm_change_field`, `elm_change_arguments`, `elm_answer`.
+All 26 underlying `elm_*` tools are commands of `elm_lsp`.
 
 ## Release
 
-1. Update version in `.claude-plugin/plugin.json`
+1. Update the version in `Cargo.toml`, `Cargo.lock` and `.claude-plugin/plugin.json`
 2. Commit, push, tag: `git tag vX.Y.Z && git push origin vX.Y.Z`
-3. Update `elm-lsp-plugin` marketplace
+3. Make a GitHub release of the tag
+4. Update the `elm-lsp-plugin` marketplace

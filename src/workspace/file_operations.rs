@@ -5,15 +5,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
 
+use crate::failure::{refused, Failure, Outcome};
 use super::resolve::{split_qid, Declared, Namespace};
-use super::{
-    composed, is_module_segment, is_same_file, normalized, FileOperationResult, Workspace,
-    LAMDERA_PROTECTED_FILES,
-};
+use super::module_names::{composed, is_module_segment};
+use super::{FileOperationResult, Workspace, LAMDERA_PROTECTED_FILES};
 use crate::field_inference::text;
 use crate::parser::{range_of, ElmParser};
+use crate::paths::{is_same_file, normalized};
 
 /// `path` with each part that the disk does not hold yet in the form a
 /// module's name has, every accent written as one letter. A file system that
@@ -35,19 +35,19 @@ fn with_new_names_composed(path: &Path) -> PathBuf {
 
 impl Workspace {
     /// Rename a file and update its module declaration + all imports
-    pub fn rename_file(&self, uri: &Url, new_name: &str) -> anyhow::Result<FileOperationResult> {
+    pub fn rename_file(&self, uri: &Url, new_name: &str) -> Outcome<FileOperationResult> {
         let (old_path, content, old_module_name) = self.file_to_change(uri, "rename")?;
 
         // Validate new name
         if !new_name.ends_with(".elm") {
-            return Err(anyhow::anyhow!("New name must end with .elm"));
+            return refused("New name must end with .elm");
         }
 
         // Compute new module name (just the filename without .elm)
         // Only the one ending: "Text.elm.elm" is no name of a module
         let new_module_base = composed(new_name.strip_suffix(".elm").unwrap_or(new_name));
         if !is_module_segment(&new_module_base) {
-            return Err(anyhow::anyhow!(
+            return refused(format!(
                 "\"{}\" is no module name. It has to start with an upper-case letter and hold only letters, digits and underscores",
                 new_module_base
             ));
@@ -57,7 +57,7 @@ impl Workspace {
         let new_path = with_new_names_composed(
             &old_path
                 .parent()
-                .ok_or_else(|| anyhow::anyhow!("Invalid file path"))?
+                .ok_or_else(|| Failure::from("Invalid file path"))?
                 .join(new_name),
         );
 
@@ -91,12 +91,12 @@ impl Workspace {
     }
 
     /// Move a file to a new location and update its module declaration + all imports
-    pub fn move_file(&self, uri: &Url, target_path: &str) -> anyhow::Result<FileOperationResult> {
+    pub fn move_file(&self, uri: &Url, target_path: &str) -> Outcome<FileOperationResult> {
         let (old_path, content, old_module_name) = self.file_to_change(uri, "move")?;
 
         // Validate target path
         if !target_path.ends_with(".elm") {
-            return Err(anyhow::anyhow!("Target path must end with .elm"));
+            return refused("Target path must end with .elm");
         }
 
         // The full new path. A relative target starts at the workspace root.
@@ -123,24 +123,24 @@ impl Workspace {
 
     /// The path, the text and the module name of a file to rename or move,
     /// which no file that Lamdera needs at the root of src may be
-    fn file_to_change(&self, uri: &Url, verb: &str) -> anyhow::Result<(PathBuf, String, String)> {
+    fn file_to_change(&self, uri: &Url, verb: &str) -> Outcome<(PathBuf, String, String)> {
         let path = uri
             .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
+            .map_err(|_| Failure::from("Invalid file URI"))?;
         let file_name = path.file_name().and_then(|name| name.to_str());
         let is_in_src = path.parent().is_some_and(|parent| parent.ends_with("src"));
         if let Some(name) = file_name.filter(|name| LAMDERA_PROTECTED_FILES.contains(name)) {
             if self.is_lamdera_project && is_in_src {
-                anyhow::bail!(
+                return refused(format!(
                     "Cannot {} {} in a Lamdera project - this file is required by Lamdera",
                     verb,
                     name
-                );
+                ));
             }
         }
         let content = std::fs::read_to_string(&path)?;
         let module_name = extract_module_name_from_content(&content)
-            .ok_or_else(|| anyhow::anyhow!("Could not extract module name from file"))?;
+            .ok_or_else(|| Failure::from("Could not extract module name from file"))?;
         Ok((path, content, module_name))
     }
 
@@ -154,7 +154,7 @@ impl Workspace {
         old_module_name: String,
         new_path: PathBuf,
         new_module_name: String,
-    ) -> anyhow::Result<FileOperationResult> {
+    ) -> Outcome<FileOperationResult> {
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
         if let Some(name_range) = find_module_name_range(content) {
             changes.entry(uri.clone()).or_default().push(TextEdit {
@@ -201,7 +201,7 @@ impl Workspace {
         home: &Url,
         home_content: &str,
         changes: &mut HashMap<Url, Vec<TextEdit>>,
-    ) -> anyhow::Result<usize> {
+    ) -> Outcome<usize> {
         let mut files_updated = 0;
         // What the renamed module declares
         let declared: BTreeMap<String, Declared> = self
@@ -308,7 +308,7 @@ impl Workspace {
         old_module: &str,
         new_module: &str,
         changes: &mut HashMap<Url, Vec<TextEdit>>,
-    ) -> anyhow::Result<()> {
+    ) -> Outcome<()> {
         let path = self.root_path.join("elm.json");
         let Ok(content) = std::fs::read_to_string(&path) else {
             return Ok(());
@@ -317,8 +317,8 @@ impl Workspace {
         if entries.is_empty() {
             return Ok(());
         }
-        let uri = Url::from_file_path(&path).map_err(|_| anyhow::anyhow!("Invalid path"))?;
-        let new_text = serde_json::to_string(new_module)?;
+        let uri = Url::from_file_path(&path).map_err(|_| Failure::from("Invalid path"))?;
+        let new_text = serde_json::Value::from(new_module).to_string();
         changes
             .entry(uri)
             .or_default()
@@ -399,7 +399,7 @@ fn exposed_module_entries(content: &str, module: &str) -> Vec<Range> {
 }
 
 /// The line and the column of a byte of the text. Columns count bytes.
-fn position_of(content: &str, offset: usize) -> Position {
+pub(super) fn position_of(content: &str, offset: usize) -> Position {
     let before = &content[..offset];
     let line = before.matches('\n').count();
     let column = offset - before.rfind('\n').map_or(0, |at| at + 1);
@@ -463,8 +463,10 @@ fn import_alias<'a>(clause: tree_sitter::Node, content: &'a str) -> Option<&'a s
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{edited, project, uri_of};
-    use super::exposed_module_entries;
-    use tower_lsp::lsp_types::{Position, Range};
+    use super::{
+        exposed_module_entries, extract_module_name_from_content, find_module_name_range,
+    };
+    use lsp_types::{Position, Range};
 
     #[test]
     fn test_the_entries_of_exposed_modules_are_the_names_in_its_lists() {
@@ -673,5 +675,68 @@ main =
         let after = edited(&dir, &renamed.changes, "Caller.elm");
         assert!(after.contains("import Renamed"), "{after}");
         assert!(after.contains("f = Renamed.Rec A.num"), "{after}");
+    }
+
+    #[test]
+    fn test_find_module_name_range() {
+        let range = |content: &str| {
+            find_module_name_range(content)
+                .map(|range| (range.start.line, range.start.character, range.end.character))
+        };
+        assert_eq!(
+            range("module MyModule exposing (..)\n\nvalue = 42"),
+            Some((0, 7, 15))
+        );
+        assert_eq!(
+            range("port module Ports exposing (send)\n"),
+            Some((0, 12, 17))
+        );
+        // Columns count bytes, as everywhere: "Été" is five of them
+        assert_eq!(range("module Été exposing (..)\n"), Some((0, 7, 12)));
+        // The compiler takes any number of spaces, and the word "exposing" on
+        // the next line, where an old elm-format put it
+        assert_eq!(range("module  Utils   exposing (..)\n"), Some((0, 8, 13)));
+        assert_eq!(
+            range("-- a date\nmodule RataDie\n    exposing\n        ( RataDie\n        )\n"),
+            Some((1, 7, 14))
+        );
+        // A line in a comment above the declaration that reads like one
+        assert_eq!(
+            range("{-\nmodule Notes exposing (..)\n-}\nmodule Main exposing (..)\n"),
+            Some((3, 7, 11))
+        );
+        // A line that only begins like a module line
+        assert_eq!(range("module Utils is the one to read\n"), None);
+        assert_eq!(range("module Utils\n\nexposing nothing\n"), None);
+        assert_eq!(range("module utils exposing (..)\n"), None);
+    }
+
+    #[test]
+    fn the_name_of_a_module_is_read_however_its_header_is_laid_out() {
+        for (content, name) in [
+            ("module MyModule exposing (..)", Some("MyModule")),
+            (
+                "module Utils.Helper exposing (helper)",
+                Some("Utils.Helper"),
+            ),
+            ("module Été.Modèle exposing (..)", Some("Été.Modèle")),
+            ("-- no module declaration", None),
+            (
+                "port module Ports exposing (send)\n\n\nport send : String -> Cmd msg\n",
+                Some("Ports"),
+            ),
+            (
+                "module  Data.RataDie\n    exposing\n        ( RataDie\n        )\n",
+                Some("Data.RataDie"),
+            ),
+            // A line in a comment that reads like a declaration is none
+            (
+                "{- Once this was\nmodule Notes exposing (..)\n-}\nmodule Main exposing (..)\n",
+                Some("Main"),
+            ),
+        ] {
+            let found = extract_module_name_from_content(content);
+            assert_eq!(found.as_deref(), name, "{content}");
+        }
     }
 }
