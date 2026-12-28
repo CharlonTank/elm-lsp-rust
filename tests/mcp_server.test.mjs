@@ -1407,6 +1407,13 @@ test("a stream of the HTTP server that has nothing to say gives signs of life", 
   assert.match(rest.replaceAll(": keep-alive\n\n", ""), /^event: message\ndata: .*No errors or warnings.*\n\n$/);
 });
 
+test("the HTTP server leaves it to a client to close a connection", async (t) => {
+  const { port } = await connectOverHttp(t);
+  const response = await fetch(`http://127.0.0.1:${port}/mcp`);
+  await response.text();
+  assert.equal(response.headers.get("keep-alive"), `timeout=${SESSION_IDLE_MS / 1000}`);
+});
+
 test("a port that is taken is reported in one line", async (t) => {
   const { port } = await connectOverHttp(t);
   assert.deepEqual(await runNode(SERVER, ["--http", "--port", String(port)]), {

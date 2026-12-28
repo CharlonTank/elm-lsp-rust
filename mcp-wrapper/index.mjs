@@ -18,7 +18,7 @@ import { needMemoryToBuild } from "./builds.mjs";
 import { ToolError } from "./errors.mjs";
 import { refuseMigrationsIn } from "./kept-types.mjs";
 import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
-import { Sessions } from "./sessions.mjs";
+import { SESSION_IDLE_MS, Sessions } from "./sessions.mjs";
 import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
 import { allowProjectTools, asSpelledOnDisk } from "./workspace.mjs";
 
@@ -679,6 +679,10 @@ async function startHttpServer({ host, port, serverOptions }) {
       }
     });
   });
+
+  // Node.js closes a connection after five idle seconds, which is about as long as a model thinks between
+  // two calls, and a call that goes out on it at that moment is lost
+  server.keepAliveTimeout = SESSION_IDLE_MS;
 
   return new Promise((resolveListen, rejectListen) => {
     server.once("error", (error) => {
