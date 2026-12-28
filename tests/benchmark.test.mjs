@@ -52,7 +52,7 @@ import {
 } from "../benchmarks/lib/sandbox.mjs";
 import { runGroup } from "../benchmarks/lib/process.mjs";
 import { copyFixture, elmMake, installLanguageServerStandIn, REPO, runNode, tempDir, wrapperCopy } from "./support.mjs";
-import { BENCH, BUILD_ALL, BUILD_MAIN, FAKE_COMPILER, git, gitRepository, left, planned, planOf, readJson, SPREAD, unmetExpectations } from "./benchmark-support.mjs";
+import { BENCH, BUILD_ALL, BUILD_MAIN, FAKE_COMPILER, git, gitRepository, left, planned, planOf, readJson, SPREAD, unlessLocked, unmetExpectations } from "./benchmark-support.mjs";
 
 const FAKE_AGENT = join(REPO, "tests/fakes/claude.mjs");
 
@@ -82,7 +82,8 @@ const recordsIn = (out) => readdirSync(join(out, "runs")).filter((file) => file.
 // What a session of the baseline on the one task of this type left behind, with an agent of the test's own: how it
 // ended, what the check found wrong, how many files changed and the patch
 async function judged({ config, out }, type, agent, round = "1") {
-  const ran = await runNode(BENCH, ["run", "--config", config, "--out", out, "--only", type, "--arms", "baseline", "--agent", agent, "--repeat", round]);
+  const args = ["run", "--config", config, "--out", out, "--only", type, "--arms", "baseline", "--agent", agent, "--repeat", round];
+  const ran = await unlessLocked(() => runNode(BENCH, args));
   assert.equal(ran.code, 0, ran.stderr);
   const [name] = recordsIn(out).filter((file) => file.includes(`--${type}--`) && file.endsWith(`--${round}.json`));
   const { outcome, problems, changedFiles } = readJson(out, "runs", name);

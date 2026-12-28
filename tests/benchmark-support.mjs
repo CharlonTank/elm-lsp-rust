@@ -46,9 +46,15 @@ export async function planOf(t, repo, { bench = BENCH, variables = {}, ...codeba
   return { ...ran, repo, out, config, tasks: existsSync(join(out, "plan.json")) ? readJson(out, "plan.json").tasks : [] };
 }
 
+// What comes of `run`, which is called three times at most where elm finds its own cache locked
+export async function unlessLocked(run) {
+  let ran = await run();
+  for (let left = 2; left > 0 && findsCacheLocked(ran); left--) ran = await run();
+  return ran;
+}
+
 export async function planned(...options) {
-  let plan = await planOf(...options);
-  for (let left = 2; left > 0 && findsCacheLocked(plan); left--) plan = await planOf(...options);
+  const plan = await unlessLocked(() => planOf(...options));
   assert.equal(plan.code, 0, plan.stderr);
   return plan;
 }

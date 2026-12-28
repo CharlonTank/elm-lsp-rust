@@ -4,7 +4,7 @@ Fast Rust Elm language server for coding agents, over MCP or CLI.
 
 ## Install
 
-Requires Rust (`cargo`) and Node.js 18+.
+Requires Rust 1.90+ (`cargo`) and Node.js 18+.
 
 ```bash
 git clone https://github.com/CharlonTank/elm-lsp-rust

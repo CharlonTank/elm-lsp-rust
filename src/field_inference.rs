@@ -7572,9 +7572,9 @@ show account =
 
     #[test]
     fn declaration_after_parse_error_in_preparsed_file_still_updates_field_uses() {
-        // A valid Elm layout that tree-sitter-elm fails to parse can swallow
-        // subsequent declarations in a whole-file tree; per-declaration slicing
-        // must still update clean declarations that follow.
+        // A parse error in an earlier declaration can swallow subsequent
+        // declarations in a whole-file tree; per-declaration slicing must
+        // still update clean declarations that follow.
         let project = Project::new(&[
             (
                 "Types.elm",
@@ -7582,7 +7582,7 @@ show account =
             ),
             (
                 "Page.elm",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    x\n        |> (\\p ->\n            case p of\n                _ -> p)\n\ntwo : Model -> Int\ntwo model =\n    model.count\n\nthree : Model -> Model\nthree model =\n    { model | count = 1 }\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> x\n\ntwo : Model -> Int\ntwo model =\n    model.count\n\nthree : Model -> Model\nthree model =\n    { model | count = 1 }\n",
             ),
         ]);
         let renamed = project
@@ -7606,7 +7606,7 @@ show account =
             ),
             (
                 "Page.elm",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> { a : Model -> Model, b : Int }\none x =\n    { a = (\\p ->\n            case p of\n                _ -> p)\n    , b = x.count\n    }\n\ntwo : Model -> Int\ntwo model =\n    model.count\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> { a : Model -> Model, b : Int }\none x =\n    { a = (\\p ->\n            case p of\n                _ -> p))\n    , b = x.count\n    }\n\ntwo : Model -> Int\ntwo model =\n    model.count\n",
             ),
         ]);
         assert!(
@@ -7622,7 +7622,7 @@ show account =
             "parse error inside field-using declaration must refuse references"
         );
 
-        // `(case ... _ -> 2) + x.count` leaves `+ x.count` in an ERROR sibling node.
+        // `(case ... _ -> 2)) + x.count` leaves `+ x.count` in an ERROR sibling node.
         let sibling_err = Project::new(&[
             (
                 "Types.elm",
@@ -7630,7 +7630,7 @@ show account =
             ),
             (
                 "Page.elm",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> Int\none x =\n    (case x.other of\n        0 -> 1\n        _ -> 2)\n        + x.count\n\ntwo : Model -> Int\ntwo model =\n    model.count\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none : Model -> Int\none x =\n    (case x.other of\n        0 -> 1\n        _ -> 2))\n        + x.count\n\ntwo : Model -> Int\ntwo model =\n    model.count\n",
             ),
         ]);
         assert!(
@@ -7703,15 +7703,15 @@ show account =
         let cases = [
             (
                 "bare",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity)\n        (Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity))\n        (Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n",
             ),
             (
                 "qualified",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity)\n        (Types.Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity))\n        (Types.Model 1 x)\n\ntwo : Model -> Int\ntwo model = model.count\n",
             ),
             (
                 "partial",
-                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity)\n        (Model 1)\n\ntwo : Model -> Int\ntwo model = model.count\n",
+                "module Page exposing (..)\n\nimport Types exposing (Model)\n\none x =\n    (case x of\n        _ -> identity))\n        (Model 1)\n\ntwo : Model -> Int\ntwo model = model.count\n",
             ),
         ];
         for (label, page) in cases {

@@ -1301,6 +1301,12 @@ test("the HTTP server offers the same tools and honours --read-only", async (t) 
   assert.deepEqual(await closed, [0, null]);
 });
 
+test("the HTTP server needs no crypto in the global scope, where Node.js 18 has none", async (t) => {
+  const nodeArgs = ["--import", "data:text/javascript,delete globalThis.crypto"];
+  const { client } = await connectOverHttp(t, { nodeArgs });
+  assert.ok((await client.listTools()).tools.length > 1);
+});
+
 // The second is the same address in a spelling of its own
 for (const host of ["127.0.0.1", "127.1"]) {
   test(`the HTTP server at ${host} answers only requests addressed to this machine`, async (t) => {
@@ -2742,10 +2748,10 @@ test("a function stays in its file where the parser could not read the lines aro
   const at = (name) => join(project, "src", name);
   const write = (name, lines) => writeFileSync(at(name), lines.join("\n") + "\n");
   const number = (name, value) => ["", "", `{-| The number ${name}.`, "-}", `${name} : Int`, `${name} =`, `    ${value}`];
-  // The compiler takes a case in parentheses that close on the line of its last branch, as code that is laid
+  // The compiler takes a case in brackets that close on the line of its last branch, as code that is laid
   // out by hand has it. The parser does not. For it the function with that case goes on to the end of the
   // file, and the two below it are none of the symbols.
-  const rounded = ["", "", "rounded : Int -> Int", "rounded number =", "    number", "        |> (\\n ->", "             case n of", "              1 -> 2", "              _ -> n)"];
+  const rounded = ["", "", "rounded : Int -> List Int", "rounded number =", "    [ case number of", "       1 ->", "        2", "       _ ->", "        number]"];
   write("Laid.elm", ["module Laid exposing (one, rounded, three, two)", ...number("one", 1), ...rounded, ...number("two", 2), ...number("three", 3)]);
   // A file in the middle of an edit, with a string that is left open. The parser ends that declaration on the
   // type signature of the next one, which stays without it and without its doc comment.
@@ -2780,8 +2786,8 @@ test("a function stays in its file where the parser could not read the lines aro
   // The function that the parser could not read, by its signature and by its body, and the two that it took for
   // a part of that one
   const untouched = sourcesOf(project);
-  assert.match((await move("Laid.elm", "rounded", "rounded : Int -> Int")).text, unread("lines 12 to 31", "Laid", "rounded"));
-  assert.match((await move("Laid.elm", "rounded", "              1 -> 2")).text, unread("lines 12 to 31", "Laid", "rounded"));
+  assert.match((await move("Laid.elm", "rounded", "rounded : Int -> List Int")).text, unread("lines 12 to 31", "Laid", "rounded"));
+  assert.match((await move("Laid.elm", "rounded", "       1 ->")).text, unread("lines 12 to 31", "Laid", "rounded"));
   assert.match((await move("Laid.elm", "two")).text, unread("lines 12 to 31", "Laid", "two"));
   assert.match((await move("Laid.elm", "three", "three : Int")).text, unread("lines 12 to 31", "Laid", "three"));
   // The function below a declaration that the parser could not read, which can end anywhere
@@ -3413,7 +3419,7 @@ test("invalid arguments, unknown actions, and unknown tool names return tool err
 
   const badLine = await callTool(client, "elm", { action: "definition", params: { file: types, line: 1.5, char: 0 } });
   assert.equal(badLine.isError, true);
-  assert.match(badLine.text, /Expected integer, received float/);
+  assert.match(badLine.text, /Invalid input: expected int, received number/);
 
   const noArgs = await callTool(client, "elm", undefined);
   assert.equal(noArgs.isError, true);

@@ -254,11 +254,11 @@ pub(super) fn local_binding<'t>(
 /// explicit stack so deeply nested syntax trees cannot overflow the call stack.
 fn local_binding_below<'t>(
     root: tree_sitter::Node<'t>,
-    root_parent: Option<&'static str>,
+    root_parent: Option<&'t str>,
     source: &str,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Option<tree_sitter::Node<'t>> {
-    let mut stack: Vec<(tree_sitter::Node<'t>, Option<&'static str>)> = vec![(root, root_parent)];
+    let mut stack: Vec<(tree_sitter::Node<'t>, Option<&'t str>)> = vec![(root, root_parent)];
     let mut children_buf = Vec::new();
     while let Some((node, parent)) = stack.pop() {
         let top_level = parent == Some("file");
@@ -305,13 +305,13 @@ pub(super) fn walk<'s>(
 /// overflow the call stack.
 fn walk_below<'s>(
     root: tree_sitter::Node<'s>,
-    root_parent: Option<&'static str>,
+    root_parent: Option<&'s str>,
     source: &'s str,
     bound: &mut Vec<&'s str>,
     visit: &mut dyn FnMut(Occurrence<'s>, &[&'s str]),
 ) {
     enum WalkStep<'s> {
-        Visit(tree_sitter::Node<'s>, Option<&'static str>),
+        Visit(tree_sitter::Node<'s>, Option<&'s str>),
         Truncate(usize),
     }
 
