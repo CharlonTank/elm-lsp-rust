@@ -1301,6 +1301,12 @@ test("the HTTP server offers the same tools and honours --read-only", async (t) 
   assert.deepEqual(await closed, [0, null]);
 });
 
+test("the HTTP server needs no crypto in the global scope, where Node.js 18 has none", async (t) => {
+  const nodeArgs = ["--import", "data:text/javascript,delete globalThis.crypto"];
+  const { client } = await connectOverHttp(t, { nodeArgs });
+  assert.ok((await client.listTools()).tools.length > 1);
+});
+
 // The second is the same address in a spelling of its own
 for (const host of ["127.0.0.1", "127.1"]) {
   test(`the HTTP server at ${host} answers only requests addressed to this machine`, async (t) => {

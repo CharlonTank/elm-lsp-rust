@@ -9,7 +9,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { randomUUID } from "crypto";
+import { randomUUID, webcrypto } from "crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { createServer as createHttpServer } from "http";
 import { delimiter, join, resolve } from "path";
@@ -21,6 +21,9 @@ import { ensureClient, RUST_LSP_PATH, stopClients } from "./lsp-client.mjs";
 import { SESSION_IDLE_MS, Sessions } from "./sessions.mjs";
 import { AUTO_RENAME_TOOL, locateDeclarations, runInTurn, tools } from "./tools.mjs";
 import { allowProjectTools, asSpelledOnDisk } from "./workspace.mjs";
+
+// The SDK names the streams of the HTTP server with it, and Node.js 18 has it in its module alone
+globalThis.crypto ??= webcrypto;
 
 const USAGE = `Usage: node index.mjs [options]
 
