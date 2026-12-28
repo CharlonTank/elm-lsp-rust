@@ -1,7 +1,7 @@
 {
   "name": "elm-lsp-rust",
   "description": "Elm refactoring for agents - rename, move functions and types, add and remove variants and fields across a whole project, go to definition, find references and compile",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": {
     "name": "Charles-Andre Assus",
     "email": "charlonpub@gmail.com"

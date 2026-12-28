@@ -1,6 +1,6 @@
 [package]
 name = "elm_lsp"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.90"
 description = "Navigation and project-wide refactoring of Elm code for coding agents, over MCP or from a shell"
