@@ -10,12 +10,18 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tower_lsp::lsp_types::*;
+use lsp_types::*;
+use tree_sitter::Tree;
 
+use crate::failure::{Failure, Outcome};
+use super::declarations::{lines_of_types, Parts};
+use super::defaults::{core_variants, default_home, is_default_import, DEFAULT_IMPORTS};
+use super::names::Names;
 use super::{is_evergreen, ElmModule, ExposingInfo, ImportInfo, Workspace};
+use crate::symbol::{ElmSymbol, SymbolKind};
 use crate::field_inference::{bound_names, collect_pattern_names, text};
 use crate::parallel::in_parallel;
-use crate::parser::{child_of_kind, is_closed_record_alias, range_of};
+use crate::parser::{child_of_kind, is_closed_record_alias, range_of, to_point, LONG_SOURCE};
 
 /// The kind of thing a name names. Each kind has names of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,24 +34,14 @@ pub enum Namespace {
     Constructor,
 }
 
-/// The variants of the custom types of the core library that every module
-/// can name, each with the module that declares it
-pub(super) const CORE_VARIANTS: [(&str, &[&str]); 4] = [
-    ("Basics", &["True", "False"]),
-    ("Maybe", &["Just", "Nothing"]),
-    ("Result", &["Ok", "Err"]),
-    ("Basics", &["LT", "EQ", "GT"]),
-];
-
-/// All the variants of the core library's type that has this variant, in the
-/// module where the name says which one declares it
-fn core_variants(module: Option<&str>, variant: &str) -> Option<Vec<String>> {
-    CORE_VARIANTS
-        .iter()
-        .find(|(home, variants)| {
-            module.is_none_or(|module| module == *home) && variants.contains(&variant)
-        })
-        .map(|(_, variants)| variants.iter().map(|v| v.to_string()).collect())
+impl Namespace {
+    /// The namespace of what a top-level declaration of this name declares
+    pub(super) fn of_declaration(name: &str) -> Self {
+        match name.starts_with(char::is_uppercase) {
+            true => Namespace::Type,
+            false => Namespace::Value,
+        }
+    }
 }
 
 /// A top-level declaration of a module, which a rename starts from.
@@ -74,25 +70,29 @@ impl Declared {
     /// Build `Declared` directly from the indexed top-level symbols of an `ElmModule`,
     /// without parsing a tree-sitter AST.
     pub(super) fn from_module(module: &ElmModule) -> Self {
+        Self::from_symbols(&module.symbols)
+    }
+
+    pub(super) fn from_symbols(symbols: &[ElmSymbol]) -> Self {
         let mut declared = Declared::default();
-        for sym in &module.symbols {
+        for sym in symbols {
             match sym.kind {
-                SymbolKind::FUNCTION => {
+                SymbolKind::Function => {
                     if sym.is_top_level {
                         declared.values.insert(sym.name.clone());
                     }
                 }
-                SymbolKind::INTERFACE => {
+                SymbolKind::Port => {
                     declared.values.insert(sym.name.clone());
                 }
-                SymbolKind::ENUM => {
+                SymbolKind::Type => {
                     let variants: Vec<String> =
                         sym.variants.iter().map(|v| v.name.clone()).collect();
                     declared.constructors.extend(variants.iter().cloned());
                     declared.constructors_of.insert(sym.name.clone(), variants);
                     declared.types.insert(sym.name.clone());
                 }
-                SymbolKind::STRUCT => {
+                SymbolKind::Alias => {
                     if sym.is_record_alias {
                         declared.record_aliases.insert(sym.name.clone());
                         declared.constructors.insert(sym.name.clone());
@@ -102,7 +102,6 @@ impl Declared {
                     }
                     declared.types.insert(sym.name.clone());
                 }
-                _ => {}
             }
         }
         declared
@@ -157,7 +156,7 @@ impl Declared {
     }
 
     /// All the variants of the custom type that has this variant
-    fn variants_alongside(&self, variant: &str) -> Option<&Vec<String>> {
+    pub(super) fn variants_alongside(&self, variant: &str) -> Option<&Vec<String>> {
         self.constructors_of
             .iter()
             .find(|(type_name, constructors)| {
@@ -169,6 +168,55 @@ impl Declared {
             .map(|(_, constructors)| constructors)
     }
 
+    /// The entry of an exposing list that brings a name of this module along
+    pub(super) fn entry_for(&self, namespace: Namespace, name: &str) -> String {
+        let has_it = |constructors: &Vec<String>| constructors.iter().any(|one| one == name);
+        let mut types = self.constructors_of.iter();
+        let of_constructor = types.find(|(_, constructors)| has_it(constructors));
+        match of_constructor {
+            Some((type_name, _))
+                if namespace == Namespace::Constructor
+                    && !self.record_aliases.contains(type_name) =>
+            {
+                format!("{type_name}(..)")
+            }
+            _ => name.to_string(),
+        }
+    }
+
+    /// The names that a declaration of this module makes: its own and, for a type,
+    /// those of its constructors
+    pub(super) fn names_of<'s>(&'s self, name: &'s str) -> Vec<(Namespace, &'s str)> {
+        let constructors = self.constructors_of.get(name).into_iter().flatten();
+        let constructors = constructors.map(|one| (Namespace::Constructor, one.as_str()));
+        let own = (Namespace::of_declaration(name), name);
+        std::iter::once(own).chain(constructors).collect()
+    }
+
+    /// The names that an entry of an exposing list of this module brings
+    pub(super) fn names_in<'s>(&'s self, entry: &'s str) -> Vec<(Namespace, &'s str)> {
+        let opened = entry.strip_suffix("(..)");
+        let alias = self.record_aliases.get(entry).map(String::as_str);
+        match opened.or(alias) {
+            Some(type_name) => self.names_of(type_name),
+            None => vec![(Namespace::of_declaration(entry), entry)],
+        }
+    }
+
+    /// The names of this module that another one does not declare in the same way
+    pub(super) fn names_not_in<'s>(&'s self, other: &Self) -> Vec<&'s str> {
+        let left_out = |ours: &'s HashSet<String>, theirs: &HashSet<String>| -> Vec<&'s str> {
+            let gone = ours.iter().filter(|name| !theirs.contains(*name));
+            gone.map(String::as_str).collect()
+        };
+        [
+            left_out(&self.values, &other.values),
+            left_out(&self.types, &other.types),
+            left_out(&self.constructors, &other.constructors),
+        ]
+        .concat()
+    }
+
     pub(super) fn has(&self, namespace: Namespace, name: &str) -> bool {
         match namespace {
             Namespace::Value => self.values.contains(name),
@@ -176,19 +224,51 @@ impl Declared {
             Namespace::Constructor => self.constructors.contains(name),
         }
     }
+}
 
-    pub(super) fn is_record_alias(&self, name: &str) -> bool {
-        self.record_aliases.contains(name)
+/// What the index of a module answers about one name. `Declared` is made for many.
+impl ElmModule {
+    /// Whether the module has the name at its top level
+    pub(super) fn declares(&self, namespace: Namespace, name: &str) -> bool {
+        let is_so_called = |symbol: &ElmSymbol| symbol.name == name;
+        self.symbols
+            .iter()
+            .any(|symbol| match (namespace, symbol.kind) {
+                (Namespace::Value, SymbolKind::Function) => {
+                    symbol.is_top_level && is_so_called(symbol)
+                }
+                (Namespace::Value, SymbolKind::Port)
+                | (Namespace::Type, SymbolKind::Type | SymbolKind::Alias) => is_so_called(symbol),
+                (Namespace::Constructor, SymbolKind::Type) => symbol.has_variant(name),
+                (Namespace::Constructor, SymbolKind::Alias) => {
+                    symbol.is_record_alias && is_so_called(symbol)
+                }
+                _ => false,
+            })
     }
 
-    pub(super) fn type_of_variant(&self, variant: &str) -> Option<&str> {
-        self.constructors_of
-            .iter()
-            .find(|(type_name, constructors)| {
-                !self.record_aliases.contains(*type_name)
-                    && constructors.iter().any(|c| c == variant)
+    /// The variants of a custom type, or the constructor of a record alias
+    pub(super) fn constructors_of(&self, type_name: &str) -> Vec<&str> {
+        let is_so_called = |symbol: &&ElmSymbol| symbol.name == type_name;
+        let types = self.symbols.iter().filter(is_so_called);
+        types
+            .flat_map(|symbol| match symbol.kind {
+                SymbolKind::Type => symbol
+                    .variants
+                    .iter()
+                    .map(|one| one.name.as_str())
+                    .collect(),
+                SymbolKind::Alias if symbol.is_record_alias => vec![symbol.name.as_str()],
+                _ => Vec::new(),
             })
-            .map(|(type_name, _)| type_name.as_str())
+            .collect()
+    }
+
+    /// The custom type that has this variant
+    pub(super) fn type_of_variant(&self, variant: &str) -> Option<&str> {
+        let mut types = self.symbols.iter();
+        let of_it = types.find(|symbol| symbol.has_variant(variant))?;
+        Some(&of_it.name)
     }
 }
 
@@ -207,7 +287,10 @@ pub(super) fn variant_names(declaration: tree_sitter::Node, source: &str) -> Vec
 pub(super) enum Site<'s> {
     /// A use in an expression, a pattern or a type
     Use,
-    /// The name in a top-level declaration, or in the module's exposing list
+    /// The name that a top-level declaration declares
+    Declaration,
+    /// The name in the type annotation of a top-level declaration, or in the
+    /// module's exposing list
     OwnModule,
     /// An entry in the exposing list of an import of this module
     ImportOf(&'s str),
@@ -396,20 +479,20 @@ fn walk_below<'s>(
             }
             "union_variant" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    emit(Namespace::Constructor, None, name, Site::OwnModule, bound);
+                    emit(Namespace::Constructor, None, name, Site::Declaration, bound);
                 }
             }
             "type_declaration" | "type_alias_declaration" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    emit(Namespace::Type, None, name, Site::OwnModule, bound);
+                    emit(Namespace::Type, None, name, Site::Declaration, bound);
                     if node.kind() == "type_alias_declaration" && is_closed_record_alias(node) {
-                        emit(Namespace::Constructor, None, name, Site::OwnModule, bound);
+                        emit(Namespace::Constructor, None, name, Site::Declaration, bound);
                     }
                 }
             }
             "port_annotation" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    emit(Namespace::Value, None, name, Site::OwnModule, bound);
+                    emit(Namespace::Value, None, name, Site::Declaration, bound);
                 }
             }
             "module_declaration" | "import_clause" => {
@@ -442,7 +525,7 @@ fn walk_below<'s>(
                     for (index, child) in left.children(&mut cursor).enumerate() {
                         if index == 0 {
                             if top_level {
-                                emit(Namespace::Value, None, child, Site::OwnModule, bound);
+                                emit(Namespace::Value, None, child, Site::Declaration, bound);
                             }
                         } else {
                             collect_pattern_names(child, source, bound);
@@ -501,8 +584,20 @@ struct Findings {
 pub(super) struct ModuleView<'w> {
     pub(super) module: &'w ElmModule,
     pub(super) uri: Url,
-    pub(super) tree: Arc<tree_sitter::Tree>,
+    pub(super) tree: Arc<Tree>,
     pub(super) source: Arc<str>,
+    /// The tree has all of the text, which one that was read for some names can
+    /// lack much of
+    pub(super) is_whole: bool,
+}
+
+/// How much of a module somebody needs who is after uses of some names
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reading {
+    /// The declarations that have one of the names, and what stands above them all
+    Named,
+    /// All of it, where it is not too long
+    Whole,
 }
 
 /// The places in one module that name a target
@@ -514,69 +609,62 @@ pub struct ModuleUses {
 
 /// The places in one module that name any of several targets, with the text
 /// and the syntax tree that they were read from
-pub struct ModuleUsesOfEach {
+pub struct ModuleUsesOfEach<'w> {
     pub uri: Url,
     pub module_name: String,
     pub source: Arc<str>,
-    pub tree: Arc<tree_sitter::Tree>,
+    pub tree: Arc<Tree>,
     /// Each place, the index of the target that it names, and whether it is
     /// the name in that target's declaration
     pub places: Vec<(usize, Range, bool)>,
-    /// For each variant that the module names and the project or the core
-    /// library declares, by where its name begins, all the variants of its type
-    pub variants_of: BTreeMap<Position, Vec<String>>,
+    module: &'w ElmModule,
+    workspace: &'w Workspace,
+    declared: &'w BTreeMap<String, Declared>,
+}
+
+impl ModuleUsesOfEach<'_> {
+    /// All the variants of the type that one belongs to which the module names
+    /// so, if the project or the core library declares it
+    pub fn variants_beside(&self, qualifier: Option<&str>, name: &str) -> Option<Vec<String>> {
+        let written = Occurrence {
+            namespace: Namespace::Constructor,
+            qualifier,
+            name,
+            range: Range::default(),
+            site: Site::Use,
+        };
+        let home = self
+            .workspace
+            .resolve_occurrence(self.declared, self.module, &written, &[]);
+        match home.and_then(|home| self.declared.get(home)) {
+            Some(own) => own.variants_alongside(name).cloned(),
+            None => core_variants(home.or(qualifier), name),
+        }
+    }
+
+    /// What stands in front of a name of the module `home` where this one
+    /// uses it, or `None` where it does not import that one
+    pub fn qualifier_for(&self, home: &str) -> Option<String> {
+        if self.module_name == home {
+            return Some(String::new());
+        }
+        let mut imports = self.module.imports.iter();
+        let import = imports.find(|import| import.module_name == home)?;
+        Some(format!("{}.", import.qualifier()))
+    }
 }
 
 /// The parent of the name at this place
-pub(super) fn holder_of<'t>(
-    tree: &'t tree_sitter::Tree,
-    range: &Range,
-) -> Option<tree_sitter::Node<'t>> {
-    let point = |position: Position| {
-        tree_sitter::Point::new(position.line as usize, position.character as usize)
-    };
+pub(super) fn holder_of<'t>(tree: &'t Tree, range: &Range) -> Option<tree_sitter::Node<'t>> {
     tree.root_node()
-        .descendant_for_point_range(point(range.start), point(range.end))?
+        .descendant_for_point_range(to_point(range.start), to_point(range.end))?
         .parent()
-}
-
-/// Whether the name at this place is the one that a top-level declaration
-/// declares, rather than a use or an entry of an exposing list
-fn is_declared_at(tree: &tree_sitter::Tree, range: &Range) -> bool {
-    holder_of(tree, range).is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            "type_declaration"
-                | "type_alias_declaration"
-                | "union_variant"
-                | "port_annotation"
-                | "function_declaration_left"
-        )
-    })
 }
 
 /// Whether the position lies in the range. Its end counts, so a cursor right
 /// behind the last letter of a name still names it.
 fn contains(range: &Range, position: Position) -> bool {
     range.start <= position && position <= range.end
-}
-
-/// Whether `module` is one of Elm's 11 implicitly imported core modules.
-pub(super) fn is_default_import_module(module: &str) -> bool {
-    matches!(
-        module,
-        "Basics"
-            | "List"
-            | "Maybe"
-            | "Result"
-            | "String"
-            | "Char"
-            | "Tuple"
-            | "Debug"
-            | "Platform"
-            | "Platform.Cmd"
-            | "Platform.Sub"
-    )
 }
 
 impl Workspace {
@@ -588,11 +676,102 @@ impl Workspace {
             .collect()
     }
 
+    /// The syntax tree of a file with its text. Of a long file, which takes
+    /// seconds to parse, it has only the declarations whose code is wanted, and
+    /// of a long record or its type only the fields.
+    pub fn parse_wanted(
+        &self,
+        uri: &str,
+        is_wanted: impl Fn(&str) -> bool,
+    ) -> Option<(Arc<Tree>, Arc<str>)> {
+        let source = self.source_arc(uri)?;
+        if source.len() <= LONG_SOURCE {
+            return self.parse_uri(uri);
+        }
+        Some((self.parse_parts(&source, is_wanted)?, source))
+    }
+
+    /// The syntax tree of a file with its text, for what stands at a position
+    /// of it. That of a long file has only the declaration around that place.
+    pub(super) fn parse_at(&self, uri: &str, at: Position) -> Option<(Arc<Tree>, Arc<str>)> {
+        let source = self.source_arc(uri)?;
+        if source.len() <= LONG_SOURCE {
+            return self.parse_uri(uri);
+        }
+        let tree = self.parser.parse_around(&source, to_point(at))?;
+        Some((Arc::new(tree), source))
+    }
+
+    /// The syntax tree of the declarations of a text whose code is wanted
+    pub(super) fn parse_parts(
+        &self,
+        source: &str,
+        is_wanted: impl Fn(&str) -> bool,
+    ) -> Option<Arc<Tree>> {
+        let stretches = Parts::of(&self.parser, source).wanted(source, is_wanted);
+        let tree = self.parser.parse_stretches(source, &stretches);
+        tree.map(Arc::new)
+    }
+
+    /// The syntax tree of the types that a text declares
+    pub(super) fn parse_types(&self, source: &str) -> Option<Arc<Tree>> {
+        let stretches = lines_of_types(source, |_| true);
+        let tree = self.parser.parse_stretches(source, &stretches);
+        tree.map(Arc::new)
+    }
+
+    /// The syntax tree of a file with its text, for all of a type that it
+    /// declares. That of a long file has nothing else.
+    pub(super) fn parse_type(&self, uri: &str, type_name: &str) -> Option<(Arc<Tree>, Arc<str>)> {
+        let source = self.source_arc(uri)?;
+        if source.len() <= LONG_SOURCE {
+            return self.parse_uri(uri);
+        }
+        let stretches = lines_of_types(&source, |name| name == type_name);
+        let tree = self.parser.parse_stretches(&source, &stretches)?;
+        Some((Arc::new(tree), source))
+    }
+
     /// Parse a single non-Evergreen project module at `path`.
     pub(super) fn module_view_at(
         &self,
         path: &std::path::Path,
-    ) -> anyhow::Result<Option<ModuleView<'_>>> {
+    ) -> Outcome<Option<ModuleView<'_>>> {
+        self.view_with(path, |uri| {
+            let (tree, source) = self.parse_uri(uri)?;
+            Some((tree, source, true))
+        })
+    }
+
+    /// As `module_view_at`, with what `parse_wanted` reads of a long file
+    pub(super) fn view_at(
+        &self,
+        path: &std::path::Path,
+        is_wanted: impl Fn(&str) -> bool,
+    ) -> Outcome<Option<ModuleView<'_>>> {
+        self.view_with(path, |uri| {
+            let (tree, source) = self.parse_wanted(uri, is_wanted)?;
+            let is_whole = source.len() <= LONG_SOURCE;
+            Some((tree, source, is_whole))
+        })
+    }
+
+    /// As `module_view_at`, with nothing but the types that the module declares
+    pub(super) fn types_view_at(
+        &self,
+        path: &std::path::Path,
+    ) -> Outcome<Option<ModuleView<'_>>> {
+        self.view_with(path, |uri| {
+            let source = self.source_arc(uri)?;
+            Some((self.parse_types(&source)?, source, false))
+        })
+    }
+
+    fn view_with(
+        &self,
+        path: &std::path::Path,
+        parse: impl FnOnce(&str) -> Option<(Arc<Tree>, Arc<str>, bool)>,
+    ) -> Outcome<Option<ModuleView<'_>>> {
         let Some(module) = self.find_module_by_path(path) else {
             return Ok(None);
         };
@@ -602,50 +781,59 @@ impl Workspace {
         let Ok(uri) = Url::from_file_path(&module.path) else {
             return Ok(None);
         };
-        if let Some((tree, source)) = self.parse_uri(uri.as_str()) {
+        if let Some((tree, source, is_whole)) = parse(uri.as_str()) {
             return Ok(Some(ModuleView {
                 module,
                 uri,
                 tree,
                 source,
+                is_whole,
             }));
         }
         let source: Arc<str> = Arc::from(std::fs::read_to_string(&module.path)?);
         let tree = Arc::new(
             self.parser
                 .parse(&source)
-                .ok_or_else(|| anyhow::anyhow!("{} could not be parsed", module.path.display()))?,
+                .ok_or_else(|| Failure::from(format!("{} could not be parsed", module.path.display())))?,
         );
         Ok(Some(ModuleView {
             module,
             uri,
             tree,
             source,
+            is_whole: true,
         }))
     }
 
     /// Stream non-Evergreen project modules accepted by `predicate` in path
     /// order, parsing one syntax tree per worker thread and dropping it as
-    /// soon as `f` finishes so bulk operations stay low-memory.
-    pub(super) fn map_matching_modules<T: Send>(
-        &self,
+    /// soon as `f` finishes so bulk operations stay low-memory. `f` is after
+    /// uses of the `names`: the tree of a module can lack the declarations that
+    /// have none of them, and that of a long one always does.
+    pub(super) fn map_modules_naming<'w, T: Send>(
+        &'w self,
+        names: &Names,
+        reading: Reading,
         predicate: impl Fn(&ElmModule, &str) -> bool + Sync,
-        f: impl Fn(&ModuleView<'_>) -> T + Sync,
-    ) -> anyhow::Result<Vec<T>> {
-        let mut candidates: Vec<(&ElmModule, Url, Option<Arc<str>>)> = Vec::new();
-        for (module, uri) in self.iter_non_evergreen_modules() {
-            let cached_source = self.source_arc(uri.as_str());
-            if let Some(ref src) = cached_source {
-                if !predicate(module, src) {
-                    continue;
-                }
-            }
-            candidates.push((module, uri, cached_source));
-        }
+        f: impl Fn(&ModuleView<'w>) -> T + Sync,
+    ) -> Outcome<Vec<T>> {
+        let modules: Vec<(&ElmModule, Url)> = self.iter_non_evergreen_modules().collect();
+        // The text of a module, and whether it is one of those
+        let looked_at = in_parallel(&modules, |(module, uri)| {
+            let text = self.source_arc(uri.as_str());
+            let can_be = text.as_ref().is_none_or(|text| predicate(module, text));
+            (text, can_be)
+        });
+        let mut candidates: Vec<(&ElmModule, Url, Option<Arc<str>>)> = modules
+            .into_iter()
+            .zip(looked_at)
+            .filter(|(_, (_, can_be))| *can_be)
+            .map(|((module, uri), (text, _))| (module, uri, text))
+            .collect();
         candidates.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-        let use_cache = candidates.len() <= 16;
+        let is_few = candidates.len() <= 16;
 
-        let results: Vec<anyhow::Result<Option<T>>> =
+        let results: Vec<Outcome<Option<T>>> =
             in_parallel(&candidates, |(module, uri, cached_source)| {
                 let source: Arc<str> = match cached_source {
                     Some(src) => Arc::clone(src),
@@ -657,24 +845,29 @@ impl Workspace {
                         Arc::from(text)
                     }
                 };
-                let tree = if use_cache {
-                    if let Some((tree, _)) = self.parse_uri(uri.as_str()) {
-                        tree
-                    } else {
-                        Arc::new(self.parser.parse(&source).ok_or_else(|| {
-                            anyhow::anyhow!("{} could not be parsed", module.path.display())
-                        })?)
+                let kept = self.kept_tree(uri.as_str(), &source);
+                let is_whole =
+                    kept.is_some() || (reading == Reading::Whole && source.len() <= LONG_SOURCE);
+                let parsed = || self.parser.parse(&source).map(Arc::new);
+                let tree = match kept {
+                    Some(tree) => Some(tree),
+                    None if !is_whole => self.parse_parts(&source, |code| names.is_any_in(code)),
+                    // Those of a few modules are kept for the next call
+                    None if is_few => {
+                        let kept = self.parse_uri(uri.as_str()).map(|(tree, _)| tree);
+                        kept.or_else(parsed)
                     }
-                } else {
-                    Arc::new(self.parser.parse(&source).ok_or_else(|| {
-                        anyhow::anyhow!("{} could not be parsed", module.path.display())
-                    })?)
+                    None => parsed(),
                 };
+                let tree = tree.ok_or_else(|| {
+                    Failure::from(format!("{} could not be parsed", module.path.display()))
+                })?;
                 let view = ModuleView {
                     module,
                     uri: uri.clone(),
                     tree,
                     source,
+                    is_whole,
                 };
                 Ok(Some(f(&view)))
             });
@@ -688,10 +881,18 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Whether `module` lets other modules see the name. For a package module
-    /// the index knows its declarations and not its exposing list, and a
-    /// package exposes its constructors through types the index does not
-    /// list them with.
+    /// What a module declares, one of the project or of a package
+    pub(super) fn declared_in<'d>(
+        &'d self,
+        declared: &'d BTreeMap<String, Declared>,
+        module: &str,
+    ) -> Option<&'d Declared> {
+        declared
+            .get(module)
+            .or_else(|| Some(&self.packages().module(module)?.declared))
+    }
+
+    /// Whether `module` lets other modules see the name
     pub(super) fn module_exposes(
         &self,
         declared: &BTreeMap<String, Declared>,
@@ -700,21 +901,8 @@ impl Workspace {
         name: &str,
     ) -> bool {
         let Some(own) = declared.get(module) else {
-            let qualified = format!("{}.{}", module, name);
-            return self
-                .external_symbols()
-                .get(&qualified)
-                .is_some_and(|symbols| {
-                    symbols.iter().any(|symbol| match namespace {
-                        Namespace::Value => {
-                            matches!(symbol.kind, SymbolKind::FUNCTION | SymbolKind::INTERFACE)
-                        }
-                        Namespace::Type => {
-                            matches!(symbol.kind, SymbolKind::ENUM | SymbolKind::STRUCT)
-                        }
-                        Namespace::Constructor => false,
-                    })
-                });
+            let of_package = self.packages().module(module);
+            return of_package.is_some_and(|module| module.exposes(namespace, name));
         };
         let exposing = match self.modules.get(module) {
             Some(elm_module) => &elm_module.exposing,
@@ -740,54 +928,124 @@ impl Workspace {
             }
             ExposingInfo::Explicit(listed) => match declared.get(&import.module_name) {
                 Some(own) => exposed_in(listed, own, namespace, name),
-                // Of a package the index cannot tell which type a constructor is of
-                None => {
-                    namespace != Namespace::Constructor
-                        && exposed_in(listed, &Declared::default(), namespace, name)
+                // Which type a constructor is of, only its package tells
+                None if namespace == Namespace::Constructor => {
+                    let of_package = self.packages().module(&import.module_name);
+                    of_package.is_some_and(|module| module.is_in(listed, namespace, name))
                 }
+                None => exposed_in(listed, &Declared::default(), namespace, name),
             },
         }
     }
 
-    /// The module that a name resolves to, or `None` for a local binding and
-    /// for a name the index cannot place, such as one of the default imports.
+    /// Whether an import gives a name bare for all that is known. One that takes
+    /// all of a module that the index does not have can give any.
+    pub(super) fn gives(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        import: &ImportInfo,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        let module = import.module_name.as_str();
+        let is_known = is_default_import(module) || self.declared_in(declared, module).is_some();
+        self.import_exposes(declared, import, namespace, name)
+            || default_home(namespace, name) == Some(module)
+            || (!is_known && matches!(import.exposing, ExposingInfo::All))
+    }
+
+    /// Whether the imports of a module, but for those of `except`, give it a name
+    /// bare, the default ones as well
+    pub(super) fn is_imported(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        module: &ElmModule,
+        except: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        let mut all = module.imports.iter().chain(DEFAULT_IMPORTS.iter());
+        all.any(|it| it.module_name != except && self.gives(declared, it, namespace, name))
+    }
+
+    /// Whether a module has nothing by this name, bare, but what `of` can give it
+    pub(super) fn is_free_in(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        module: &ElmModule,
+        of: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> bool {
+        !declared[&module.module_name].has(namespace, name)
+            && !self.is_imported(declared, module, of, namespace, name)
+    }
+
+    /// The qualifier under which code with these imports has some names of
+    /// `module`: that of an import, or the whole name for one that it would import
+    /// anew. `None` where each means another module as well, for one of these names
+    /// or, with a new import, for any that the code has already.
+    pub(super) fn qualifier_in<'i>(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        imports: &'i [ImportInfo],
+        module: &'i str,
+        names: &[(Namespace, &str)],
+    ) -> Option<&'i str> {
+        let all = || imports.iter().chain(DEFAULT_IMPORTS.iter());
+        let mut own = all().filter(|it| it.module_name == module).peekable();
+        let is_new = own.peek().is_none();
+        // One that the index does not have can expose any
+        let has_one = |other: &str| {
+            let mut names = names.iter();
+            self.declared_in(declared, other).is_none()
+                || names
+                    .any(|(namespace, name)| self.module_exposes(declared, other, *namespace, name))
+        };
+        let is_shared = |qualifier: &str| {
+            let mut others = all().filter(|it| it.module_name != module);
+            others.any(|it| it.qualifier() == qualifier && (is_new || has_one(&it.module_name)))
+        };
+        let own = own.map(ImportInfo::qualifier);
+        own.chain(is_new.then_some(module))
+            .find(|it| !is_shared(it))
+    }
+
+    /// The module that a name resolves to, or `None` for a local binding, for one
+    /// of a default import and for a name that the index cannot place.
     pub(super) fn resolve_occurrence<'v>(
         &self,
         declared: &BTreeMap<String, Declared>,
-        view: &'v ModuleView,
+        module: &'v ElmModule,
         occurrence: &Occurrence<'v>,
         bound: &[&str],
     ) -> Option<&'v str> {
-        let own = &view.module.module_name;
+        let own = &module.module_name;
         match occurrence.site {
-            Site::OwnModule => return Some(own),
+            Site::Declaration | Site::OwnModule => return Some(own),
             Site::ImportOf(module) => return Some(module),
             Site::Use => {}
         }
-        let imports = &view.module.imports;
+        let imports = &module.imports;
         if let Some(qualifier) = occurrence.qualifier {
-            // An alias replaces the module's name as its qualifier. Two
-            // imports can share an alias, and then the one that exposes the
-            // name is meant.
-            let mut candidates = imports.iter().filter(|import| match &import.alias {
-                Some(alias) => alias == qualifier,
-                None => import.module_name == qualifier,
-            });
-            let first = candidates.clone().next()?;
-            return Some(
-                candidates
-                    .find(|import| {
-                        self.module_exposes(
-                            declared,
-                            &import.module_name,
-                            occurrence.namespace,
-                            occurrence.name,
-                        )
-                    })
-                    .unwrap_or(first)
-                    .module_name
-                    .as_str(),
-            );
+            // An alias replaces the module's name as its qualifier. Imports
+            // can share one, the default ones as well, and then the one that
+            // exposes the name is meant.
+            let is_so_called = |import: &&ImportInfo| import.qualifier() == qualifier;
+            let has_it = |import: &&ImportInfo| {
+                let (namespace, name) = (occurrence.namespace, occurrence.name);
+                self.module_exposes(declared, &import.module_name, namespace, name)
+            };
+            let mut so_called = imports.iter().filter(is_so_called);
+            let mut meant = so_called.clone().find(has_it);
+            if meant.is_none() {
+                let mut defaults = DEFAULT_IMPORTS.iter().filter(is_so_called);
+                if defaults.any(|import| has_it(&import)) {
+                    return None;
+                }
+                meant = so_called.next();
+            }
+            return meant.map(|import| import.module_name.as_str());
         }
         if occurrence.namespace == Namespace::Value && bound.contains(&occurrence.name) {
             return None;
@@ -830,10 +1088,13 @@ impl Workspace {
         &self,
         target: &Target,
         new_name: &str,
-    ) -> anyhow::Result<Result<Vec<Location>, String>> {
+    ) -> Outcome<Result<Vec<Location>, String>> {
         let declared = self.all_declarations();
-        let target_is_default = is_default_import_module(target.module);
-        let scanned = self.map_matching_modules(
+        let target_is_default = is_default_import(target.module);
+        let names = Names::of([target.name, new_name])?;
+        let scanned = self.map_modules_naming(
+            &names,
+            Reading::Named,
             |module, source| {
                 let related = module.module_name == target.module
                     || target_is_default
@@ -841,12 +1102,7 @@ impl Workspace {
                         .imports
                         .iter()
                         .any(|imp| imp.module_name == target.module);
-                if !related {
-                    return false;
-                }
-                module.module_name == target.module
-                    || source.contains(target.name)
-                    || source.contains(new_name)
+                related && (module.module_name == target.module || names.is_any_in(source))
             },
             |view| {
                 let found = self.resolve_target_in_one(view, &declared, target, new_name);
@@ -883,7 +1139,7 @@ impl Workspace {
         &self,
         uri: &Url,
         position: Position,
-    ) -> anyhow::Result<Option<(String, String, Namespace)>> {
+    ) -> Outcome<Option<(String, String, Namespace)>> {
         let path = match uri.to_file_path() {
             Ok(p) => p,
             Err(_) => return Ok(None),
@@ -906,7 +1162,7 @@ impl Workspace {
                     .or_insert_with(|| Declared::from_module(imported));
             }
         }
-        for def_imp in super::default_import_infos() {
+        for def_imp in DEFAULT_IMPORTS.iter() {
             if let Some(imported) = self.modules.get(&def_imp.module_name) {
                 declared
                     .entry(imported.module_name.clone())
@@ -918,6 +1174,7 @@ impl Workspace {
             uri: uri.clone(),
             tree,
             source,
+            is_whole: true,
         };
         let mut found = None;
         let mut visit = |occurrence: Occurrence, bound: &[&str]| {
@@ -925,7 +1182,7 @@ impl Workspace {
                 return;
             }
             found = self
-                .resolve_occurrence(&declared, &view, &occurrence, bound)
+                .resolve_occurrence(&declared, view.module, &occurrence, bound)
                 .filter(|module| {
                     declared
                         .get(*module)
@@ -952,7 +1209,7 @@ impl Workspace {
     /// exposing lists among them, module by module in the order of their
     /// paths. A use that the compiler resolves to something else, such as a
     /// namesake in another module, a local variable or a string, is none.
-    pub fn uses_of(&self, target: &Target) -> anyhow::Result<Vec<ModuleUses>> {
+    pub fn uses_of(&self, target: &Target) -> Outcome<Vec<ModuleUses>> {
         self.map_uses_of_each(std::slice::from_ref(target), |module| ModuleUses {
             uri: module.uri.clone(),
             places: module
@@ -964,72 +1221,79 @@ impl Workspace {
     }
 
     /// Stream each module naming any of `targets`, calling `f` while its syntax
-    /// tree is live on the worker thread and dropping the tree immediately.
+    /// tree is live on the worker thread and dropping the tree immediately. A
+    /// place is there once for each target that it names, should one come twice.
     pub fn map_uses_of_each<T: Send>(
         &self,
         targets: &[Target],
         f: impl Fn(&ModuleUsesOfEach) -> T + Sync,
-    ) -> anyhow::Result<Vec<T>> {
+    ) -> Outcome<Vec<T>> {
         let declared = self.all_declarations();
-        let any_default = targets.iter().any(|t| is_default_import_module(t.module));
-        let wanted: HashMap<(Namespace, &str), usize> = targets
-            .iter()
-            .enumerate()
-            .map(|(index, target)| ((target.namespace, target.name), index))
-            .collect();
-        let items = self.map_matching_modules(
-            |module, source| {
-                let related = any_default
-                    || targets.iter().any(|t| {
-                        module.module_name == t.module
-                            || module.imports.iter().any(|imp| imp.module_name == t.module)
-                    });
-                related && targets.iter().any(|t| source.contains(t.name))
-            },
-            |view| {
-                let mut places = Vec::new();
-                let mut variants_of = BTreeMap::new();
-                let mut visit = |occurrence: Occurrence, bound: &[&str]| {
-                    let target = wanted.get(&(occurrence.namespace, occurrence.name));
-                    let is_constructor = occurrence.namespace == Namespace::Constructor;
-                    if target.is_none() && !is_constructor {
-                        return;
-                    }
-                    let module = self.resolve_occurrence(&declared, view, &occurrence, bound);
-                    if is_constructor {
-                        let variants = match module.and_then(|module| declared.get(module)) {
-                            Some(own) => own.variants_alongside(occurrence.name).cloned(),
-                            None => core_variants(module.or(occurrence.qualifier), occurrence.name),
-                        };
-                        if let Some(variants) = variants {
-                            variants_of.insert(occurrence.range.start, variants);
-                        }
-                    }
-                    if let Some(&index) = target.filter(|at| module == Some(targets[**at].module)) {
-                        let is_declaration = is_declared_at(&view.tree, &occurrence.range);
-                        places.push((index, occurrence.range, is_declaration));
-                    }
+        // By module, what is wanted of it
+        let mut homes: BTreeMap<&str, Vec<&Target>> = BTreeMap::new();
+        // By namespace and name, the targets that are called so
+        let mut wanted: HashMap<(Namespace, &str), Vec<usize>> = HashMap::new();
+        for (index, target) in targets.iter().enumerate() {
+            homes.entry(target.module).or_default().push(target);
+            let called_so = wanted.entry((target.namespace, target.name));
+            called_so.or_default().push(index);
+        }
+        let homes = homes.into_iter().map(|(home, targets)| {
+            let mut spaces = targets.iter().map(|target| target.namespace);
+            let are_constructors = spaces.all(|space| space == Namespace::Constructor);
+            let names = Names::of(targets.iter().map(|target| target.name))?;
+            Ok((home, names, are_constructors))
+        });
+        let homes = homes.collect::<Outcome<Vec<_>>>()?;
+        let can_name_one = |module: &ElmModule, source: &str| {
+            homes.iter().any(|(home, names, are_constructors)| {
+                let is_home = module.module_name == *home;
+                let mut imports = module.imports.iter();
+                let is_related = is_home
+                    || is_default_import(home)
+                    || imports.any(|import| import.module_name == *home);
+                is_related
+                    && names.is_any_in(source)
+                    // The name of a record alias stands in the types of many modules
+                    && (is_home || !are_constructors || names.is_any_in_a_value(source))
+            })
+        };
+        let names = Names::of(targets.iter().map(|target| target.name))?;
+        let items = self.map_modules_naming(&names, Reading::Named, can_name_one, |view| {
+            let mut places = Vec::new();
+            let mut visit = |occurrence: Occurrence, bound: &[&str]| {
+                let called_so = wanted.get(&(occurrence.namespace, occurrence.name));
+                let Some(called_so) = called_so else {
+                    return;
                 };
-                walk(
-                    view.tree.root_node(),
-                    &view.source,
-                    &mut Vec::new(),
-                    &mut visit,
-                );
-                if places.is_empty() {
-                    return None;
-                }
-                let module_uses = ModuleUsesOfEach {
-                    places,
-                    uri: view.uri.clone(),
-                    module_name: view.module.module_name.clone(),
-                    source: Arc::clone(&view.source),
-                    tree: Arc::clone(&view.tree),
-                    variants_of,
-                };
-                Some(f(&module_uses))
-            },
-        )?;
+                let home = self.resolve_occurrence(&declared, view.module, &occurrence, bound);
+                let is_declaration = occurrence.site == Site::Declaration;
+                let meant = called_so
+                    .iter()
+                    .filter(|at| home == Some(targets[**at].module));
+                places.extend(meant.map(|at| (*at, occurrence.range, is_declaration)));
+            };
+            walk(
+                view.tree.root_node(),
+                &view.source,
+                &mut Vec::new(),
+                &mut visit,
+            );
+            if places.is_empty() {
+                return None;
+            }
+            let module_uses = ModuleUsesOfEach {
+                places,
+                uri: view.uri.clone(),
+                module_name: view.module.module_name.clone(),
+                source: Arc::clone(&view.source),
+                tree: Arc::clone(&view.tree),
+                module: view.module,
+                workspace: self,
+                declared: &declared,
+            };
+            Some(f(&module_uses))
+        })?;
         Ok(items.into_iter().flatten().collect())
     }
 
@@ -1111,23 +1375,70 @@ impl Workspace {
             // Where the renamed target is visible unqualified, a use of the new
             // name that means something else now would mean the target then. A
             // module's own declaration of the new name keeps its uses.
-            let sees_target = is_home
-                || module.imports.iter().any(|import| {
-                    import.module_name == target.module
-                        && self.import_exposes(declared, import, target.namespace, target.name)
-                });
-            if sees_target && (is_home || !declares_new_name) {
+            if self.sees_bare(declared, module, target) && (is_home || !declares_new_name) {
                 if let Some(range) = found.new_name_uses.first() {
-                    return Some(format!(
-                        "at {} {} names something else, which the renamed {} would take the place of",
-                        self.place(&module.path, range),
+                    let place = self.place(&module.path, range);
+                    return Some(taken_place(
+                        &place,
                         new_name,
-                        what
+                        &format!("the renamed {what}"),
                     ));
                 }
             }
         }
         None
+    }
+
+    /// Whether a module has the target without a qualifier: its own module does,
+    /// and one with an import that exposes it
+    fn sees_bare(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        module: &ElmModule,
+        target: &Target,
+    ) -> bool {
+        let mut imports = module.imports.iter();
+        module.module_name == target.module
+            || imports.any(|import| {
+                import.module_name == target.module
+                    && self.import_exposes(declared, import, target.namespace, target.name)
+            })
+    }
+
+    /// Why the type of `beside` cannot get another variant of this name, or `None`:
+    /// it would take the place of something else where that one stands bare
+    pub(super) fn new_variant_conflict(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        beside: &Target,
+        name: &str,
+    ) -> Outcome<Option<String>> {
+        let namespace = Namespace::Constructor;
+        let has_its_own = |module: &ElmModule| declared[&module.module_name].has(namespace, name);
+        let names = Names::of([name])?;
+        let found = self.map_modules_naming(
+            &names,
+            Reading::Named,
+            |module, source| {
+                names.is_any_in(source)
+                    && !has_its_own(module)
+                    && self.sees_bare(declared, module, beside)
+            },
+            |view| {
+                let mut first = None;
+                let mut visit = |occurrence: Occurrence, bound: &[&str]| {
+                    let is_so_called = (occurrence.namespace, occurrence.name) == (namespace, name);
+                    if first.is_none() && is_so_called && is_bare_use(&occurrence, bound) {
+                        first = Some(self.place(&view.module.path, &occurrence.range));
+                    }
+                };
+                let root = view.tree.root_node();
+                walk(root, &view.source, &mut Vec::new(), &mut visit);
+                first
+            },
+        )?;
+        let place = found.into_iter().flatten().next();
+        Ok(place.map(|place| taken_place(&place, name, "the new variant")))
     }
 
     fn resolve_target_in_one(
@@ -1146,18 +1457,15 @@ impl Workspace {
             if occurrence.namespace != target.namespace {
                 return;
             }
-            if occurrence.name == new_name
-                && occurrence.qualifier.is_none()
-                && occurrence.site == Site::Use
-                && !(occurrence.namespace == Namespace::Value
-                    && bound.contains(&occurrence.name))
-            {
+            if occurrence.name == new_name && is_bare_use(&occurrence, bound) {
                 found.new_name_uses.push(occurrence.range);
             }
             if occurrence.name != target.name {
                 return;
             }
-            if self.resolve_occurrence(declared, view, &occurrence, bound) != Some(target.module) {
+            if self.resolve_occurrence(declared, view.module, &occurrence, bound)
+                != Some(target.module)
+            {
                 return;
             }
             if occurrence.qualifier.is_none() && occurrence.site == Site::Use {
@@ -1178,10 +1486,26 @@ impl Workspace {
     }
 }
 
+/// Whether a name stands for something without a qualifier, and for no local one
+fn is_bare_use(occurrence: &Occurrence, bound: &[&str]) -> bool {
+    let is_local = occurrence.namespace == Namespace::Value && bound.contains(&occurrence.name);
+    occurrence.qualifier.is_none() && occurrence.site == Site::Use && !is_local
+}
+
+/// Why a name is taken, for the agent
+fn taken_place(place: &str, name: &str, newcomer: &str) -> String {
+    format!("at {place} {name} names something else, which {newcomer} would take the place of")
+}
+
 /// Whether an explicit exposing list lets the name out of a module that
 /// declares `own`. `Type(..)` lets out the type and its variants, and a record
 /// alias lets out its constructor under its own name.
-fn exposed_in(listed: &[String], own: &Declared, namespace: Namespace, name: &str) -> bool {
+pub(super) fn exposed_in(
+    listed: &[String],
+    own: &Declared,
+    namespace: Namespace,
+    name: &str,
+) -> bool {
     match namespace {
         Namespace::Value => listed.iter().any(|entry| entry == name),
         Namespace::Type => listed

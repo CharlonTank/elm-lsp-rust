@@ -3,7 +3,7 @@
 //! Generates Mermaid ERD syntax from Elm type definitions.
 
 use std::collections::HashSet;
-use tower_lsp::lsp_types::Url;
+use lsp_types::Url;
 
 use super::Workspace;
 use crate::field_inference::text;

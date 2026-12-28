@@ -11,21 +11,27 @@
 //! keeps the places changes nothing, and one that does not can go unnoticed
 //! there and still have the values that are stored read as others.
 
+use lsp_types::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use tower_lsp::lsp_types::*;
 use tree_sitter::Node;
 
 use super::resolve::{walk, Declared, Namespace, Occurrence, Site};
-use super::{text_with_edits, KeptType, KeptTypeEffect, Workspace, LAMDERA_PROTECTED_TYPES};
+use super::{
+    ElmModule, KeptType, KeptTypeEffect, Workspace, LAMDERA_PROTECTED_TYPES, TYPES_MODULE,
+};
+use crate::elm_scan::{scan_elm_decls, DeclKind};
+use crate::failure::Outcome;
 use crate::field_inference::text;
 use crate::parallel::in_parallel;
 use crate::parser::{child_of_kind, range_of};
-
-/// The module that declares the six types
-const TYPES_MODULE: &str = "Types";
+use crate::text::changes::with_edits;
 
 /// A type of the project: its module and its name
-type TypeName = (String, String);
+type TypeName<'w> = (&'w str, &'w str);
+
+/// The types that each type of a module names, as its text writes them, with
+/// the qualifier of each that has one
+pub(super) type NamedByTypes = HashMap<String, BTreeSet<(Option<String>, String)>>;
 
 /// What the edits do to a type
 struct Change {
@@ -40,29 +46,70 @@ impl Workspace {
     pub fn kept_types_changed(
         &self,
         changes: &HashMap<Url, Vec<TextEdit>>,
-    ) -> anyhow::Result<Vec<KeptType>> {
+    ) -> Outcome<Vec<KeptType>> {
         if !self.is_lamdera_project {
             return Ok(Vec::new());
         }
+        // Most edits are in the code of values, and most types of a large project
+        // are not kept. The syntax tree of a long file is for the others.
         let files: Vec<_> = changes.iter().collect();
-        let mut changed = HashMap::new();
+        let can_count = in_parallel(&files, |(uri, edits)| {
+            let text = self.source_arc(uri.as_str());
+            text.is_none_or(|text| may_change_a_type(&text, edits))
+        });
+        let files = files.into_iter().zip(can_count);
+        let mut files: Vec<_> = files
+            .filter_map(|(file, can)| can.then_some(file))
+            .collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let graph = TypeGraph::of(self)?;
+        files.retain(|(uri, _)| graph.has_kept_ones(&self.get_module_name_from_uri(uri)));
+        let mut changed = Vec::new();
         for found in in_parallel(&files, |(uri, edits)| self.types_changed_in(uri, edits)) {
             changed.extend(found?);
         }
-        self.kept_among(changed)
+        graph.kept_among(changed)
     }
 
-    /// The types of a file that the edits change in a way that can count
+    /// Those of the declarations `names` whose values are affected where they
+    /// leave this module for another one, which gives a type another full name
+    pub(super) fn kept_types_moved(
+        &self,
+        module: &str,
+        names: &[String],
+    ) -> Outcome<Vec<KeptType>> {
+        if !self.is_lamdera_project {
+            return Ok(Vec::new());
+        }
+        let moved = |name: &String| {
+            let change = Change {
+                effect: None,
+                renamed: true,
+            };
+            (module.to_string(), name.clone(), change)
+        };
+        let types = names.iter().filter(|it| it.starts_with(char::is_uppercase));
+        let moved: Vec<_> = types.map(moved).collect();
+        if moved.is_empty() {
+            return Ok(Vec::new());
+        }
+        TypeGraph::of(self)?.kept_among(moved)
+    }
+
+    /// The types of a file that the edits change in a way that can count, each
+    /// with its module
     fn types_changed_in(
         &self,
         uri: &Url,
         edits: &[TextEdit],
-    ) -> anyhow::Result<Vec<(TypeName, Change)>> {
+    ) -> Outcome<Vec<(String, String, Change)>> {
         let mut changed = Vec::new();
         let Ok(path) = uri.to_file_path() else {
             return Ok(changed);
         };
-        let Some(view) = self.module_view_at(&path)? else {
+        let Some(view) = self.types_view_at(&path)? else {
             return Ok(changed);
         };
         let root = view.tree.root_node();
@@ -79,8 +126,8 @@ impl Workspace {
             return Ok(changed);
         }
 
-        let source = text_with_edits(&view.source, edits);
-        let tree = self.parser.parse(&source);
+        let source = with_edits(&view.source, edits);
+        let tree = self.parse_types(&source);
         let edited = tree
             .as_ref()
             .map(|tree| type_declarations(tree.root_node(), &source))
@@ -100,87 +147,111 @@ impl Workspace {
                 },
             };
             if change.effect.is_some() || change.renamed {
-                changed.push(((view.module.module_name.clone(), name.to_string()), change));
+                changed.push((view.module.module_name.clone(), name.to_string(), change));
             }
         }
         Ok(changed)
     }
 
-    /// Those of the changed types that one of the six types reaches, or is
-    fn kept_among(&self, mut changed: HashMap<TypeName, Change>) -> anyhow::Result<Vec<KeptType>> {
-        if changed.is_empty() {
-            return Ok(Vec::new());
+    /// What the types of a module name. Its text is read for that once.
+    fn named_by_types<'w>(&self, module: &'w ElmModule) -> Outcome<&'w NamedByTypes> {
+        if let Some(named) = module.named_by_types.get() {
+            return Ok(named);
         }
-        let mut graph = TypeGraph {
-            workspace: self,
-            declared: self.all_declarations(),
-            named: HashMap::new(),
-        };
-        let mut kept = Vec::new();
-        for root in LAMDERA_PROTECTED_TYPES {
-            if changed.is_empty() {
-                break;
-            }
-            let start = (TYPES_MODULE.to_string(), root.to_string());
-            for name in graph.reached_from(start)? {
-                let Some(change) = changed.remove(&name) else {
-                    continue;
-                };
-                let effect = match change.effect {
-                    None if change.renamed && graph.is_recursive(&name)? => {
-                        Some(KeptTypeEffect::Migration)
+        let mut named = NamedByTypes::new();
+        if let Some(view) = self.types_view_at(&module.path)? {
+            for (name, declaration) in type_declarations(view.tree.root_node(), &view.source) {
+                let types = named.entry(name.to_string()).or_default();
+                let mut visit = |occurrence: Occurrence, _: &[&str]| {
+                    if occurrence.namespace == Namespace::Type && occurrence.site == Site::Use {
+                        let qualifier = occurrence.qualifier.map(str::to_string);
+                        types.insert((qualifier, occurrence.name.to_string()));
                     }
-                    effect => effect,
                 };
-                if let Some(effect) = effect {
-                    kept.push(KeptType {
-                        module: name.0,
-                        name: name.1,
-                        reached_from: root,
-                        effect,
-                    });
-                }
+                walk(declaration, &view.source, &mut Vec::new(), &mut visit);
+            }
+        }
+        Ok(module.named_by_types.get_or_init(|| named))
+    }
+}
+
+/// Which types of the project the declaration of each type names, and which of
+/// them Lamdera keeps
+struct TypeGraph<'w> {
+    workspace: &'w Workspace,
+    declared: BTreeMap<String, Declared>,
+    /// By module, for the modules that were read
+    named: HashMap<&'w str, HashMap<&'w str, Vec<TypeName<'w>>>>,
+    /// Each type that one of the six reaches, or is, with the first of them that does
+    kept: HashMap<TypeName<'w>, &'static str>,
+}
+
+impl<'w> TypeGraph<'w> {
+    fn of(workspace: &'w Workspace) -> Outcome<Self> {
+        let mut graph = TypeGraph {
+            workspace,
+            declared: workspace.all_declarations(),
+            named: HashMap::new(),
+            kept: HashMap::new(),
+        };
+        for root in LAMDERA_PROTECTED_TYPES {
+            for name in graph.reached_from((TYPES_MODULE, root))? {
+                graph.kept.entry(name).or_insert(root);
+            }
+        }
+        Ok(graph)
+    }
+
+    fn has_kept_ones(&self, module: &str) -> bool {
+        self.kept.keys().any(|(home, _)| *home == module)
+    }
+
+    /// Those of the changed types that Lamdera keeps, by module and name
+    fn kept_among(mut self, changed: Vec<(String, String, Change)>) -> Outcome<Vec<KeptType>> {
+        let mut kept = Vec::new();
+        for (module, name, change) in changed {
+            let mut all = self.kept.iter();
+            let Some((&it, &root)) = all.find(|(it, _)| **it == (&*module, &*name)) else {
+                continue;
+            };
+            let effect = match change.effect {
+                None if change.renamed && self.is_recursive(it)? => Some(KeptTypeEffect::Migration),
+                effect => effect,
+            };
+            if let Some(effect) = effect {
+                kept.push(KeptType {
+                    module,
+                    name,
+                    reached_from: root,
+                    effect,
+                });
             }
         }
         kept.sort_by(|a, b| (&a.module, &a.name).cmp(&(&b.module, &b.name)));
         Ok(kept)
     }
-}
 
-/// Which types of the project the declaration of each type names
-struct TypeGraph<'w> {
-    workspace: &'w Workspace,
-    declared: BTreeMap<String, Declared>,
-    /// By module, for the modules that were read
-    named: HashMap<String, HashMap<String, Vec<TypeName>>>,
-}
-
-impl TypeGraph<'_> {
     /// The type itself and those that it reaches, the nearest first
-    fn reached_from(&mut self, start: TypeName) -> anyhow::Result<Vec<TypeName>> {
-        let mut seen = HashSet::from([start.clone()]);
+    fn reached_from(&mut self, start: TypeName<'w>) -> Outcome<Vec<TypeName<'w>>> {
+        let mut seen = HashSet::from([start]);
         let mut reached = vec![start];
         let mut asked = 0;
         while asked < reached.len() {
             self.read_modules_of(&reached[asked..])?;
-            let mut next = Vec::new();
-            for name in &reached[asked..] {
-                for named in self.named_by(name) {
-                    if seen.insert(named.clone()) {
-                        next.push(named.clone());
-                    }
-                }
-            }
+            let named = reached[asked..]
+                .iter()
+                .flat_map(|name| self.named_by(*name));
+            let next: Vec<_> = named.copied().filter(|named| seen.insert(*named)).collect();
             asked = reached.len();
             reached.extend(next);
         }
         Ok(reached)
     }
 
-    fn is_recursive(&mut self, name: &TypeName) -> anyhow::Result<bool> {
-        self.read_modules_of(std::slice::from_ref(name))?;
+    fn is_recursive(&mut self, name: TypeName<'w>) -> Outcome<bool> {
+        self.read_modules_of(&[name])?;
         for next in self.named_by(name).to_vec() {
-            if self.reached_from(next)?.contains(name) {
+            if self.reached_from(next)?.contains(&name) {
                 return Ok(true);
             }
         }
@@ -188,16 +259,15 @@ impl TypeGraph<'_> {
     }
 
     /// Find what the types of these modules name, for those not read yet
-    fn read_modules_of(&mut self, names: &[TypeName]) -> anyhow::Result<()> {
-        let unread: BTreeSet<&String> = names
-            .iter()
-            .map(|(module, _)| module)
-            .filter(|module| !self.named.contains_key(*module))
+    fn read_modules_of(&mut self, names: &[TypeName<'w>]) -> Outcome<()> {
+        let modules = names.iter().map(|(module, _)| *module);
+        let unread: BTreeSet<&str> = modules
+            .filter(|module| !self.named.contains_key(module))
             .collect();
         let unread = Vec::from_iter(unread);
         let named = in_parallel(&unread, |module| self.named_in(module));
         for (module, named) in unread.into_iter().zip(named) {
-            self.named.insert(module.clone(), named?);
+            self.named.insert(module, named?);
         }
         Ok(())
     }
@@ -205,37 +275,35 @@ impl TypeGraph<'_> {
     /// The types that the declaration of a type names, in a module that was
     /// read. A type of a package is not in the index, and names none of the
     /// project's.
-    fn named_by(&self, (module, name): &TypeName) -> &[TypeName] {
+    fn named_by(&self, (module, name): TypeName<'w>) -> &[TypeName<'w>] {
         self.named
             .get(module)
             .and_then(|types| types.get(name))
             .map_or(&[], |named| named.as_slice())
     }
 
-    fn named_in(&self, module: &str) -> anyhow::Result<HashMap<String, Vec<TypeName>>> {
+    fn named_in(&self, module: &str) -> Outcome<HashMap<&'w str, Vec<TypeName<'w>>>> {
         let workspace = self.workspace;
-        let mut named = HashMap::new();
         let Some(module) = workspace.modules.get(module) else {
-            return Ok(named);
+            return Ok(HashMap::new());
         };
-        let Some(view) = workspace.module_view_at(&module.path)? else {
-            return Ok(named);
-        };
-        for (name, declaration) in type_declarations(view.tree.root_node(), &view.source) {
-            let mut types = Vec::new();
-            let mut visit = |occurrence: Occurrence, bound: &[&str]| {
-                if occurrence.namespace != Namespace::Type || occurrence.site != Site::Use {
-                    return;
-                }
-                let home = workspace.resolve_occurrence(&self.declared, &view, &occurrence, bound);
-                if let Some(home) = home {
-                    types.push((home.to_string(), occurrence.name.to_string()));
-                }
+        let home_of = |(qualifier, name): &'w (Option<String>, String)| {
+            let written = Occurrence {
+                namespace: Namespace::Type,
+                qualifier: qualifier.as_deref(),
+                name,
+                range: Range::default(),
+                site: Site::Use,
             };
-            walk(declaration, &view.source, &mut Vec::new(), &mut visit);
-            named.insert(name.to_string(), types);
-        }
-        Ok(named)
+            let home = workspace.resolve_occurrence(&self.declared, module, &written, &[]);
+            Some((home?, name.as_str()))
+        };
+        let types = workspace.named_by_types(module)?.iter();
+        let types = types.map(|(name, named)| {
+            let named = named.iter().filter_map(home_of).collect();
+            (name.as_str(), named)
+        });
+        Ok(types.collect())
     }
 }
 
@@ -304,6 +372,34 @@ fn places(names: &[&str]) -> Vec<usize> {
         .iter()
         .map(|name| names.iter().filter(|other| *other < name).count())
         .collect()
+}
+
+/// Whether edits can change a type that a text declares or the name of its
+/// module, by the lines that these are on. In a text that does not scan any can.
+fn may_change_a_type(source: &str, edits: &[TextEdit]) -> bool {
+    let Some(scanned) = scan_elm_decls(source) else {
+        return true;
+    };
+    let entries = scanned.entries.iter();
+    let types = entries.filter(|entry| matches!(entry.kind, DeclKind::Type | DeclKind::TypeAlias));
+    let mut lines: Vec<(u32, u32)> = types
+        .map(|entry| {
+            let code = &source[entry.span.start_byte..entry.span.end_byte];
+            let first = entry.span.start_line;
+            (first, first + code.matches('\n').count() as u32)
+        })
+        .collect();
+    let names_module = |line: &str| line.starts_with("module ") || line.starts_with("port module ");
+    let Some(header) = source.lines().position(names_module) else {
+        return true;
+    };
+    lines.push((header as u32, header as u32));
+    edits.iter().any(|edit| {
+        let (start, end) = (edit.range.start.line, edit.range.end.line);
+        lines
+            .iter()
+            .any(|(first, last)| start <= *last && *first <= end)
+    })
 }
 
 /// Whether two ranges share a place. The end of one can be the start of the
@@ -474,6 +570,33 @@ type Drawer
             changed(&project, "Shape.elm", "Shape exposing", "Figure exposing"),
             ["Shape.Shape from BackendModel: migration"]
         );
+    }
+
+    #[test]
+    fn a_type_that_moves_counts_only_if_it_is_recursive() {
+        let (_dir, workspace) = lamdera_project();
+        let names = ["Colour", "Shape", "Style", "area"].map(String::from);
+        let kept = workspace.kept_types_moved("Shape", &names).unwrap();
+        let shown: Vec<_> = kept
+            .iter()
+            .map(|it| (it.name.as_str(), &it.effect))
+            .collect();
+        assert_eq!(shown, [("Shape", &KeptTypeEffect::Migration)]);
+        let kept = workspace.kept_types_moved("Ui", &["Drawer".to_string()]);
+        assert_eq!(kept.unwrap(), []);
+    }
+
+    #[test]
+    fn a_type_counts_for_as_long_as_a_kept_one_names_it() {
+        let mut project = lamdera_project();
+        let renamed = |project: &_| changed(project, "Shape.elm", "Green", "Azure");
+        assert_eq!(renamed(&project).len(), 1);
+        let uri = uri_of(&project.0, "Types.elm");
+        let without = TYPES.replacen("shapes : List Shape, ", "", 1);
+        project.1.update_file(&uri, &without);
+        assert!(renamed(&project).is_empty());
+        project.1.update_file(&uri, TYPES);
+        assert_eq!(renamed(&project).len(), 1);
     }
 
     #[test]

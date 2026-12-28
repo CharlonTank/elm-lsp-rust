@@ -3,13 +3,23 @@
 //! Contains functions for removing variants from custom types and
 //! finding variant usages across the workspace.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use tower_lsp::lsp_types::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use lsp_types::*;
 
+use crate::failure::{refused, Failure, Outcome};
+use super::brackets::call_of;
+use super::listed_items::removal_from_others;
 use super::move_function::collect_kind;
-use super::resolve::{holder_of, split_qid, variant_names, ModuleUsesOfEach, Namespace, Target};
-use super::{RemoveVariantResult, VariantUsage, Workspace};
-use crate::parser::{child_of_kind, range_of};
+use super::resolve::{
+    holder_of, split_qid, variant_names, Declared, ModuleUsesOfEach, Namespace, Target,
+};
+use super::variant_mentions::{mentions_in, name_of_declaration};
+use super::{
+    AddedVariant, Changes, DeclarationsByFile, PreparedVariant, RemovedVariant, VariantDecision,
+    VariantPlace, VariantUsage, Workspace,
+};
+use crate::parser::{child_of_kind, range_of, to_position};
+use crate::symbol::SymbolKind;
 
 impl Workspace {
     /// Remove a variant from a custom type. Where the tool cannot make the
@@ -19,16 +29,10 @@ impl Workspace {
         uri: &Url,
         type_name: &str,
         variant_name: &str,
-    ) -> anyhow::Result<RemoveVariantResult> {
-        let removal = match self.plan_variant_removal(uri, type_name, variant_name)? {
-            Ok(removal) => removal,
-            Err(reason) => {
-                return Ok(RemoveVariantResult::error(&format!(
-                    "No file was changed. {}",
-                    reason
-                )))
-            }
-        };
+    ) -> Outcome<RemovedVariant> {
+        let removal = self
+            .plan_variant_removal(uri, type_name, variant_name)
+            .or_else(|reason| refused(format!("No file was changed. {reason}")))?;
 
         let mut parts = vec![format!("Removed variant '{}'", variant_name)];
         if !removal.replaced.is_empty() {
@@ -57,7 +61,10 @@ impl Workspace {
         }
         let mut changes = removal.changes;
         Self::sort_edits_reverse(&mut changes);
-        Ok(RemoveVariantResult::success(&parts.join(", "), changes))
+        Ok(RemovedVariant {
+            message: parts.join(", "),
+            changes,
+        })
     }
 
     /// The edits that remove a variant, and the places they change. The
@@ -69,30 +76,30 @@ impl Workspace {
     /// branches above it do not, which Elm reports as redundant, goes too.
     /// The places come from the syntax tree and the resolver, so a comment,
     /// a string, a namesake and a layout over several lines mislead neither.
-    /// `Err` holds the reason, with the place, where the tool cannot make the
-    /// removal right.
+    /// Where the tool cannot make the removal right it refuses, with the
+    /// reason and the place.
     pub fn plan_variant_removal(
         &self,
         uri: &Url,
         type_name: &str,
         variant_name: &str,
-    ) -> anyhow::Result<Result<VariantRemoval, String>> {
+    ) -> Outcome<VariantRemoval> {
         let source_module = self.get_module_name_from_uri(uri);
-        let Some((content, tree)) = self.read_and_parse(uri) else {
-            return Ok(Err(format!("{} cannot be read", uri.path())));
+        let Some((tree, content)) = self.parse_uri(uri.as_str()) else {
+            return refused(format!("{} cannot be read", uri.path()));
         };
         let variants = match type_declaration(&tree, &content, type_name) {
             Some(declaration) => variant_names(declaration, &content),
             None => Vec::new(),
         };
         let Some(removed) = variants.iter().position(|v| v == variant_name) else {
-            return Ok(Err(format!(
+            return refused(format!(
                 "{} declares no type {} with a variant {}",
                 source_module, type_name, variant_name
-            )));
+            ));
         };
         if variants.len() < 2 {
-            return Ok(Err("Cannot remove the only variant from a type".to_string()));
+            return refused("Cannot remove the only variant from a type");
         }
         let remaining: Vec<String> = variants
             .iter()
@@ -114,10 +121,7 @@ impl Workspace {
         })?;
         let mut removal = VariantRemoval::default();
         for item in per_module {
-            let (mod_uri, edits, local) = match item {
-                Ok(v) => v,
-                Err(reason) => return Ok(Err(reason)),
-            };
+            let (mod_uri, edits, local) = item?;
             removal.replaced.extend(local.replaced);
             removal.removed.extend(local.removed);
             removal.redundant.extend(local.redundant);
@@ -126,12 +130,12 @@ impl Workspace {
             }
         }
         if !removal.changes.contains_key(uri) {
-            return Ok(Err(format!(
+            return refused(format!(
                 "the declaration of {} in {} was not found",
                 type_name, source_module
-            )));
+            ));
         }
-        Ok(Ok(removal))
+        Ok(removal)
     }
 
     /// The edits of the removal in one module, which names a variant of the
@@ -270,16 +274,7 @@ impl Workspace {
             if gone.iter().any(|branch| contains_node(*branch, value)) {
                 continue;
             }
-            let whole = value
-                .parent()
-                .filter(|call| {
-                    call.kind() == "function_call_expr"
-                        && call
-                            .child_by_field_name("target")
-                            .is_some_and(|target| target.id() == value.id())
-                })
-                .unwrap_or(value);
-            replaced.push(whole);
+            replaced.push(call_of(value).unwrap_or(value));
         }
         let outermost: Vec<tree_sitter::Node> = replaced
             .iter()
@@ -325,11 +320,9 @@ impl Workspace {
 
     /// A place that the removal changes, as the preview lists it
     fn usage_of(&self, module: &ModuleUsesOfEach, node: tree_sitter::Node) -> VariantUsage {
-        let Position { line, character } = range_of(node).start;
+        let line = range_of(node).start.line;
         VariantUsage {
-            uri: module.uri.to_string(),
             line,
-            character,
             context: module
                 .source
                 .lines()
@@ -341,7 +334,7 @@ impl Workspace {
                 .get(&module.module_name)
                 .into_iter()
                 .flat_map(|module| &module.symbols)
-                .filter(|symbol| symbol.kind == SymbolKind::FUNCTION)
+                .filter(|symbol| symbol.kind == SymbolKind::Function)
                 .find(|symbol| (symbol.range.start.line..=symbol.range.end.line).contains(&line))
                 .map(|symbol| symbol.name.clone()),
             module_name: module.module_name.clone(),
@@ -352,52 +345,70 @@ impl Workspace {
     // Add Variant Operations
     // ========================================================================
 
-    /// Prepare to add a new variant to a custom type
-    /// Returns information about the type and case expressions that need new branches
+    /// How a module writes a new variant of a type of `home` where the others
+    /// stand bare
+    fn beside_bare_ones(
+        &self,
+        declared: &BTreeMap<String, Declared>,
+        module: &ModuleUsesOfEach,
+        home: &str,
+        variant: &str,
+    ) -> BesideBare {
+        let namespace = Namespace::Constructor;
+        let module = &self.modules[&module.module_name];
+        let is_home = module.module_name == home;
+        if is_home || self.is_free_in(declared, module, home, namespace, variant) {
+            return BesideBare::Bare;
+        }
+        let names = [(namespace, variant)];
+        match self.qualifier_in(declared, &module.imports, home, &names) {
+            Some(qualifier) => BesideBare::Qualified(qualifier.to_string()),
+            None => BesideBare::Ambiguous,
+        }
+    }
+
+    /// What there is to do for another variant of a type, and why it cannot get
+    /// one of this name
     pub fn prepare_add_variant(
         &self,
         uri: &Url,
         type_name: &str,
         new_variant_name: &str,
-    ) -> super::PrepareAddVariantResult {
-        // Find the type in this module
-        let path = match uri.to_file_path() {
-            Ok(p) => p,
-            Err(_) => return super::PrepareAddVariantResult::error("Invalid URI"),
+    ) -> Outcome<PreparedVariant> {
+        let Ok(path) = uri.to_file_path() else {
+            return refused("Invalid URI");
         };
-
-        let module = match self.find_module_by_path(&path) {
-            Some(m) => m,
-            None => return super::PrepareAddVariantResult::error("Module not found"),
+        let Some(module) = self.find_module_by_path(&path) else {
+            return refused("Module not found");
         };
-
-        // The type as the file holds it now, which the edits are made to
-        let Some((content, tree)) = self.read_and_parse(uri) else {
-            return super::PrepareAddVariantResult::error(&format!(
-                "Cannot read {}",
-                path.display()
-            ));
+        // The type as the client has it, which the edits are made to: on disk, or in a draft
+        let Some((tree, content)) = self.parse_uri(uri.as_str()) else {
+            return refused(format!("Cannot read {}", path.display()));
         };
         let Some(declaration) = type_declaration(&tree, &content, type_name) else {
-            return super::PrepareAddVariantResult::error(&format!(
-                "Type '{}' not found in module",
-                type_name
-            ));
+            return refused(format!("Type '{}' not found in module", type_name));
         };
 
-        // Get existing variants
         let existing_variants = variant_names(declaration, &content);
-
-        // Check if variant already exists in this type or clashes with another constructor in the module
-        if existing_variants.contains(&new_variant_name.to_string()) {
-            return super::PrepareAddVariantResult::error(&format!(
+        if existing_variants.iter().any(|name| name == new_variant_name) {
+            return refused(format!(
                 "Variant '{}' already exists in type '{}'",
                 new_variant_name, type_name
             ));
         }
+        // No other type of the module can have a constructor of its name
         if let Some(clash) = module_constructor_clash(&tree, &content, type_name, new_variant_name)
         {
-            return super::PrepareAddVariantResult::error(&clash);
+            return refused(clash);
+        }
+        let declared = self.all_declarations();
+        let home = module.module_name.as_str();
+        let of_type = constructors(home, &existing_variants);
+        let conflict = of_type
+            .first()
+            .map(|beside| self.new_variant_conflict(&declared, beside, new_variant_name));
+        if let Some(reason) = conflict.transpose()?.flatten() {
+            return refused(reason);
         }
 
         // The places come in the order of the files' paths and of the cases in
@@ -405,52 +416,38 @@ impl Workspace {
         // on every start of the server
         let mut extended = existing_variants.clone();
         extended.push(new_variant_name.to_string());
-        let per_module = match self.map_uses_of_each(
-            &constructors(&module.module_name, &existing_variants),
-            |module| {
-                let mut cases = Vec::new();
-                let mut unhandled = Vec::new();
-                cases_in_module(module, &extended, &mut cases, &mut unhandled);
-                (cases, unhandled)
-            },
-        ) {
-            Ok(items) => items,
-            Err(e) => return super::PrepareAddVariantResult::error(&e.to_string()),
-        };
-        let mut case_expressions = Vec::new();
-        let mut unhandled = Vec::new();
-        for (cases, mod_unhandled) in per_module {
-            case_expressions.extend(cases);
-            unhandled.extend(mod_unhandled);
-        }
-
-        let cases_needing_branch = case_expressions.iter().filter(|c| !c.has_wildcard).count();
-
-        let mut message = format!(
-            "Found {} case expression(s) matching on '{}', {} need new branch",
-            case_expressions.len(),
-            type_name,
-            cases_needing_branch
-        );
-        if !unhandled.is_empty() {
-            message.push_str(&format!(
-                ". {} place(s) need a branch for {} that this tool cannot write, so elm_add_variant changes nothing: {}",
-                unhandled.len(),
-                new_variant_name,
-                unhandled.join("; ")
-            ));
-        }
-
-        super::PrepareAddVariantResult {
-            success: true,
-            message,
-            type_name: type_name.to_string(),
-            variant_name: new_variant_name.to_string(),
+        let per_module = self.map_uses_of_each(&of_type, |module| {
+            let mut cases = Vec::new();
+            let mut unhandled = Vec::new();
+            let beside = self.beside_bare_ones(&declared, module, home, new_variant_name);
+            cases_in_module(module, &extended, &beside, &mut cases, &mut unhandled);
+            // Elm calls the type of its messages so
+            let of_messages = type_name.ends_with("Msg");
+            let mentions = mentions_in(module, home, &extended, of_messages);
+            (cases, unhandled, module.uri.clone(), mentions)
+        })?;
+        let mut prepared = PreparedVariant {
             existing_variants,
-            case_expressions,
-            cases_needing_branch,
-            unhandled,
+            case_expressions: Vec::new(),
+            unhandled: Vec::new(),
+            mentions: Vec::new(),
+            passed_over: BTreeMap::new(),
+            given: BTreeMap::new(),
+        };
+        for (cases, unhandled, uri, mentions) in per_module {
+            prepared.case_expressions.extend(cases);
+            prepared.unhandled.extend(unhandled);
+            prepared.mentions.extend(mentions.decisions);
+            if !mentions.given.is_empty() {
+                let given = Vec::from_iter(mentions.given);
+                prepared.given.insert(uri.clone(), given);
+            }
+            if !mentions.passed_over.is_empty() {
+                let passed_over = Vec::from_iter(mentions.passed_over);
+                prepared.passed_over.insert(uri, passed_over);
+            }
         }
+        Ok(prepared)
     }
 
     /// Find the position where new imports should be inserted in a file:
@@ -458,7 +455,7 @@ impl Workspace {
     /// Both come from the parse tree, so an import that spans several lines
     /// and a line in a comment that reads like one are no trouble.
     fn find_import_insertion_point(&self, uri: &Url) -> Option<Position> {
-        let (_, tree) = self.read_and_parse(uri)?;
+        let (tree, _) = self.parse_uri(uri.as_str())?;
         let root = tree.root_node();
         let mut cursor = root.walk();
         let last_clause = root
@@ -491,16 +488,11 @@ impl Workspace {
         }
     }
 
-    /// A file's text and its parse tree
-    fn read_and_parse(&self, uri: &Url) -> Option<(String, tree_sitter::Tree)> {
-        let content = self.read_file_content(uri)?;
-        let tree = self.parser.parse(&content)?;
-        Some((content, tree))
-    }
-
     /// Add a new variant to a custom type and update all case expressions
     /// If `branches` is provided, each element corresponds to the case expression at that index.
     /// When branches is provided, must match exact count of cases needing branches.
+    /// `leave_unhandled` goes on where a place needs a branch that this tool cannot
+    /// write, for a caller that has the compiler name those.
     pub fn add_variant(
         &self,
         uri: &Url,
@@ -508,20 +500,18 @@ impl Workspace {
         new_variant_name: &str,
         variant_args: Option<&str>,
         branches: Option<&[super::BranchConfig]>,
-    ) -> anyhow::Result<super::AddVariantResult> {
-        let prep = self.prepare_add_variant(uri, type_name, new_variant_name);
-        if !prep.success {
-            return Ok(super::AddVariantResult::error(&prep.message));
-        }
+        leave_unhandled: bool,
+    ) -> Outcome<AddedVariant> {
+        let prep = self.prepare_add_variant(uri, type_name, new_variant_name)?;
         // A wrong branch would break the build where the compiler reports
         // nothing but the missing case, so the tool writes all or nothing
-        if !prep.unhandled.is_empty() {
-            return Ok(super::AddVariantResult::error(&format!(
+        if !prep.unhandled.is_empty() && !leave_unhandled {
+            return refused(format!(
                 "No file was changed. {} place(s) need a branch for {} that this tool cannot write: {}. Add the variant and these branches by hand.",
                 prep.unhandled.len(),
                 new_variant_name,
                 prep.unhandled.join("; ")
-            )));
+            ));
         }
 
         // Each argument of the variant takes a wildcard in a pattern
@@ -531,36 +521,34 @@ impl Workspace {
             Some(args) => match self.argument_count(args) {
                 Some(count) => count,
                 None => {
-                    return Ok(super::AddVariantResult::error(&format!(
+                    return refused(format!(
                         "variant_args '{}' do not read as the arguments of one variant, such as 'Int (List String)'",
                         args
-                    )))
+                    ))
                 }
             },
         };
 
-        // Validate branches count - if provided, must match exactly
-        if let Some(br) = branches {
-            if br.len() != prep.cases_needing_branch {
-                return Ok(super::AddVariantResult::error_with_info(
-                    &format!(
-                        "Wrong number of branches: got {} but exactly {} case expression(s) need branches. Use elm_prepare_add_variant to see which cases need code.",
-                        br.len(),
-                        prep.cases_needing_branch
-                    ),
-                    prep,
-                ));
-            }
+        let needed = prep.needing_branch().count();
+        if let Some(given) = branches.map(<[_]>::len).filter(|given| *given != needed) {
+            let cases = prep.needing_branch().enumerate();
+            let cases = cases
+                .map(|(index, case)| format!("\n  [{index}] {}: {}", case.module_name, case.context));
+            return refused(format!(
+                "Wrong number of branches: got {given} but exactly {needed} case expression(s) need branches. Use elm_prepare_add_variant to see which cases need code.\n\n\
+                 Prepare info (casesNeedingBranch: {needed}):{}",
+                cases.collect::<String>()
+            ));
         }
 
-        let (content, tree) = self
-            .read_and_parse(uri)
-            .ok_or_else(|| anyhow::anyhow!("Cannot read the file of {}", type_name))?;
+        let (tree, content) = self
+            .parse_uri(uri.as_str())
+            .ok_or_else(|| Failure::from(format!("Cannot read the file of {}", type_name)))?;
         let declaration = type_declaration(&tree, &content, type_name)
-            .ok_or_else(|| anyhow::anyhow!("Could not find type definition"))?;
+            .ok_or_else(|| Failure::from("Could not find type definition"))?;
 
         // Build the changes
-        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        let mut changes = Changes::new();
 
         // 1. Add the new variant after the last existing variant
         let variant_text = match variant_args {
@@ -568,7 +556,7 @@ impl Workspace {
             None => new_variant_name.to_string(),
         };
         let variant_edit = new_variant_edit(declaration, &content, &variant_text)
-            .ok_or_else(|| anyhow::anyhow!("Could not find the variants of {}", type_name))?;
+            .ok_or_else(|| Failure::from(format!("Could not find the variants of {}", type_name)))?;
         changes.entry(uri.clone()).or_default().push(variant_edit);
 
         // 2. Add branches to case expressions that don't have wildcards
@@ -576,18 +564,15 @@ impl Workspace {
         let mut branches_added = 0;
         let mut imports_by_file: HashMap<Url, BTreeSet<&String>> = HashMap::new();
         let default_todo = format!("Debug.todo \"Handle {}\"", new_variant_name);
-        let needing_branch = prep.case_expressions.iter().filter(|c| !c.has_wildcard);
 
-        for (index, case_info) in needing_branch.enumerate() {
-            let case_uri =
-                Url::parse(&case_info.uri).map_err(|_| anyhow::anyhow!("Invalid case URI"))?;
+        for (index, case_info) in prep.needing_branch().enumerate() {
             let config = branches.and_then(|branches| branches.get(index));
             let branch_body = config
                 .and_then(|config| config.code())
                 .unwrap_or(&default_todo);
             if let Some(config) = config {
                 imports_by_file
-                    .entry(case_uri.clone())
+                    .entry(case_info.uri.clone())
                     .or_default()
                     .extend(config.imports());
             }
@@ -607,10 +592,8 @@ impl Workspace {
                     )
                 })
                 .collect();
-            changes.entry(case_uri).or_default().push(TextEdit {
-                range: case_info.insert_range,
-                new_text: branch_text,
-            });
+            let edits = changes.entry(case_info.uri.clone()).or_default();
+            edits.push(TextEdit::new(case_info.insert_range, branch_text));
             branches_added += case_info.patterns.len();
         }
 
@@ -659,12 +642,90 @@ impl Workspace {
             new_variant_name, type_name, branches_text, import_suffix
         );
 
-        let cases = prep.case_expressions.into_iter();
-        let taken_by = cases.filter_map(|case| case.catch_all).collect();
-        Ok(super::AddVariantResult::success(
-            &message, changes, taken_by,
-        ))
+        let is_test_file = self.is_test();
+        let is_test = |uri: &Url| uri.to_file_path().is_ok_and(|path| is_test_file(&path));
+        let (for_tests, decisions): (Vec<_>, Vec<_>) =
+            variant_decisions(&prep, new_variant_name, arity)
+                .into_iter()
+                .partition(|decision| is_test(&decision.uri));
+        let mut in_tests = DeclarationsByFile::new();
+        for VariantDecision {
+            uri, declaration, ..
+        } in for_tests
+        {
+            let names = in_tests.entry(uri).or_default();
+            if !names.contains(&declaration) {
+                names.push(declaration);
+            }
+        }
+        let (mut passed_over, mut given) = (prep.passed_over, prep.given);
+        passed_over.retain(|uri, _| !is_test(uri));
+        given.retain(|uri, _| !is_test(uri));
+        Ok(AddedVariant {
+            message,
+            changes,
+            decisions,
+            in_tests,
+            passed_over,
+            given,
+            unhandled: prep.unhandled,
+        })
     }
+}
+
+/// What the compiler will not ask about once the type has the new variant. The
+/// places of one declaration stay together. The declarations with a place that
+/// names several variants come first, as most of what gets forgotten is there,
+/// then those with a branch that takes the new one unasked. An expression that
+/// names one variant is seldom about the others.
+fn variant_decisions(
+    prep: &PreparedVariant,
+    new_variant_name: &str,
+    arity: usize,
+) -> Vec<VariantDecision> {
+    let taken = prep.case_expressions.iter().filter_map(|case| {
+        let taken_by = case.taken_by.as_ref()?;
+        Some(VariantDecision {
+            uri: case.uri.clone(),
+            declaration: taken_by.declaration.clone(),
+            at: taken_by.at,
+            place: VariantPlace::TakenBy {
+                patterns: taken_by.patterns.clone(),
+                indentation: case.indentation.clone(),
+                own_pattern: taken_by
+                    .own
+                    .as_ref()
+                    .map(|own| own.with(new_variant_name, arity)),
+                partly: !case.has_wildcard,
+            },
+        })
+    });
+    let mut decisions: Vec<_> = prep.mentions.iter().cloned().chain(taken).collect();
+    if arity > 0 {
+        // Nothing is known of what it holds
+        for decision in &mut decisions {
+            if let VariantPlace::Names { with_it, .. } = &mut decision.place {
+                *with_it = None;
+            }
+        }
+    }
+    let mut ranks: HashMap<(Url, String), usize> = HashMap::new();
+    for decision in &decisions {
+        let rank = match &decision.place {
+            VariantPlace::Names { variants, .. } if variants.len() == 1 => 2,
+            VariantPlace::TakenBy { .. } => 1,
+            _ => 0,
+        };
+        let of_declaration = ranks
+            .entry((decision.uri.clone(), decision.declaration.clone()))
+            .or_insert(rank);
+        *of_declaration = rank.min(*of_declaration);
+    }
+    decisions.sort_by_cached_key(|decision| {
+        let declaration = (decision.uri.clone(), decision.declaration.clone());
+        (ranks[&declaration], declaration.0, decision.at)
+    });
+    decisions
 }
 
 /// The variants of a type of the module, as the resolver looks for them
@@ -681,9 +742,9 @@ fn constructors<'a>(module: &'a str, variants: &'a [String]) -> Vec<Target<'a>> 
 
 /// The places of a module that use a variant as a value, and those that name
 /// one in a pattern, each with the index of the variant
-type Uses<'t> = Vec<(usize, tree_sitter::Node<'t>)>;
+pub(super) type Uses<'t> = Vec<(usize, tree_sitter::Node<'t>)>;
 
-fn uses_in(module: &ModuleUsesOfEach) -> (Uses<'_>, Uses<'_>) {
+pub(super) fn uses_in<'t>(module: &'t ModuleUsesOfEach) -> (Uses<'t>, Uses<'t>) {
     module
         .places
         .iter()
@@ -704,6 +765,15 @@ struct Step {
     index: usize,
 }
 
+/// How a module has to write a new variant where it has the others of the type bare
+enum BesideBare {
+    Bare,
+    /// By this qualifier, as its bare name is another one there
+    Qualified(String),
+    /// Not at all: with each qualifier it is another one as well
+    Ambiguous,
+}
+
 /// The case expressions in one module that branch on the variants, the last of
 /// which is new. Each gets the patterns of the branches that the new variant
 /// needs. A case where this tool cannot tell those, and a pattern outside a
@@ -711,6 +781,7 @@ struct Step {
 fn cases_in_module(
     module: &ModuleUsesOfEach,
     variants: &[String],
+    beside_bare: &BesideBare,
     cases: &mut Vec<super::CaseExpressionInfo>,
     unhandled: &mut Vec<String>,
 ) {
@@ -753,17 +824,41 @@ fn cases_in_module(
             tellable &= variant_paths(*pattern, content, &in_patterns, &mut Vec::new(), &mut paths);
             found_in.resize(paths.len(), index);
         }
+        for (_, qualifier) in paths.iter_mut().filter(|(_, it)| it.is_none()) {
+            match beside_bare {
+                BesideBare::Bare => {}
+                BesideBare::Qualified(by) => *qualifier = Some(by.clone()),
+                BesideBare::Ambiguous => tellable = false,
+            }
+        }
         let Some(last_branch) = branches.last().filter(|_| !paths.is_empty() || !tellable) else {
             continue;
         };
 
         let mut new_patterns = Vec::new();
-        let catch_all = patterns.iter().find(|pattern| is_catch_all(**pattern));
-        if catch_all.is_none() {
-            let mut rows: Vec<Vec<Pat>> = patterns
+        let mut rows: Vec<Vec<Pat>> = patterns
+            .iter()
+            .map(|pattern| vec![read_pattern(*pattern, module, &in_patterns, variants)])
+            .collect();
+        // The patterns of those branches with the new variant in the place of theirs
+        let mut wanted: Vec<Pat> = Vec::new();
+        for ((path, _), index) in paths.iter().zip(&found_in) {
+            let row = with_new_variant(&rows[*index][0], path, variants);
+            if !wanted.contains(&row) {
+                wanted.push(row);
+            }
+        }
+        let taking: Vec<usize> = match wanted.is_empty() {
+            true => patterns
                 .iter()
-                .map(|pattern| vec![read_pattern(*pattern, module, &in_patterns, variants)])
-                .collect();
+                .position(|pattern| is_catch_all(*pattern))
+                .into_iter()
+                .collect(),
+            false => branches_that_take(&wanted, &rows),
+        };
+        let own = paths.first();
+        let own = own.map(|(path, qualifier)| branch_pattern(path, qualifier.clone()));
+        if !patterns.iter().any(|pattern| is_catch_all(*pattern)) {
             for ((path, qualifier), index) in paths.iter().zip(found_in) {
                 let row = vec![with_new_variant(&rows[index][0], path, variants)];
                 match usefulness(&rows, &row) {
@@ -785,19 +880,24 @@ fn cases_in_module(
         // below a comment at the end of its last line
         let at = to_position(behind_the_line_comment(code_end(*last_branch), content));
         cases.push(super::CaseExpressionInfo {
-            uri: module.uri.to_string(),
+            uri: module.uri.clone(),
             line: case_node.start_position().row as u32,
             context: line_of(case_node),
             module_name: module.module_name.clone(),
             has_wildcard: new_patterns.is_empty(),
             insert_range: Range::new(at, at),
             indentation: " ".repeat(last_branch.start_position().column),
-            patterns: new_patterns,
-            catch_all: catch_all.map(|pattern| super::CatchAll {
-                uri: module.uri.to_string(),
-                at: to_position(pattern.start_position()),
-                pattern: content[pattern.byte_range()].to_string(),
+            taken_by: taking.first().map(|first| super::TakenBy {
+                patterns: taking
+                    .iter()
+                    .map(|index| content[patterns[*index].byte_range()].to_string())
+                    .collect(),
+                at: to_position(branches[*first].start_position()),
+                // The new branch of the case has that pattern already
+                own: own.filter(|_| new_patterns.is_empty()),
+                declaration: name_of_declaration(case_node, content),
             }),
+            patterns: new_patterns,
         });
     }
 
@@ -813,7 +913,7 @@ fn cases_in_module(
 
 /// The branch of a case whose pattern holds the node. None where a pattern
 /// of a function's argument, a lambda's or a let does.
-fn branch_of(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+pub(super) fn branch_of(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
     let mut owner = node.parent()?;
     while !matches!(
         owner.kind(),
@@ -962,29 +1062,65 @@ fn code_children(node: tree_sitter::Node) -> Vec<tree_sitter::Node> {
 
 /// Whether a node is a comment, which the parser can put among the parts
 /// of any node
-fn is_comment(node: tree_sitter::Node) -> bool {
+pub(super) fn is_comment(node: tree_sitter::Node) -> bool {
     node.is_extra() || matches!(node.kind(), "line_comment" | "block_comment")
+}
+
+/// The code in front of a node beside it, past the comments
+pub(super) fn code_before(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut before = std::iter::successors(node.prev_sibling(), tree_sitter::Node::prev_sibling);
+    before.find(|node| !is_comment(*node))
+}
+
+/// The code behind a node beside it, past the comments
+pub(super) fn code_behind(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut behind = std::iter::successors(node.next_sibling(), tree_sitter::Node::next_sibling);
+    behind.find(|node| !is_comment(*node))
 }
 
 /// Where the code of a node ends. The parser can hang the comments below a
 /// node's last line on it, and a new line of code goes above those.
-fn code_end(node: tree_sitter::Node) -> tree_sitter::Point {
+pub(super) fn code_end(node: tree_sitter::Node) -> tree_sitter::Point {
+    last_of_the_code(node).end_position()
+}
+
+/// The bytes of the code of a node, without the comments behind it
+pub(super) fn code_bytes(node: tree_sitter::Node) -> std::ops::Range<usize> {
+    node.start_byte()..last_of_the_code(node).end_byte()
+}
+
+/// Code from one node to another behind it, or a node alone, without the
+/// comments behind it
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Stretch<'t>(pub tree_sitter::Node<'t>, pub tree_sitter::Node<'t>);
+
+impl Stretch<'_> {
+    pub fn bytes(&self) -> std::ops::Range<usize> {
+        self.0.start_byte()..code_bytes(self.1).end
+    }
+
+    pub fn range(&self) -> Range {
+        Range::new(
+            to_position(self.0.start_position()),
+            to_position(code_end(self.1)),
+        )
+    }
+}
+
+fn last_of_the_code(node: tree_sitter::Node) -> tree_sitter::Node {
     let mut cursor = node.walk();
     let children: Vec<tree_sitter::Node> = node.children(&mut cursor).collect();
-    match children
+    let last = children
         .iter()
         .rev()
-        .find(|child| !is_comment(**child) && child.end_byte() > child.start_byte())
-    {
-        Some(child) => code_end(*child),
-        None => node.end_position(),
-    }
+        .find(|child| !is_comment(**child) && child.end_byte() > child.start_byte());
+    last.map_or(node, |child| last_of_the_code(*child))
 }
 
 /// The end of the line of `at` where only a line comment or blanks follow
 /// it there, and `at` itself otherwise. A new line goes below the comment,
 /// which belongs to the line above it.
-fn behind_the_line_comment(at: tree_sitter::Point, content: &str) -> tree_sitter::Point {
+pub(super) fn behind_the_line_comment(at: tree_sitter::Point, content: &str) -> tree_sitter::Point {
     let line = content.lines().nth(at.row).unwrap_or("");
     let rest = line.get(at.column..).unwrap_or("").trim_start();
     if rest.is_empty() || rest.starts_with("--") {
@@ -998,7 +1134,7 @@ fn behind_the_line_comment(at: tree_sitter::Point, content: &str) -> tree_sitter
 }
 
 /// The declaration of a custom type of this name at the top of a file
-fn type_declaration<'t>(
+pub(super) fn type_declaration<'t>(
     tree: &'t tree_sitter::Tree,
     content: &str,
     type_name: &str,
@@ -1128,7 +1264,7 @@ fn new_variant_edit(
 /// the order of the files' paths and of the places in each file
 #[derive(Debug, Default)]
 pub struct VariantRemoval {
-    pub changes: HashMap<Url, Vec<TextEdit>>,
+    pub changes: Changes,
     /// The uses that become Debug.todo
     pub replaced: Vec<VariantUsage>,
     /// The branches whose patterns name the variant
@@ -1148,59 +1284,29 @@ struct TypeVariant<'a> {
     remaining: &'a [String],
 }
 
-fn to_position(point: tree_sitter::Point) -> Position {
-    Position {
-        line: point.row as u32,
-        character: point.column as u32,
-    }
-}
-
 /// Whether `inner` lies within `outer`, or is it
 fn contains_node(outer: tree_sitter::Node, inner: tree_sitter::Node) -> bool {
     outer.start_byte() <= inner.start_byte() && inner.end_byte() <= outer.end_byte()
 }
 
 /// The edit that takes a variant out of the declaration of its type, with
-/// every line of its arguments and one separator. The first variant goes
-/// with the bar behind it, and the equals sign stays. Any other goes with
-/// the bar in front of it, and where it begins a line of its own, with its
-/// lines and a comment at the end of the last. None where the type has no
-/// such variant or no other.
+/// its arguments, one separator and the comments about it. None where the
+/// type has no such variant or no other.
 fn variant_removal_edit(
     declaration: tree_sitter::Node,
     content: &str,
     name: &str,
 ) -> Option<TextEdit> {
     let mut cursor = declaration.walk();
-    let variants: Vec<tree_sitter::Node> = declaration
-        .children_by_field_name("unionVariant", &mut cursor)
-        .collect();
-    let index = variants.iter().position(|variant| {
-        variant
-            .child_by_field_name("name")
-            .is_some_and(|written| &content[written.byte_range()] == name)
+    let mut variants = declaration.children_by_field_name("unionVariant", &mut cursor);
+    let variant = variants.find(|variant| {
+        let written = variant.child_by_field_name("name");
+        written.is_some_and(|written| &content[written.byte_range()] == name)
     })?;
-    let variant = variants[index];
-    let (start, end) = if index == 0 {
-        (variant.start_position(), variants.get(1)?.start_position())
-    } else {
-        let previous_end = code_end(variants[index - 1]);
-        let end = code_end(variant);
-        if variant.start_position().row > previous_end.row {
-            (
-                behind_the_line_comment(previous_end, content),
-                behind_the_line_comment(end, content),
-            )
-        } else {
-            (previous_end, end)
-        }
-    };
+    let (from, to, left) = removal_from_others(variant, "|", content)?;
     Some(TextEdit {
-        range: Range {
-            start: to_position(start),
-            end: to_position(end),
-        },
-        new_text: String::new(),
+        range: Range::new(to_position(from), to_position(to)),
+        new_text: left,
     })
 }
 
@@ -1271,7 +1377,7 @@ fn branch_removal_edits(
 }
 
 /// A pattern as the check for branches that match nothing reads it
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Pat {
     /// Takes every value: `_`, a name or a record
     Any,
@@ -1284,7 +1390,7 @@ enum Pat {
 }
 
 /// The constructors that the values of a pattern's type are made with
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 enum Sig {
     /// These and no others
     Finite(Vec<String>),
@@ -1339,12 +1445,13 @@ fn read_pattern(
                     args,
                 },
                 None => {
-                    let name =
-                        split_qid(*constructor, content).map_or(*constructor, |(_, name)| name);
-                    let known = module.variants_of.get(&range_of(name).start);
+                    let (qualifier, name) =
+                        split_qid(*constructor, content).unwrap_or((None, *constructor));
+                    let name = &content[name.byte_range()];
+                    let known = module.variants_beside(qualifier, name);
                     Pat::Con {
-                        name: content[name.byte_range()].to_string(),
-                        sig: known.cloned().map_or(Sig::Unknown, Sig::Finite),
+                        name: name.to_string(),
+                        sig: known.map_or(Sig::Unknown, Sig::Finite),
                         args,
                     }
                 }
@@ -1408,6 +1515,43 @@ fn with_new_variant(pattern: &Pat, path: &[Step], variants: &[String]) -> Pat {
             sig: Sig::Finite(variants.to_vec()),
             args: Vec::new(),
         },
+    }
+}
+
+/// The branches of a case, by their indices, that can get a value of one of
+/// the patterns `wanted`, as those above them may leave some of it
+fn branches_that_take(wanted: &[Pat], branches: &[Vec<Pat>]) -> Vec<usize> {
+    let takes_one = |index: &usize| {
+        let (above, branch) = (&branches[..*index], &branches[*index][0]);
+        wanted.iter().any(|wanted| {
+            let taken = both(branch, wanted);
+            taken.is_some_and(|taken| usefulness(above, &[taken]) != Some((false, false)))
+        })
+    };
+    (0..branches.len()).filter(takes_one).collect()
+}
+
+/// The pattern of the values that match both of two patterns, if there are any
+fn both(one: &Pat, other: &Pat) -> Option<Pat> {
+    match (one, other) {
+        (Pat::Any, it) | (it, Pat::Any) => Some(it.clone()),
+        (
+            Pat::Con { name, sig, args },
+            Pat::Con {
+                name: other_name,
+                args: other_args,
+                ..
+            },
+        ) if name == other_name => {
+            let args = args.iter().zip(other_args);
+            let args: Option<Vec<Pat>> = args.map(|(one, other)| both(one, other)).collect();
+            Some(Pat::Con {
+                name: name.clone(),
+                sig: sig.clone(),
+                args: args?,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1509,9 +1653,8 @@ fn specialize(rows: &[Vec<Pat>], name: &str, arity: usize) -> Vec<Vec<Pat>> {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{edited, project, uri_of};
-    use super::super::{BranchConfig, CodeVariant};
+    use super::super::{BranchConfig, Changes, CodeVariant, VariantUsage};
     use tempfile::TempDir;
-    use tower_lsp::lsp_types::Url;
 
     const GEO_SHAPE: &str = r#"module Geo.Shape exposing (Kind(..), Shape(..), area, circles)
 
@@ -1620,45 +1763,20 @@ kind k =
         let places = |file: &str, type_name: &str| {
             let removal = workspace
                 .plan_variant_removal(&uri_of(&dir, file), type_name, "Circle")
-                .unwrap()
                 .unwrap();
-            let shown = |usage: &super::super::VariantUsage| {
-                let path = Url::parse(&usage.uri).unwrap().to_file_path().unwrap();
-                let shown = path.strip_prefix(dir.path()).unwrap().display().to_string();
-                (shown, usage.line, usage.character)
-            };
+            let shown = |usage: &VariantUsage| format!("{}:{}", usage.module_name, usage.line);
             let removed: Vec<_> = removal.removed.iter().map(shown).collect();
             let replaced: Vec<_> = removal.replaced.iter().map(shown).collect();
-            (removed, replaced)
+            (removed.join(" "), replaced.join(" "))
         };
-        assert_eq!(
-            places("Geo/Shape.elm", "Shape"),
-            (
-                vec![("src/Geo/Shape.elm".to_string(), 16, 8)],
-                vec![
-                    ("src/Geo/Shape.elm".to_string(), 27, 18),
-                    ("src/Main.elm".to_string(), 22, 58),
-                    ("tests/ShapeCheck.elm".to_string(), 7, 4),
-                ]
-            )
-        );
+        let (removed, replaced) = places("Geo/Shape.elm", "Shape");
+        assert_eq!(removed, "Geo.Shape:16");
+        assert_eq!(replaced, "Geo.Shape:27 Main:22 ShapeCheck:7");
 
         // Stamp's variant is found in the modules where it is Stamp's
         let (removed, replaced) = places("Stamp.elm", "Stamp");
-        let lines = |found: Vec<(String, u32, u32)>| -> Vec<(String, u32)> {
-            found
-                .into_iter()
-                .map(|(file, line, ..)| (file, line))
-                .collect()
-        };
-        assert_eq!(
-            lines(removed),
-            vec![
-                ("src/Main.elm".to_string(), 12),
-                ("src/Stamp.elm".to_string(), 11),
-            ]
-        );
-        assert_eq!(lines(replaced), vec![("src/Main.elm".to_string(), 22)]);
+        assert_eq!(removed, "Main:12 Stamp:11");
+        assert_eq!(replaced, "Main:22");
     }
 
     /// Add the variant, with arguments where given, and the text of each file
@@ -1671,26 +1789,18 @@ kind k =
         arguments: Option<&str>,
     ) -> Result<Vec<String>, String> {
         let (dir, workspace) = project(files);
-        let result = workspace
-            .add_variant(&uri_of(&dir, file), type_name, variant, arguments, None)
-            .unwrap();
-        texts(&dir, files, result)
+        let uri = uri_of(&dir, file);
+        let added = workspace.add_variant(&uri, type_name, variant, arguments, None, false);
+        let added = added.map_err(|reason| reason.to_string())?;
+        Ok(texts(&dir, files, &added.changes))
     }
 
-    fn texts(
-        dir: &TempDir,
-        files: &[(&str, &str)],
-        result: super::super::AddVariantResult,
-    ) -> Result<Vec<String>, String> {
-        if !result.success {
-            assert!(result.changes.is_none());
-            return Err(result.message);
-        }
-        let changes = result.changes.unwrap();
-        Ok(files
+    /// The text of each file with the changes made
+    fn texts(dir: &TempDir, files: &[(&str, &str)], changes: &Changes) -> Vec<String> {
+        files
             .iter()
-            .map(|(path, _)| edited(dir, &changes, path))
-            .collect())
+            .map(|(path, _)| edited(dir, changes, path))
+            .collect()
     }
 
     const DESCRIBE: &str = r#"
@@ -2126,9 +2236,16 @@ pair one other =
             .map(|code| BranchConfig::Code(CodeVariant::AddCode(code.to_string())))
             .collect();
         let result = workspace
-            .add_variant(&uri_of(&dir, "Lang.elm"), "Lang", "It", None, Some(&codes))
+            .add_variant(
+                &uri_of(&dir, "Lang.elm"),
+                "Lang",
+                "It",
+                None,
+                Some(&codes),
+                false,
+            )
             .unwrap();
-        let texts = texts(&dir, &files, result).unwrap();
+        let texts = texts(&dir, &files, &result.changes);
         for (text, code) in [(&texts[2], "10"), (&texts[3], "20"), (&texts[0], "30")] {
             assert!(
                 text.ends_with(&format!("        It ->\n            {}\n", code)),
@@ -2179,9 +2296,16 @@ pair one other =
             },
         )];
         let result = workspace
-            .add_variant(&uri_of(&dir, "Lang.elm"), "Lang", "It", None, Some(&codes))
+            .add_variant(
+                &uri_of(&dir, "Lang.elm"),
+                "Lang",
+                "It",
+                None,
+                Some(&codes),
+                false,
+            )
             .unwrap();
-        let texts = texts(&dir, &files, result).unwrap();
+        let texts = texts(&dir, &files, &result.changes);
         assert_eq!(
             texts[1],
             user.replace("        )\n\n", "        )\nimport Dict\n\n")
@@ -2211,19 +2335,10 @@ pair one other =
         variant: &str,
     ) -> Result<(Vec<String>, String), String> {
         let (dir, workspace) = project(files);
-        let result = workspace
+        let removed = workspace
             .remove_variant(&uri_of(&dir, file), type_name, variant)
-            .unwrap();
-        if !result.success {
-            assert!(result.changes.is_none());
-            return Err(result.message);
-        }
-        let changes = result.changes.unwrap();
-        let texts = files
-            .iter()
-            .map(|(path, _)| edited(&dir, &changes, path))
-            .collect();
-        Ok((texts, result.message))
+            .map_err(|reason| reason.to_string())?;
+        Ok((texts(&dir, files, &removed.changes), removed.message))
     }
 
     const SHAPE: &str = r#"module Shape exposing (Shape(..), area)
@@ -2288,6 +2403,24 @@ area shape =
         assert_eq!(removed("Small"), line.replace("Small | ", ""));
         assert_eq!(removed("Medium"), line.replace(" | Medium", ""));
         assert_eq!(removed("Large"), line.replace(" | Large", ""));
+    }
+
+    #[test]
+    fn the_comments_of_a_type_stay_with_the_variants_that_they_are_about() {
+        // As elm-format lays them out
+        let titled = "type Msg\n    = -- of A\n      A\n      -- of B\n      -- and more\n    | B Int\n      -- Of C and D\n    | C\n    | D -- of D\n";
+        let cases = [
+            ("A", "type Msg\n    = -- of B\n      -- and more\n      B Int\n      -- Of C and D\n    | C\n    | D -- of D\n"),
+            ("B", "type Msg\n    = -- of A\n      A\n      -- Of C and D\n    | C\n    | D -- of D\n"),
+            ("C", "type Msg\n    = -- of A\n      A\n      -- of B\n      -- and more\n    | B Int\n      -- Of C and D\n    | D -- of D\n"),
+            ("D", "type Msg\n    = -- of A\n      A\n      -- of B\n      -- and more\n    | B Int\n      -- Of C and D\n    | C\n"),
+        ];
+        let module = |of_type: &str| format!("module Main exposing (..)\n\n\n{of_type}");
+        for (variant, left) in cases {
+            let files = [("Main.elm", &*module(titled))];
+            let (texts, _) = remove(&files, "Main.elm", "Msg", variant).unwrap();
+            assert_eq!(texts, [module(left)], "{variant}");
+        }
     }
 
     const LIGHT: &str = r#"module Light exposing (Light(..), describe)
@@ -2780,22 +2913,75 @@ problem light error =
         let (dir, workspace) = project(&[("Main.elm", src)]);
         let uri = uri_of(&dir, "Main.elm");
 
-        let clash_variant = workspace.prepare_add_variant(&uri, "Color", "Shared");
-        assert!(!clash_variant.success);
-        assert!(
-            clash_variant.message.contains("already declared by type 'Other'"),
-            "{}",
-            clash_variant.message
+        for (name, clash) in [
+            ("Shared", "already declared by type 'Other'"),
+            ("Box", "already declared by record type alias 'Box'"),
+        ] {
+            let prepared = workspace.prepare_add_variant(&uri, "Color", name);
+            let reason = prepared.unwrap_err().to_string();
+            assert!(reason.contains(clash), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_new_variant_takes_the_place_of_nothing_else() {
+        let kinds = "module Kinds exposing (Kind(..))\n\n\ntype Kind\n    = New\n    | Old\n";
+        let items = "module Items exposing (Item(..), a)\n\nimport Kinds exposing (Kind(..))\n\n\ntype Item\n    = Item\n    | Part\n\n\na =\n    Just New\n";
+        let shop = "module Shop exposing (b, c)\n\nimport Items exposing (Item(..))\nimport Kinds exposing (Kind(..))\n\n\nb =\n    New\n\n\nc item =\n    case item of\n        Item ->\n            1\n\n        Part ->\n            2\n";
+        let files = [
+            ("Kinds.elm", kinds),
+            ("Items.elm", items),
+            ("Shop.elm", shop),
+        ];
+        let (dir, workspace) = project(&files);
+        let uri = uri_of(&dir, "Items.elm");
+        let refusal = |variant: &str| {
+            let prepared = workspace.prepare_add_variant(&uri, "Item", variant);
+            prepared.unwrap_err().to_string()
+        };
+        assert_eq!(
+            refusal("Just"),
+            "at src/Items.elm:12 Just names something else, which the new variant would take the place of"
+        );
+        assert_eq!(
+            refusal("New"),
+            "at src/Items.elm:12 New names something else, which the new variant would take the place of"
         );
 
-        let clash_record = workspace.prepare_add_variant(&uri, "Color", "Box");
-        assert!(!clash_record.success);
-        assert!(
-            clash_record
-                .message
-                .contains("already declared by record type alias 'Box'"),
-            "{}",
-            clash_record.message
+        // Where its own module does not use the other one, a module that has both can
+        let quiet = items.replace("Just New", "1");
+        let files = [
+            ("Kinds.elm", kinds),
+            ("Items.elm", &quiet),
+            ("Shop.elm", shop),
+        ];
+        let (dir, workspace) = project(&files);
+        let uri = uri_of(&dir, "Items.elm");
+        let prepared = workspace.prepare_add_variant(&uri, "Item", "New");
+        assert_eq!(
+            prepared.unwrap_err().to_string(),
+            "at src/Shop.elm:8 New names something else, which the new variant would take the place of"
+        );
+
+        // One that has both and uses neither names the new one by its module
+        let added = workspace.add_variant(&uri, "Item", "Old", None, None, false);
+        let changes = added.unwrap().changes;
+        assert!(edited(&dir, &changes, "Shop.elm").contains("\n\n        Items.Old ->\n"));
+        assert!(edited(&dir, &changes, "Items.elm").contains("    | Old\n"));
+        let alike = shop
+            .replace("import Items ", "import Items as K ")
+            .replace("import Kinds ", "import Kinds as K ");
+        let files = [
+            ("Kinds.elm", kinds),
+            ("Items.elm", &quiet),
+            ("Shop.elm", &alike),
+        ];
+        let (dir, workspace) = project(&files);
+        let uri = uri_of(&dir, "Items.elm");
+        let added = workspace.add_variant(&uri, "Item", "Old", None, None, false);
+        assert_eq!(
+            added.unwrap_err().to_string(),
+            "No file was changed. 1 place(s) need a branch for Old that this tool cannot write: Shop:12 `case item of`. Add the variant and these branches by hand."
         );
     }
 }

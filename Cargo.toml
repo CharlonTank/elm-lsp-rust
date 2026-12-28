@@ -1,17 +1,18 @@
 [package]
 name = "elm_lsp"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.90"
-description = "A fast Elm Language Server written in Rust"
+description = "Navigation and project-wide refactoring of Elm code for coding agents, over MCP or from a shell"
 license = "MIT"
 
-[dependencies]
-# LSP protocol
-tower-lsp = "0.20"
+# The benchmark is a program of its own, which a build of this one leaves alone
+[workspace]
+members = ["benchmarks"]
 
-# Async runtime
-tokio = { version = "1", features = ["full"] }
+[dependencies]
+# Places in a text, and the edits of one
+lsp-types = "0.94"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -20,9 +21,6 @@ serde_json = "1"
 # Elm parsing
 tree-sitter = "0.27"
 tree-sitter-elm = "5.9"
-
-# Concurrent data structures
-dashmap = "5"
 
 # Path handling
 walkdir = "3"
@@ -33,12 +31,17 @@ dirs = "7"
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 
-# Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The patterns that a caller looks for, and many names at once. Both are in the build already,
+# through tree-sitter.
+aho-corasick = "1"
+regex = "1"
 
-# Error handling
-anyhow = "1"
+# The head of a request over HTTP
+httparse = "1"
+
+# What the standard library does not offer of the system
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

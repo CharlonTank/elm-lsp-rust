@@ -1,11 +1,12 @@
-use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range as Span;
 use std::sync::Arc;
-use tower_lsp::lsp_types::*;
-use tree_sitter::{Node, Parser, Tree};
+use lsp_types::*;
+use tree_sitter::{Node, Parser, Point, Tree};
 
-use crate::document::{ElmSymbol, VariantInfo};
+use crate::symbol::{ElmSymbol, SymbolKind, VariantInfo};
+use crate::elm_scan::scan_elm_decls;
 
 /// Byte-budgeted O(1) LRU cache of parsed `tree_sitter::Tree`s shared across
 /// workspace operations and warm field-inference calls.
@@ -13,6 +14,10 @@ use crate::document::{ElmSymbol, VariantInfo};
 /// source-byte cap bounds tree RAM to ~200 MB even on 1M+ line repositories.
 const TREE_CACHE_MAX_SOURCE_BYTES: usize = 5 * 1024 * 1024;
 const TREE_CACHE_MAX_ENTRIES: usize = 2048;
+
+/// The length of a text from which on only a part of it is parsed: a whole tree
+/// takes a second for ten megabytes, and is too large for the cache
+pub(crate) const LONG_SOURCE: usize = 500_000;
 
 struct CachedTree {
     source: Arc<str>,
@@ -136,7 +141,7 @@ thread_local! {
     });
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocatedDeclaration {
     pub line: u32,
     pub character: u32,
@@ -154,6 +159,56 @@ impl ElmParser {
 
     pub fn parse(&self, source: &str) -> Option<Tree> {
         ELM_TS_PARSER.with(|cell| cell.borrow_mut().parse(source, None))
+    }
+
+    /// The tree of a text for what stands at a point of it. That of a long text
+    /// has only the declaration around that place.
+    pub fn parse_around(&self, source: &str, at: Point) -> Option<Tree> {
+        if source.len() <= LONG_SOURCE {
+            return self.parse(source);
+        }
+        let above = source.split_inclusive('\n').take(at.row);
+        let byte = above.map(str::len).sum::<usize>() + at.column;
+        let entries = scan_elm_decls(source).map_or(Vec::new(), |scanned| scanned.entries);
+        let mut spans = entries
+            .iter()
+            .map(|entry| entry.span.start_byte..entry.span.end_byte);
+        match spans.find(|span| span.contains(&byte)) {
+            Some(around) => self.parse_stretches(source, &[around]),
+            None => self.parse(source),
+        }
+    }
+
+    /// The tree of some stretches of a text, in their order, as if nothing stood
+    /// between them. Each node is where it stands in the whole text.
+    pub fn parse_stretches(&self, source: &str, stretches: &[Span<usize>]) -> Option<Tree> {
+        let bytes = source.as_bytes();
+        let (mut row, mut read) = (0, 0);
+        let mut point_at = |at: usize| {
+            row += bytes[read..at]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count();
+            read = at;
+            Point::new(row, at - line_start(source, at))
+        };
+        let ranges: Vec<_> = stretches
+            .iter()
+            .map(|stretch| tree_sitter::Range {
+                start_byte: stretch.start,
+                start_point: point_at(stretch.start),
+                end_byte: stretch.end,
+                end_point: point_at(stretch.end),
+            })
+            .collect();
+        ELM_TS_PARSER.with(|cell| {
+            let mut parser = cell.borrow_mut();
+            parser.set_included_ranges(&ranges).ok()?;
+            let tree = parser.parse(source, None);
+            // None at all stands for the whole text
+            parser.set_included_ranges(&[]).ok()?;
+            tree
+        })
     }
 
     pub fn extract_symbols(&self, tree: &Tree, source: &str) -> Vec<ElmSymbol> {
@@ -192,6 +247,7 @@ impl ElmParser {
 
     /// Locate top-level declarations (and their variants or record fields) by name,
     /// kind (`type`, `variant`, `function`, `field`), and optional enclosing type name.
+    /// A field in a record that a variant holds goes by the name of the variant as well.
     pub fn locate_declarations(
         &self,
         tree: &Tree,
@@ -207,6 +263,7 @@ impl ElmParser {
         let want_field = wants("field");
 
         let mut matches = Vec::new();
+        let mut in_variants = Vec::new();
         let root = tree.root_node();
         let mut cursor = root.walk();
         for child in root.children(&mut cursor) {
@@ -231,27 +288,23 @@ impl ElmParser {
                         continue;
                     };
                     let type_name = &source[type_id.byte_range()];
-                    if container.is_some_and(|c| c != type_name) {
-                        continue;
-                    }
-                    if want_type && type_name == name {
+                    let is_meant = container.is_none_or(|it| it == type_name);
+                    if want_type && is_meant && type_name == name {
                         push_located(&mut matches, type_id, "type", None);
                     }
-                    if want_variant {
-                        let mut vc = child.walk();
-                        for variant in child.children(&mut vc).filter(|n| n.kind() == "union_variant")
-                        {
-                            if let Some(vid) = variant
-                                .child(0)
-                                .filter(|id| &source[id.byte_range()] == name)
-                            {
-                                push_located(
-                                    &mut matches,
-                                    vid,
-                                    "variant",
-                                    Some(type_name.to_string()),
-                                );
-                            }
+                    let mut vc = child.walk();
+                    let variants = child.children(&mut vc);
+                    for variant in variants.filter(|n| n.kind() == "union_variant") {
+                        let Some(id) = variant.child(0) else {
+                            continue;
+                        };
+                        let variant_name = &source[id.byte_range()];
+                        if want_variant && is_meant && variant_name == name {
+                            push_located(&mut matches, id, "variant", Some(type_name.to_string()));
+                        }
+                        if want_field && (is_meant || container == Some(variant_name)) {
+                            let found = &mut in_variants;
+                            collect_record_fields(variant, source, name, variant_name, found);
                         }
                     }
                 }
@@ -273,6 +326,12 @@ impl ElmParser {
                 _ => {}
             }
         }
+        // A module that keeps its type to itself often has a function that reads a field of
+        // it and goes by the name of the field. That one is meant where the call leaves it open.
+        if !matches.iter().any(|found| found.kind == "function") {
+            matches.append(&mut in_variants);
+            matches.sort_by_key(|found| (found.line, found.character));
+        }
         matches
     }
 
@@ -288,13 +347,13 @@ impl ElmParser {
             let declared = match node.kind() {
                 "value_declaration" => child_of_kind(node, "function_declaration_left")
                     .and_then(|left| left.child(0))
-                    .map(|name| (name, SymbolKind::FUNCTION)),
+                    .map(|name| (name, SymbolKind::Function)),
                 "type_declaration" => child_of_kind(node, "upper_case_identifier")
-                    .map(|name| (name, SymbolKind::ENUM)),
+                    .map(|name| (name, SymbolKind::Type)),
                 "type_alias_declaration" => child_of_kind(node, "upper_case_identifier")
-                    .map(|name| (name, SymbolKind::STRUCT)),
+                    .map(|name| (name, SymbolKind::Alias)),
                 "port_annotation" => child_of_kind(node, "lower_case_identifier")
-                    .map(|name| (name, SymbolKind::INTERFACE)),
+                    .map(|name| (name, SymbolKind::Port)),
                 _ => None,
             };
             let mut cursor = node.walk();
@@ -305,7 +364,7 @@ impl ElmParser {
                 let type_annotation_range = type_annotations
                     .get(name)
                     .copied()
-                    .filter(|_| kind == SymbolKind::FUNCTION && is_top_level);
+                    .filter(|_| kind == SymbolKind::Function && is_top_level);
                 // A function begins at its type annotation
                 if let Some(annotation) = type_annotation_range {
                     range.start = annotation.start;
@@ -319,7 +378,7 @@ impl ElmParser {
                         range: range_of(name),
                     })
                     .collect();
-                let is_record_alias = kind == SymbolKind::STRUCT && is_closed_record_alias(node);
+                let is_record_alias = kind == SymbolKind::Alias && is_closed_record_alias(node);
                 symbols.push(ElmSymbol {
                     name: name.to_string(),
                     kind,
@@ -343,11 +402,28 @@ impl ElmParser {
 }
 
 pub(crate) fn range_of(node: Node) -> Range {
-    let (start, end) = (node.start_position(), node.end_position());
-    Range {
-        start: Position::new(start.row as u32, start.column as u32),
-        end: Position::new(end.row as u32, end.column as u32),
-    }
+    Range::new(
+        to_position(node.start_position()),
+        to_position(node.end_position()),
+    )
+}
+
+pub(crate) fn to_position(point: Point) -> Position {
+    Position::new(point.row as u32, point.column as u32)
+}
+
+pub(crate) fn to_point(position: Position) -> Point {
+    Point::new(position.line as usize, position.character as usize)
+}
+
+/// Where the line begins that a byte of a text is on
+pub(crate) fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |newline| newline + 1)
+}
+
+/// Where that line ends, in front of its line break
+pub(crate) fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |rest| at + rest)
 }
 
 /// True for `type alias A = { ... }` (including parenthesized record types),
@@ -375,6 +451,15 @@ pub(crate) fn is_closed_record_alias(node: Node) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The top-level declaration that a node stands in
+pub(crate) fn declaration_of(node: Node) -> Node {
+    std::iter::successors(Some(node), |below| {
+        below.parent().filter(|parent| parent.kind() != "file")
+    })
+    .last()
+    .unwrap_or(node)
 }
 
 pub(crate) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
@@ -407,7 +492,7 @@ fn collect_record_fields(
     node: Node,
     source: &str,
     name: &str,
-    alias_name: &str,
+    container: &str,
     matches: &mut Vec<LocatedDeclaration>,
 ) {
     if node.kind() == "field_type" {
@@ -415,12 +500,12 @@ fn collect_record_fields(
             .child_by_field_name("name")
             .filter(|id| &source[id.byte_range()] == name)
         {
-            push_located(matches, id, "field", Some(alias_name.to_string()));
+            push_located(matches, id, "field", Some(container.to_string()));
         }
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_record_fields(child, source, name, alias_name, matches);
+        collect_record_fields(child, source, name, container, matches);
     }
 }
 
@@ -527,6 +612,33 @@ helper x =
         assert_eq!(helper[0].line, 20);
         let fake = parser.locate_declarations(&tree, source, "Fake", &kinds(&["type", "variant"]), None);
         assert!(fake.is_empty());
+    }
+
+    #[test]
+    fn a_field_of_a_record_in_a_variant_is_found_by_the_type_or_the_variant() {
+        let source = "module Page exposing (Page, title)\n\n\ntype Page\n    = Loaded { count : Int, title : String }\n    | Failed { title : String }\n\n\ntitle (Loaded page) =\n    page.title\n";
+        let parser = ElmParser::new();
+        let tree = parser.parse(source).unwrap();
+        let found = |name: &str, kinds: &[&str], container: Option<&str>| {
+            let kinds: Vec<String> = kinds.iter().map(|kind| kind.to_string()).collect();
+            let found = parser.locate_declarations(&tree, source, name, &kinds, container);
+            let told = found.into_iter().map(|it| {
+                let holder = it.container.unwrap_or_default();
+                format!("{}:{} {} {holder}", it.line, it.character, it.kind)
+            });
+            told.collect::<Vec<_>>()
+        };
+        let any = ["function", "field"];
+        for container in [None, Some("Page"), Some("Loaded")] {
+            assert_eq!(found("count", &any, container), ["4:15 field Loaded"]);
+        }
+        assert!(found("count", &any, Some("Failed")).is_empty());
+        let both = ["4:28 field Loaded", "5:15 field Failed"];
+        assert_eq!(found("title", &["field"], None), both);
+        assert_eq!(found("title", &any, Some("Page")), both);
+        assert_eq!(found("title", &any, Some("Failed")), ["5:15 field Failed"]);
+        // Without a word about the type the function is meant
+        assert_eq!(found("title", &any, None), ["8:0 function "]);
     }
 
     #[test]

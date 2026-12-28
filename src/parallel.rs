@@ -1,4 +1,8 @@
-//! Work that is the same for many items, spread over a few threads.
+//! Work that is the same for many items, spread over a few threads, and what threads wait
+//! for.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// The threads that `in_parallel` starts at most. Parsing a file takes
 /// little time, and each thread holds what it builds until it is taken in.
@@ -6,12 +10,12 @@ const MAX_THREADS: usize = 8;
 
 /// The stack of each thread. Syntax trees are walked by recursion, which
 /// the main thread's 8 MiB hold to about 15,000 levels of nesting.
-const STACK_SIZE: usize = 64 * 1024 * 1024;
+pub(crate) const STACK_SIZE: usize = 64 * 1024 * 1024;
 
 /// `f` of each item, in the order of the items. The items are shared out
 /// over a few threads, and worked out on the calling thread where there is
 /// one item, one core, or the system starts no thread.
-pub fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn in_parallel<'t, T: Sync, R: Send>(items: &'t [T], f: impl Fn(&'t T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
@@ -43,9 +47,75 @@ pub fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) ->
     })
 }
 
+/// Do something where the recursion over a syntax tree has room, which the main thread's
+/// stack may not have
+pub(crate) fn on_deep_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(STACK_SIZE);
+        let started = thread.spawn_scoped(scope, run);
+        let ran = started.expect("the system starts one thread").join();
+        ran.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// The value behind a lock. What it guards is as good as before where the thread
+/// that held it stopped with a panic.
+pub(crate) fn locked<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// How many of something are under way, for whoever has to wait for the last of them
+#[derive(Default)]
+pub(crate) struct Tally {
+    count: Mutex<usize>,
+    fell: Condvar,
+}
+
+/// One that is under way until this goes
+pub(crate) struct Tallied(Arc<Tally>);
+
+impl Tally {
+    pub(crate) fn begin(self: &Arc<Self>) -> Tallied {
+        *locked(&self.count) += 1;
+        Tallied(Arc::clone(self))
+    }
+
+    /// Wait until none is under way, but no longer than `at_most`. No other begins while
+    /// what this returns is held.
+    pub(crate) fn wait(&self, at_most: Duration) -> MutexGuard<'_, usize> {
+        let count = locked(&self.count);
+        let waited = self
+            .fell
+            .wait_timeout_while(count, at_most, |count| *count > 0);
+        waited.unwrap_or_else(|error| error.into_inner()).0
+    }
+}
+
+impl Drop for Tallied {
+    fn drop(&mut self) {
+        *locked(&self.0.count) -= 1;
+        self.0.fell.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_waits_for_the_last_one_waits_for_those_too_that_began_meanwhile() {
+        let tally = Arc::<Tally>::default();
+        let first = tally.begin();
+        assert_eq!(*tally.wait(Duration::from_millis(1)), 1);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| *tally.wait(Duration::MAX));
+            let second = tally.begin();
+            drop(first);
+            assert!(!waiting.is_finished());
+            drop(second);
+            assert_eq!(waiting.join().unwrap(), 0);
+        });
+    }
 
     #[test]
     fn the_results_keep_the_order_of_the_items() {

@@ -1,8 +1,8 @@
 //! The top-level symbols of the project's files by name.
 
+use lsp_types::Url;
 use std::collections::HashMap;
 use std::ops::Range;
-use tower_lsp::lsp_types::Url;
 
 use super::GlobalSymbol;
 
@@ -99,13 +99,12 @@ impl Named {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tower_lsp::lsp_types::{Range as LspRange, SymbolKind};
+    use lsp_types::Range as LspRange;
 
     fn symbol(name: &str, file: &str) -> GlobalSymbol {
         GlobalSymbol {
             name: name.to_string(),
             module_name: file.to_string(),
-            kind: SymbolKind::FUNCTION,
             definition_uri: Url::parse(&format!("file:///{file}.elm")).unwrap(),
             definition_range: LspRange::default(),
         }

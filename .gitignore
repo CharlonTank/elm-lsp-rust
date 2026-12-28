@@ -1,5 +1,4 @@
 /target
-node_modules/
 tests/fixture/elm-stuff/
 .DS_Store
 

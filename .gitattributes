@@ -1,0 +1,2 @@
+# The tests compare files with what the program writes, so Git leaves their line ends alone on Windows too
+* -text

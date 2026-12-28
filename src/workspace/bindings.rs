@@ -1,7 +1,7 @@
 //! Lexical binding resolution within a single Elm file: top-level declarations,
 //! function parameters, pattern bindings (case/lambda/let), and `let` functions.
 
-use tower_lsp::lsp_types::{Location, Position, Range, TextEdit, Url};
+use lsp_types::{Location, Position, Range, TextEdit, Url};
 use tree_sitter::{Node, Point};
 
 use super::Workspace;
@@ -356,13 +356,13 @@ fn is_record_field(node: Node) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::create_test_workspace;
+    use super::super::test_support::project;
     use super::*;
     use std::fs;
 
     #[test]
     fn local_definition_references_and_rename_cover_params_patterns_and_let() {
-        let (temp_dir, mut workspace) = create_test_workspace();
+        let (temp_dir, mut workspace) = project(&[]);
         let src = temp_dir.path().join("src");
         fs::write(
             src.join("Other.elm"),
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn rename_local_refuses_record_pattern_field_and_bare_use_capture() {
-        let (temp_dir, mut workspace) = create_test_workspace();
+        let (temp_dir, mut workspace) = project(&[]);
         let src = temp_dir.path().join("src");
         let main_path = src.join("Main.elm");
         fs::write(
