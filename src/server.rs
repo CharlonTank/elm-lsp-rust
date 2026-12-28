@@ -1268,6 +1268,7 @@ impl LanguageServer for ElmLanguageServer {
                         "success": result.success,
                         "message": result.message,
                         "changes": result.changes,
+                        "takenBy": result.taken_by,
                         // With a wrong number of branches comes what the right one is
                         "prepareInfo": result.prepare_info.map(|info| json!({
                             "casesNeedingBranch": info.cases_needing_branch,

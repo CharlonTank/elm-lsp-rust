@@ -182,6 +182,26 @@ async function applyEdits(changes, client, workspaceRoot, options) {
   };
 }
 
+// How many branches an answer names
+const MOST_BRANCHES = 10;
+
+// The lines of an answer for the branches that take a new variant unasked
+function branchesToRead(workspaceRoot, variant, { takenBy, changes }) {
+  if (takenBy.length === 0) return "";
+  const lines = takenBy.slice(0, MOST_BRANCHES).map(({ uri, at, pattern }) => {
+    return `  ${relPath(workspaceRoot, fileURLToPath(uri))}:${lineAfter(changes[uri], at)} \`${pattern}\` takes it`;
+  });
+  if (takenBy.length > MOST_BRANCHES) lines.push(`  ... and ${takenBy.length - MOST_BRANCHES} more`);
+  return `The compiler takes these as they are, so see whether each is right for ${variant}:\n${lines.join("\n")}\n`;
+}
+
+// The line of a file that a place is on once these edits of it are made, counted from one
+function lineAfter(edits = [], { line }) {
+  const above = edits.filter(({ range }) => range.start.line < line);
+  const added = above.map(({ range, newText }) => newText.split("\n").length - 1 - (range.end.line - range.start.line));
+  return added.reduce((sum, count) => sum + count, line + 1);
+}
+
 async function formatLeftovers(client, name) {
   if (client.indexSynced === false) return "";
   try {
@@ -1207,6 +1227,7 @@ export const tools = [
       return (
         `Successfully: ${result.message}\n` +
         `Applied ${totalEdits} edit(s) in ${fileCount} file(s) (appended last to ${type_name}):\n${lineSummary}\n` +
+        branchesToRead(workspaceRoot, new_variant_name, result) +
         `Skip git diff/grep; run the compiler once and stop if it passes.`
       );
     },

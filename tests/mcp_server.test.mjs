@@ -1709,6 +1709,29 @@ test("a variant added to a type is no branch by its bare name in a case over ano
   assert.doesNotMatch(text("Shell.elm"), /^        Reset ->$/m);
 });
 
+test("an added variant comes with the branches that take it unasked", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Mood.elm");
+  const branches = (...these) => these.map(([pattern, value]) => `        ${pattern} ->\n            ${value}\n`).join("\n");
+  const code = [
+    "module Mood exposing (..)",
+    "type Mood\n    = Good\n    | Fine\n    | Bad",
+    `word : Mood -> String\nword mood =\n    case mood of\n${branches(["Good", '"good"'], ["Fine", '"fine"'], ["Bad", '"bad"'])}`,
+    `points : Mood -> Int -> Int\npoints mood n =\n    case ( mood, n ) of\n${branches(["( Good, _ )", "2"], ["_", "0"])}`,
+  ];
+  writeFileSync(file, code.join("\n\n\n"));
+  const client = await connect(t, { cwd: project });
+
+  const added = await callTool(client, "elm_add_variant", { file, type: "Mood", variant: "Awful" });
+  assert.equal(added.isError, false, added.text);
+  const lines = readFileSync(file, "utf-8").split("\n");
+  assert.deepEqual(added.text.split("\n").slice(-3), [
+    "The compiler takes these as they are, so see whether each is right for Awful:",
+    `  src/Mood.elm:${lines.indexOf("        _ ->") + 1} \`_\` takes it`,
+    "Skip git diff/grep; run the compiler once and stop if it passes.",
+  ]);
+});
+
 test("a renamed field leaves the field of that name in another module's record alone", async (t) => {
   const { project, home, text, settings } = pagesOf(t);
   const client = await connect(t, { cwd: project });
