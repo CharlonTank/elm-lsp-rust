@@ -11,13 +11,14 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "fs";
@@ -26,7 +27,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
-import { SESSION_IDLE_MS } from "../mcp-wrapper/sessions.mjs";
+import { KEEP_ALIVE_MS, SESSION_IDLE_MS } from "../mcp-wrapper/sessions.mjs";
 import { PATH_ARGUMENTS, tools } from "../mcp-wrapper/tools.mjs";
 import {
   callTool,
@@ -171,6 +172,39 @@ test("calls that read are answered while the compiler of another one runs, and a
   assert.match(await renamed, /Applied 6 edit\(s\)/);
   assert.match(await after, /^shout \(Function\)/m);
   assert.deepEqual(order, ["symbols", "diagnostics", "rename", "symbols again"]);
+});
+
+test("calls that are cancelled while they wait change no file and start no program", async (t) => {
+  const project = copyFixture(t);
+  const [main, utils] = [join(project, "src/Main.elm"), join(project, "src/Utils.elm")];
+  const bin = tempDir(t);
+  const [done, started] = [join(bin, "done"), join(bin, "started")];
+  installTool(bin, "elm", `echo "elm make $2" >> '${started}'\n${runsUntil(done)}`);
+  installTool(bin, "elm-format", `echo "elm-format $2" >> '${started}'`);
+  const client = await connect(t, { cwd: project, env: { PATH: `${bin}:${process.env.PATH}` } });
+  const before = sourcesOf(project);
+  const symbols = () => callTool(client, "elm_symbols", { file_path: utils });
+  const harness = new AbortController();
+  const givenUp = { signal: harness.signal };
+
+  const report = callTool(client, "elm_diagnostics", { file_path: main });
+  const waiting = [callTool(client, "elm_diagnostics", { file_path: utils }, givenUp)];
+  const answered = symbols();
+  waiting.push(
+    callTool(client, "elm_rename", { file: utils, old_name: "formatName", new_name: "shout" }, givenUp),
+    callTool(client, "elm_format", { file_path: utils }, givenUp)
+  );
+  // By then one of them waits for the compiler of the first call, and two for their turns
+  await answered;
+  harness.abort();
+  await Promise.all(waiting.map((call) => assert.rejects(call, /abort/i)));
+
+  writeFileSync(done, "");
+  assert.equal((await report).text, "No errors or warnings");
+  // The turn of this call comes after theirs
+  assert.match((await symbols()).text, /^formatName \(Function\)/m);
+  assert.deepEqual(sourcesOf(project), before);
+  assert.equal(readFileSync(started, "utf-8"), `elm make ${main}\n`);
 });
 
 test("calls that arrive in one write take their turns in the order they were written", async (t) => {
@@ -582,6 +616,21 @@ test("only elm_diagnostics runs the compiler", async (t) => {
   assert.equal(readFileSync(runs, "utf-8"), "run\n");
 });
 
+test("elm_diagnostics leaves the project to the compiler, which needs no index of it", async (t) => {
+  const project = copyFixture(t);
+  const utils = join(project, "src/Utils.elm");
+  // No module imports this file, and no index is complete without it
+  const stray = join(project, "src/Stray.elm");
+  writeFileSync(stray, Buffer.from([0xff]));
+  const client = await connect(t, { cwd: tempDir(t) });
+
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: utils }), { text: "No errors or warnings", isError: false });
+  assert.deepEqual(await callTool(client, "elm_symbols", { file_path: utils }), {
+    text: `Cannot read ${stray}: stream did not contain valid UTF-8.`,
+    isError: true,
+  });
+});
+
 test("with --project-tools, tools at the root of a monorepo are found from the Elm project inside it", async (t) => {
   const project = copyFixture(t, "client");
   const monorepo = dirname(project);
@@ -594,6 +643,15 @@ test("with --project-tools, tools at the root of a monorepo are found from the E
   const record = join(monorepo, "node_modules/.bin/elm-format.called");
   assert.ok(existsSync(record), "the monorepo's elm-format ran");
   assert.equal(readFileSync(record, "utf-8"), `--yes ${file}\n`);
+});
+
+test("elm_format works in a server whose GHCRTS has options for the compiler", async (t) => {
+  const project = copyFixture(t);
+  const file = join(project, "src/Laid.elm");
+  writeFileSync(file, "module Laid exposing (..)\nx=1\n");
+  const client = await connect(t, { cwd: project, env: { ...process.env, GHCRTS: "-A32m" } });
+  assert.deepEqual(await callTool(client, "elm_format", { file_path: file }), { text: `Successfully formatted ${file}`, isError: false });
+  assert.equal(readFileSync(file, "utf-8"), "module Laid exposing (..)\n\n\nx =\n    1\n");
 });
 
 test("elm_format formats an Elm file and nothing else", async (t) => {
@@ -1099,14 +1157,26 @@ test("with --build-memory the compiler starts only while that much memory is ava
   assert.equal((await callTool(enough, "elm_diagnostics", { file_path })).isError, false);
 });
 
+// What elm prints about a file of its cache that it cannot read, before the report of the build
+const corrupt = (file) =>
+  ["+----------", `|  Corrupt File: ${file}`, "+----------", "", '{"type":"error","path":null,"title":"CORRUPT CACHE","message":["Try deleting elm-stuff/"]}'].join("\n");
+
 test("a build whose compiler finds its own cache locked is run again, three times at most", async (t) => {
   const project = copyFixture(t);
   const file_path = join(project, "src/Main.elm");
+  // The compiler leaves half of its cache behind, and every later one stumbles over that
+  const cache = join(project, "elm-stuff/0.19.1");
   const locked = "elm: elm-stuff/0.19.1/d.dat: openBinaryFile: resource busy (file is locked)";
   const diagnosticsAfter = async (failures) => {
     const globalBin = tempDir(t);
     const runs = join(globalBin, "runs");
-    installTool(globalBin, "elm", `echo run >> '${runs}'; [ $(wc -l < '${runs}') -gt ${failures} ] || { echo '${locked}' >&2; exit 1; }`);
+    installTool(
+      globalBin,
+      "elm",
+      `echo run >> '${runs}'
+[ ! -e '${cache}/d.dat' ] || { echo '${corrupt(join(cache, "i.dat"))}' >&2; exit 1; }
+[ $(wc -l < '${runs}') -gt ${failures} ] || { mkdir -p '${cache}'; echo > '${cache}/d.dat'; echo '${locked}' >&2; exit 1; }`
+    );
     const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
     const answer = await callTool(client, "elm_diagnostics", { file_path });
     return { ...answer, runs: readFileSync(runs, "utf-8").trim().split("\n").length };
@@ -1117,6 +1187,32 @@ test("a build whose compiler finds its own cache locked is run again, three time
   assert.equal(isError, true);
   assert.ok(text.includes(locked), text);
   assert.equal(runs, 3);
+});
+
+test("a build starts over where a compiler that was stopped left half of its cache", async (t) => {
+  const project = copyFixture(t);
+  const client = await connect(t, { cwd: project });
+  const diagnostics = () => callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") });
+  const clean = { text: "No errors or warnings", isError: false };
+  assert.deepEqual(await diagnostics(), clean);
+  // What another compiler keeps next to it is none of this one's
+  const lamdera = join(project, "elm-stuff/lamdera-1.5.1-0.19.3/d.dat");
+  mkdirSync(dirname(lamdera));
+  writeFileSync(lamdera, "");
+
+  const interfaces = join(project, "elm-stuff/0.19.1/i.dat");
+  truncateSync(interfaces, Math.floor(statSync(interfaces).size / 2));
+  assert.deepEqual(await diagnostics(), clean);
+  assert.ok(existsSync(lamdera));
+});
+
+test("a cache that stays corrupt is told in the words of the compiler", async (t) => {
+  const project = copyFixture(t);
+  const globalBin = tempDir(t);
+  installTool(globalBin, "elm", `echo '${corrupt("i.dat")}' >&2; exit 1`);
+  const client = await connect(t, { cwd: project, env: { PATH: `${globalBin}:/usr/bin:/bin` } });
+  const { text } = await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Main.elm") });
+  assert.match(text, /CORRUPT CACHE: Try deleting elm-stuff\//);
 });
 
 test("a call the client cancelled does not keep the server once its input has closed", async (t) => {
@@ -1234,12 +1330,15 @@ for (const host of ["127.0.0.1", "127.1"]) {
   });
 }
 
+// The arguments that have Node.js run a timer of `ms` milliseconds after a moment
+function hurried(timer, ms) {
+  const hurry = `const start = globalThis.${timer};
+    globalThis.${timer} = (run, ms, ...rest) => start(run, ms === ${ms} ? 100 : ms, ...rest);`;
+  return ["--import", `data:text/javascript,${encodeURIComponent(hurry)}`];
+}
+
 test("the HTTP server forgets the session of a client that is gone, and keeps that of one that listens", async (t) => {
-  // In this server the time a session may be idle is over after a moment
-  const hurry = `const wait = globalThis.setTimeout;
-    globalThis.setTimeout = (run, ms, ...rest) => wait(run, ms === ${SESSION_IDLE_MS} ? 100 : ms, ...rest);`;
-  const nodeArgs = ["--import", `data:text/javascript,${encodeURIComponent(hurry)}`];
-  const { client, port } = await connectOverHttp(t, { nodeArgs });
+  const { client, port } = await connectOverHttp(t, { nodeArgs: hurried("setTimeout", SESSION_IDLE_MS) });
   const post = (message, headers = {}) =>
     fetch(`http://127.0.0.1:${port}/mcp`, {
       method: "POST",
@@ -1266,6 +1365,46 @@ test("the HTTP server forgets the session of a client that is gone, and keeps th
 
   // The client that connected first has been listening all along
   assert.equal((await client.listTools()).tools.length, 7);
+});
+
+// Without them the test would wait for good
+test("a stream of the HTTP server that has nothing to say gives signs of life", { timeout: 30_000 }, async (t) => {
+  const project = copyFixture(t);
+  const bin = tempDir(t);
+  const done = join(bin, "done");
+  installTool(bin, "elm", runsUntil(done));
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const { port } = await connectOverHttp(t, { nodeArgs: hurried("setInterval", KEEP_ALIVE_MS), env });
+  const send = async (method, headers, message) => {
+    const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method,
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
+      body: message && JSON.stringify({ jsonrpc: "2.0", ...message }),
+    });
+    assert.equal(response.status, 200);
+    return response;
+  };
+  const opened = await send("POST", {}, {
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "listener", version: "1" } },
+  });
+  await opened.text();
+  const session = { "Mcp-Session-Id": opened.headers.get("mcp-session-id") };
+  const nextOf = async (reader) => Buffer.from((await reader.read()).value ?? "").toString();
+
+  // The stream on which a client listens for messages, and the one that answers a long call
+  const listening = (await send("GET", session)).body.getReader();
+  const params = { name: "elm_query", arguments: { action: "diagnostics", params: { file: join(project, "src/Main.elm") } } };
+  const answering = (await send("POST", session, { id: 2, method: "tools/call", params })).body.getReader();
+  for (const reader of [listening, answering, listening]) {
+    assert.equal(await nextOf(reader), ": keep-alive\n\n");
+  }
+
+  writeFileSync(done, "");
+  let rest = "";
+  for (let part = await nextOf(answering); part; part = await nextOf(answering)) rest += part;
+  assert.match(rest.replaceAll(": keep-alive\n\n", ""), /^event: message\ndata: .*No errors or warnings.*\n\n$/);
 });
 
 test("a port that is taken is reported in one line", async (t) => {
@@ -2074,7 +2213,10 @@ test("while elm.json cannot be read every tool says so, and the index is built o
 
   // Broken again while the server is running
   writeFileSync(elmJson, "{");
-  assert.ok((await usesOfFormatName(client)).text.startsWith(`Cannot read ${elmJson}: `));
+  const unread = await usesOfFormatName(client);
+  assert.ok(unread.text.startsWith(`Cannot read ${elmJson}: `), unread.text);
+  // The compiler answers such an elm.json with an internal error
+  assert.deepEqual(await callTool(client, "elm_diagnostics", { file_path: join(project, "src/Utils.elm") }), unread);
   // There and not readable as text is no missing elm.json, whose modules would be looked for in src
   writeFileSync(elmJson, Buffer.from([0xff, 0xfe]));
   assert.equal((await usesOfFormatName(client)).text, `Cannot read ${elmJson}: stream did not contain valid UTF-8.`);
@@ -2082,7 +2224,7 @@ test("while elm.json cannot be read every tool says so, and the index is built o
   assert.deepEqual(await usesOfFormatName(client), found);
 });
 
-test("while a source file cannot be read every tool says so, and the file is indexed once it can", async (t) => {
+test("while a source file cannot be read every tool that goes by the index says so, and the file is indexed once it can", async (t) => {
   const project = copyFixture(t);
   const main = join(project, "src/Main.elm");
   const utils = join(project, "src/Utils.elm");
@@ -2119,7 +2261,7 @@ test("while a source file cannot be read every tool says so, and the file is ind
   assert.equal((await rename(client, "shout", "formatName")).text, `Cannot read ${main}: stream did not contain valid UTF-8.`);
 });
 
-test("while a directory of sources cannot be listed every tool says so", { skip: asRoot }, async (t) => {
+test("while a directory of sources cannot be listed every tool that goes by the index says so", { skip: asRoot }, async (t) => {
   const project = copyFixture(t);
   const utils = join(project, "src/Utils.elm");
   const hidden = join(project, "src/Hidden");

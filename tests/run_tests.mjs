@@ -7,10 +7,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawnSync } from "child_process";
 import { readdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
-import { callTool, connect, copyFixture, REPO } from "./support.mjs";
+import { callTool, connect, copyFixture, elmMake, REPO } from "./support.mjs";
 
 /**
  * Call a tool on a file of a fresh copy of a project, and give its answer,
@@ -28,7 +27,7 @@ async function callOnCopy(t, fixture, tool, file, args, before) {
     original: (path) => readFileSync(join(REPO, "tests", fixture, "src", path), "utf-8"),
     assertCompiles() {
       const files = [...new Set(["src/Main.elm", `src/${file}`])];
-      const { status, stderr } = spawnSync("elm", ["make", ...files, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
+      const { status, stderr } = elmMake(project, ...files);
       assert.equal(status, 0, stderr);
     },
   };

@@ -51,7 +51,7 @@ import {
   stateOf,
 } from "../benchmarks/lib/sandbox.mjs";
 import { runGroup } from "../benchmarks/lib/process.mjs";
-import { copyFixture, installLanguageServerStandIn, REPO, runNode, tempDir, wrapperCopy } from "./support.mjs";
+import { copyFixture, elmMake, installLanguageServerStandIn, REPO, runNode, tempDir, wrapperCopy } from "./support.mjs";
 import { BENCH, BUILD_ALL, BUILD_MAIN, FAKE_COMPILER, git, gitRepository, left, planned, planOf, readJson, SPREAD, unmetExpectations } from "./benchmark-support.mjs";
 
 const FAKE_AGENT = join(REPO, "tests/fakes/claude.mjs");
@@ -2797,7 +2797,8 @@ test("with the real compiler, added branches in a subdirectory keep strings unch
 
 test("with the real compiler, a declaration whose name stands on a line below its first word compiles", REAL, (t) => {
   // What the scan reads of this text is in the test of a declaration's layout
-  execFileSync("elm", ["make", "src/Layout.elm", "--output=/dev/null"], { cwd: elmProject(t, { "src/Layout.elm": SPREAD }), stdio: "pipe" });
+  const { status, stderr } = elmMake(elmProject(t, { "src/Layout.elm": SPREAD }), "src/Layout.elm");
+  assert.equal(status, 0, stderr);
 });
 
 // The outcome of the add-variant task in a project of one module, src/Main.elm, which the session

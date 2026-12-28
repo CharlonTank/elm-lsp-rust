@@ -3,6 +3,7 @@
  */
 
 import { freemem } from "os";
+import { assertNotCancelled } from "./cancellation.mjs";
 import { ToolError } from "./errors.mjs";
 
 const GIGABYTE = 1024 ** 3;
@@ -38,6 +39,7 @@ function checkMemory() {
  */
 export function buildInTurn(start) {
   const build = lastBuild.then(() => {
+    assertNotCancelled();
     checkMemory();
     return start();
   });

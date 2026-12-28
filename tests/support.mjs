@@ -5,7 +5,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { execFile, spawn } from "child_process";
+import { execFile, spawn, spawnSync } from "child_process";
 import { once } from "events";
 import { createServer } from "net";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
@@ -117,12 +117,13 @@ const READ_ONLY_LEGACY = new Set([
   "elm_prepare_remove_field",
 ]);
 
-export async function callTool(client, name, args) {
+// The options are those of a request in the SDK, such as the signal that cancels it.
+export async function callTool(client, name, args, options) {
   const dispatcher = READ_ONLY_LEGACY.has(name) ? "elm_query" : "elm_edit";
   const payload = MCP_TOOLS.has(name)
     ? { name, arguments: args }
     : { name: dispatcher, arguments: { action: name, ...(args !== undefined && { params: args }) } };
-  const result = await client.callTool(payload);
+  const result = await client.callTool(payload, undefined, options);
   return { text: result.content?.[0]?.text ?? "", isError: result.isError === true };
 }
 
@@ -134,6 +135,20 @@ export function runNode(script, args = [], { cwd, env, input } = {}) {
     });
     child.stdin.end(input);
   });
+}
+
+/**
+ * Build files of a project with elm, or the package that it is. On a busy
+ * machine elm can stop because one of its threads finds a file of the cache
+ * locked by another one. That says nothing about the code, so it starts over
+ * without the cache then, three times at most.
+ */
+export function elmMake(project, ...files) {
+  for (let left = 3; ; left--) {
+    const built = spawnSync("elm", ["make", ...files, "--output=/dev/null"], { cwd: project, encoding: "utf-8" });
+    if (left === 1 || !built.stderr.includes("resource busy (file is locked)")) return built;
+    rmSync(join(project, "elm-stuff"), { recursive: true, force: true });
+  }
 }
 
 // Put an executable shell script called `name` into the directory `bin`.
@@ -167,10 +182,11 @@ async function freePort() {
 }
 
 // Start the MCP server over HTTP and connect a client to it. The nodeArgs are for Node.js itself.
-export async function connectOverHttp(t, { args = [], nodeArgs = [] } = {}) {
+export async function connectOverHttp(t, { args = [], nodeArgs = [], env } = {}) {
   const port = await freePort();
   const server = spawn(process.execPath, [...nodeArgs, SERVER, "--http", "--port", String(port), ...args], {
     stdio: ["ignore", "pipe", "ignore"],
+    env,
   });
   t.after(() => server.kill());
   // The server prints its address once it accepts connections

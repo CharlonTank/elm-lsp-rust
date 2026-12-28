@@ -8,9 +8,10 @@
  */
 
 import { join } from "path";
-import { existsSync, readdirSync, statSync } from "fs";
+import { existsSync, statSync } from "fs";
+import { readdir } from "fs/promises";
 import { ToolError } from "./errors.mjs";
-import { indexOfColumn, projectDirectories, readForEdit, toFileUri, withEdits, writeEdited } from "./workspace.mjs";
+import { indexOfColumn, mapFiles, projectDirectories, readForEdit, toFileUri, withEdits, writeEdited } from "./workspace.mjs";
 
 // A module declaration up to the parenthesis that opens its exposing list, for a module and for
 // a port module. A part of the name holds letters of any script, digits and underscores.
@@ -22,29 +23,27 @@ const MODULE_DECLARATION = /^(?:port\s+)?module\s+([\p{L}\d_.]+)\s+exposing\s*\(
 // string is not told from code, which does no harm here, because the module declaration and the
 // imports stand above the first string of a file, and nothing below them is read.
 function withoutComments(text) {
-  let code = "";
-  let depth = 0;
-  let at = 0;
-  while (at < text.length) {
-    if (text.startsWith("{-", at)) {
-      depth++;
-      code += "  ";
-      at += 2;
-    } else if (depth > 0 && text.startsWith("-}", at)) {
-      depth--;
-      code += "  ";
-      at += 2;
-    } else if (depth === 0 && text.startsWith("--", at)) {
-      const lineEnd = text.indexOf("\n", at);
-      const end = lineEnd === -1 ? text.length : lineEnd;
-      code += " ".repeat(end - at);
-      at = end;
-    } else {
-      code += depth > 0 && text[at] !== "\n" ? " " : text[at];
-      at++;
-    }
+  const pieces = [];
+  let done = 0;
+  for (const { 0: mark, index } of text.matchAll(/\{-|--/g)) {
+    // Within the comment before
+    if (index < done) continue;
+    const end = mark === "{-" ? blockEnd(text, index) : text.indexOf("\n", index);
+    pieces.push(text.slice(done, index));
+    done = end === -1 ? text.length : end;
+    pieces.push(text.slice(index, done).replace(/[^\n]/g, " "));
   }
-  return code;
+  return pieces.join("") + text.slice(done);
+}
+
+// Where the block comment that opens at `open` ends, or -1 where nothing closes it
+function blockEnd(text, open) {
+  let depth = 0;
+  for (const { 0: mark, index } of text.slice(open).matchAll(/\{-|-\}/g)) {
+    depth += mark === "{-" ? 1 : -1;
+    if (depth === 0) return open + index + mark.length;
+  }
+  return -1;
 }
 
 // The name that a file declares, as a module or as a port module.
@@ -413,9 +412,9 @@ function fileAt(path) {
   }
 }
 
-function entriesOf(dir) {
+async function entriesOf(dir) {
   try {
-    return readdirSync(dir, { withFileTypes: true });
+    return await readdir(dir, { withFileTypes: true });
   } catch (error) {
     throw new ToolError(`Cannot read ${dir}, so no file was changed. ${error.message}`);
   }
@@ -426,14 +425,14 @@ function entriesOf(dir) {
 // and nothing whose name starts with a dot is a module or leads to one. A file
 // that `seen` holds is left out, and each file that is found joins it, so a
 // file with several names is listed once.
-function elmFilesIn(dir, seen) {
+async function elmFilesIn(dir, seen) {
   const files = [];
   if (!existsSync(dir)) return files;
-  for (const entry of entriesOf(dir)) {
+  for (const entry of await entriesOf(dir)) {
     const fullPath = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (!entry.name.startsWith(".") && entry.name !== "elm-stuff" && entry.name !== "node_modules") {
-        files.push(...elmFilesIn(fullPath, seen));
+        files.push(...(await elmFilesIn(fullPath, seen)));
       }
     } else if (entry.name.endsWith(".elm") && !entry.name.startsWith(".")) {
       const file = fileAt(fullPath);
@@ -490,14 +489,15 @@ async function planOf(client, absPath, functionName, absTargetModule) {
   if (answer.error) throw new ToolError(`Cannot move function: ${answer.error}`);
   const { edits, targetImports, calledAtHome, users } = answer.plan;
   const editsOf = new Map(Object.entries(edits).map(([path, fileEdits]) => [fileAt(path), fileEdits]));
+  const userOf = new Map(users.map((user) => [fileAt(user.path), user]));
   const editsAt = (path) => editsOf.get(fileAt(path)) ?? [];
   return {
     targetImports,
     calledAtHome,
     editsAt,
     userAt: (path) => {
-      const file = fileAt(path);
-      return { ...users.find((each) => fileAt(each.path) === file), edits: editsAt(path) };
+      const user = userOf.get(fileAt(path));
+      return user && { ...user, edits: editsAt(path) };
     },
   };
 }
@@ -519,7 +519,7 @@ async function planOf(client, absPath, functionName, absTargetModule) {
 export async function moveFunction({ client, workspaceRoot, absPath, absTargetModule, sourceContent, functionName, first, last, before, unread }) {
   const sourceLines = sourceContent.split("\n");
   assertPlaced(sourceLines, absPath, functionName, { first, last, before, unread });
-  const targetContent = readForEdit(absTargetModule);
+  const targetContent = await readForEdit(absTargetModule);
 
   const [start, end] = [withDocComment(sourceLines, first, before), withClosingComments(sourceLines, last)];
   const sourceModuleName = moduleNameOf(sourceContent, absPath);
@@ -579,14 +579,26 @@ export async function moveFunction({ client, workspaceRoot, absPath, absTargetMo
   // The two modules of the move are no other files, under any of their names: what is written for
   // a link to the target would put the target back as it was, and the function would be in no file.
   const seen = new Set([fileAt(absPath), fileAt(absTargetModule)]);
-  const others = projectDirectories(workspaceRoot).flatMap((directory) => elmFilesIn(directory, seen));
-  const users = others
-    .map((elmFile) => [elmFile, retargeted(readForEdit(elmFile), functionName, sourceModuleName, targetModuleName, plan.userAt(elmFile))])
-    .filter(([, newContent]) => newContent !== null);
+  const others = [];
+  for (const directory of projectDirectories(workspaceRoot)) {
+    others.push(...(await elmFilesIn(directory, seen)));
+  }
+  const retargetedFiles = await mapFiles(others, async (elmFile) => {
+    const content = await readForEdit(elmFile);
+    const user = plan.userAt(elmFile);
+    // A file that the plan does not name, such as one beyond the source directories, can still list
+    // the function in an import. That takes the names of the function and of its module, and to see
+    // that a file lacks one of them, as almost every file of a large project does, takes far less
+    // time than to read its imports.
+    if (!user && !(content.includes(functionName) && content.includes(sourceModuleName))) return null;
+    const newContent = retargeted(content, functionName, sourceModuleName, targetModuleName, user ?? { edits: [] });
+    return newContent === null ? null : [elmFile, newContent];
+  });
+  const users = retargetedFiles.filter(Boolean);
   const filesUpdated = users.length;
 
   const written = [[absPath, hidden], [absTargetModule, exposed ?? appended], ...users];
-  writeEdited(written);
+  await writeEdited(written);
   await client.notifyFilesChanged(written);
 
   // A list that needed no change gets no line, such as one that exposes everything or one that never held the function

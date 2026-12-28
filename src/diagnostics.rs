@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, Position, Range, Url};
 
-use crate::workspace::{compilers_for, TEST_DIRECTORY};
+use crate::workspace::{compilers_for, unreadable_elm_json, TEST_DIRECTORY};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -102,44 +102,73 @@ fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// The compilers to try for a project, in order. A Lamdera project needs
-/// `lamdera`. Every other project is built with `elm`, the compiler its
-/// elm.json names and its node_modules may pin. The other one is a
-/// stand-in for a machine that has only one of them installed.
-fn compilers_of(workspace_root: &Path) -> [&'static str; 2] {
-    let elm_json = std::fs::read_to_string(workspace_root.join("elm.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .unwrap_or_default();
-    compilers_for(&elm_json)
+/// The elm.json of a project. A build starts with it, because the compiler
+/// answers one that is no JSON with an internal error that names no file.
+fn elm_json_of(workspace_root: &Path) -> Result<serde_json::Value, NoVerdict> {
+    std::fs::read_to_string(workspace_root.join("elm.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+        .map_err(|reason| NoVerdict::Other(unreadable_elm_json(workspace_root, reason)))
 }
 
-/// What the compiler says when it opens a file of its cache that another of
-/// its own threads is still writing, which happens on a busy machine
-const CACHE_LOCKED: &str = "resource busy (file is locked)";
+/// What the compiler says when it stumbles over its own cache: it opens a file
+/// that another of its own threads is still writing, which happens on a busy
+/// machine, or a compiler that was stopped has left half of a file.
+const CACHE_TROUBLE: [&str; 2] = [
+    "resource busy (file is locked)",
+    r#""title":"CORRUPT CACHE""#,
+];
 
-/// How often a build is run that ends in `CACHE_LOCKED`
+/// How often a build is run that ends in `CACHE_TROUBLE`
 const MAX_BUILDS: usize = 3;
 
-/// Run `build` again while its compiler stumbles over its own cache, which
-/// says nothing about the code. `None` when the compiler could not be started.
-fn built(mut build: impl FnMut() -> Option<Output>) -> Option<Output> {
-    let mut output = build()?;
+/// Build a file, and build it again while the compiler stumbles over its own
+/// cache, which says nothing about the code. `None` when the compiler could
+/// not be started.
+fn build(compiler: &str, root: &Path, file_path: &str) -> Option<Output> {
+    let run = || {
+        Command::new(compiler)
+            .args(["make", file_path, "--report=json", "--output=/dev/null"])
+            .current_dir(root)
+            .output()
+            .ok()
+    };
+    let mut output = run()?;
     for _ in 1..MAX_BUILDS {
-        let stumbled = !output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains(CACHE_LOCKED);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stumbled =
+            !output.status.success() && CACHE_TROUBLE.iter().any(|said| stderr.contains(said));
         if !stumbled {
             break;
         }
-        output = build()?;
+        forget_cache(root, &stderr);
+        output = run()?;
     }
     Some(output)
 }
 
+/// Have the next build in `root` start without the cache that a compiler names
+/// in `stderr`. One that stops while it writes its cache leaves half of a file,
+/// which every later build stumbles over. The compiler trusts the other files
+/// where it finds `d.dat`, and writes all of them anew where it does not.
+fn forget_cache(root: &Path, stderr: &str) {
+    let stuff = Path::new("elm-stuff");
+    // Each compiler has a directory of its own there, named for its version
+    let caches = std::fs::read_dir(root.join(stuff)).into_iter().flatten();
+    for cache in caches.flatten() {
+        let named = stuff.join(cache.file_name());
+        if stderr.contains(&*named.to_string_lossy()) {
+            // Where it stays, the next build says what the last one said
+            let _ = std::fs::remove_file(cache.path().join("d.dat"));
+        }
+    }
+}
+
 /// Run elm/lamdera make on a file and report what the compiler said.
 ///
-/// An `Err` means there is no verdict: no compiler could be started, or
-/// its report could not be read. That must never look like a clean build.
+/// An `Err` means there is no verdict: elm.json could not be read, no
+/// compiler could be started, or its report could not be read. That must
+/// never look like a clean build.
 pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileReport, NoVerdict> {
     let file_path = file_uri
         .to_file_path()
@@ -147,22 +176,15 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
         .to_string_lossy()
         .to_string();
 
+    let elm_json = elm_json_of(workspace_root)?;
     // A test module is built where its imports can be found
-    let build_root = test_project_for(workspace_root, &file_path)?
+    let build_root = test_project_for(workspace_root, &elm_json, &file_path)?
         .unwrap_or_else(|| workspace_root.to_path_buf());
 
     // The first compiler that can be started does the build
-    let output = compilers_of(workspace_root)
+    let output = compilers_for(&elm_json)
         .into_iter()
-        .find_map(|compiler| {
-            built(|| {
-                Command::new(compiler)
-                    .args(["make", &file_path, "--report=json", "--output=/dev/null"])
-                    .current_dir(&build_root)
-                    .output()
-                    .ok()
-            })
-        })
+        .find_map(|compiler| build(compiler, &build_root, &file_path))
         .ok_or(NoVerdict::NoCompiler)?;
 
     // If successful, no errors
@@ -182,7 +204,11 @@ pub fn get_diagnostics(workspace_root: &Path, file_uri: &Url) -> Result<CompileR
 /// test module runs in a project of its own under elm-stuff, where elm-test
 /// has its own too, whose elm.json adds those two the way elm-test does. Its
 /// paths are relative, so every copy of a repository has the same elm.json.
-fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoVerdict> {
+fn test_project_for(
+    root: &Path,
+    elm_json: &serde_json::Value,
+    file_path: &str,
+) -> Result<Option<PathBuf>, NoVerdict> {
     let tests = root.join(TEST_DIRECTORY);
     let file = Path::new(file_path);
     let under = |dir: &Path| {
@@ -192,16 +218,6 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
     if !under(&tests) {
         return Ok(None);
     }
-    let unreadable = |reason: String| {
-        NoVerdict::Other(format!(
-            "{} is a test module, and elm.json could not be read to build it: {}",
-            file_path, reason
-        ))
-    };
-    let text =
-        std::fs::read_to_string(root.join("elm.json")).map_err(|e| unreadable(e.to_string()))?;
-    let mut elm_json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| unreadable(e.to_string()))?;
     let listed: Vec<String> = elm_json
         .get("source-directories")
         .and_then(|dirs| dirs.as_array())
@@ -223,6 +239,7 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
         )));
     }
 
+    let mut elm_json = elm_json.clone();
     // An absolute path stays what it is when it is joined
     let directories: Vec<String> = listed
         .iter()
@@ -264,8 +281,7 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
 
     // The compiler keeps its cache here between builds
     let directory = root.join("elm-stuff").join("elm-lsp-tests");
-    let generated =
-        serde_json::to_string_pretty(&elm_json).map_err(|e| unreadable(e.to_string()))?;
+    let generated = format!("{elm_json:#}");
     let cannot_write = |e: std::io::Error| {
         NoVerdict::Other(format!(
             "{} is a test module, and the project to build it in could not be written at {}: {}",
@@ -284,7 +300,12 @@ fn test_project_for(root: &Path, file_path: &str) -> Result<Option<PathBuf>, NoV
 
 /// `root` is the directory the compiler ran in. Its relative paths start there.
 fn parse_elm_output(output: &str, file_path: &str, root: &Path) -> Result<CompileReport, String> {
-    let parsed: Result<ElmMakeOutput, _> = serde_json::from_str(output);
+    // What the compiler has to say about its cache comes before the report
+    let report = match output.find("\n{") {
+        Some(end_of_line) if !output.starts_with('{') => &output[end_of_line + 1..],
+        _ => output,
+    };
+    let parsed: Result<ElmMakeOutput, _> = serde_json::from_str(report);
 
     match parsed {
         Ok(ElmMakeOutput::CompileErrors { errors }) => {
@@ -319,7 +340,7 @@ fn parse_elm_output(output: &str, file_path: &str, root: &Path) -> Result<Compil
             tracing::debug!("Failed to parse elm make output ({}): {}", e, output);
             let first_line = output
                 .lines()
-                .find(|line| !line.trim().is_empty())
+                .find(|line| line.contains(char::is_alphanumeric))
                 .unwrap_or("it printed nothing");
             Err(format!(
                 "The compiler failed, and its report could not be read: {}",
@@ -409,6 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn test_a_report_is_read_after_a_word_about_the_cache() {
+        let word = "+----------\n|  Corrupt File: /test/elm-stuff/0.19.1/i.dat\n|   Byte Offset: 9\n+----------\n\n";
+        let general =
+            r#"{"type":"error","path":null,"title":"CORRUPT CACHE","message":["Try {\n{ this"]}"#;
+
+        for output in [format!("{word}{general}\n"), general.to_string()] {
+            let report = parse_elm_output(&output, "/test/Main.elm", Path::new("/test")).unwrap();
+            assert_eq!(
+                report.diagnostics[0].message,
+                "CORRUPT CACHE: Try {\n{ this"
+            );
+        }
+
+        let stopped = parse_elm_output(word, "/test/Main.elm", Path::new("/test")).unwrap_err();
+        assert!(
+            stopped.ends_with("|  Corrupt File: /test/elm-stuff/0.19.1/i.dat"),
+            "{}",
+            stopped
+        );
+    }
+
+    #[test]
     #[cfg(unix)]
     fn test_an_error_under_the_resolved_path_belongs_to_the_file_asked_about() {
         let dir = tempfile::tempdir().unwrap();
@@ -434,13 +477,16 @@ mod tests {
     }
 
     #[test]
-    fn test_unreadable_elm_json_falls_back_to_elm_first() {
+    fn test_a_build_names_an_elm_json_that_cannot_be_read() {
         let missing = tempfile::tempdir().unwrap();
         let broken = tempfile::tempdir().unwrap();
         std::fs::write(broken.path().join("elm.json"), "not json").unwrap();
 
         for dir in [&missing, &broken] {
-            assert_eq!(compilers_of(dir.path()), ["elm", "lamdera"]);
+            let main = Url::from_file_path(dir.path().join("src/Main.elm")).unwrap();
+            let problem = get_diagnostics(dir.path(), &main).unwrap_err().to_string();
+            let named = format!("Cannot read {}: ", dir.path().join("elm.json").display());
+            assert!(problem.starts_with(&named), "{}", problem);
         }
     }
 }

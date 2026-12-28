@@ -5,10 +5,13 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import fs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { syncBuiltinESMExports } from "module";
 import { dirname, join } from "path";
+import { workFor } from "../mcp-wrapper/cancellation.mjs";
 import { ToolError } from "../mcp-wrapper/errors.mjs";
-import { ElmLspClient } from "../mcp-wrapper/lsp-client.mjs";
+import { ElmLspClient, stopClients } from "../mcp-wrapper/lsp-client.mjs";
+import { tools } from "../mcp-wrapper/tools.mjs";
 import { applyWorkspaceEdit, projectDirectories, toFileUri } from "../mcp-wrapper/workspace.mjs";
 import { copyFixture, tempDir } from "./support.mjs";
 
@@ -106,4 +109,85 @@ test("a change that names a file outside the project, or one that is gone, chang
   await assert.rejects(apply(inside, gone), (error) => error instanceof ToolError && error.message.startsWith(`Cannot read ${gone}, so no file was changed. `));
   assert.equal(readFileSync(inside, "utf-8"), "old = 1\n");
   assert.equal(readFileSync(outside, "utf-8"), "old = 1\n");
+});
+
+test("the server has time for other calls while it reads and writes the files of a large change", async (t) => {
+  const root = tempDir(t);
+  const files = Array.from({ length: 200 }, (_, i) => join(root, `Module${i}.elm`));
+  for (const file of files) writeFileSync(file, "old = 1\n");
+  const client = { notifyFilesChanged: async () => {} };
+  const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
+
+  let turns = 0;
+  const count = () => {
+    turns++;
+    next = setImmediate(count);
+  };
+  let next = setImmediate(count);
+  const applied = await applyWorkspaceEdit(Object.fromEntries(files.map((file) => [toFileUri(file), [rename]])), client, root);
+  clearImmediate(next);
+
+  assert.deepEqual(applied, files.map((path) => ({ path, edits: 1 })));
+  for (const file of files) assert.equal(readFileSync(file, "utf-8"), "fresh = 1\n");
+  assert.ok(turns > 10, `${turns} turns of the event loop`);
+});
+
+// What a call says that was cancelled, though nobody listens any more
+const CANCELLED = new ToolError("The call was cancelled, so no file was changed.");
+
+test("edits that arrive after their call was cancelled are not written", async (t) => {
+  const file = join(tempDir(t), "Main.elm");
+  writeFileSync(file, "old = 1\n");
+  const client = { notifyFilesChanged: async () => assert.fail("no file was to be changed") };
+  const rename = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: "fresh" };
+  const harness = new AbortController();
+  const call = workFor(harness.signal, async () => {
+    // The language server works the edits out, and the harness gives up in the meantime
+    await new Promise(setImmediate);
+    return applyWorkspaceEdit({ [toFileUri(file)]: [rename] }, client, dirname(file));
+  });
+
+  harness.abort();
+  await assert.rejects(call, CANCELLED);
+  assert.equal(readFileSync(file, "utf-8"), "old = 1\n");
+});
+
+test("a diagram that arrives after its call was cancelled is not written", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const { run } = tools.find((tool) => tool.name === "elm_generate_erd");
+  const harness = new AbortController();
+  const call = workFor(harness.signal, () => run({ file_path: join(project, "src/Types.elm"), type_name: "User" }));
+
+  harness.abort();
+  await assert.rejects(call, CANCELLED);
+  assert.equal(existsSync(join(project, "erd.mmd")), false);
+});
+
+test("a move looks each file up a few times, however many files use the function", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const at = (name) => join(project, "src", `${name}.elm`);
+  const consumers = Array.from({ length: 40 }, (_, i) => `Consumer${i}`);
+  for (const name of consumers) {
+    writeFileSync(at(name), `module ${name} exposing (loud)\n\nimport Utils exposing (formatName)\n\n\nloud =\n    formatName\n`);
+  }
+  writeFileSync(at("Spare"), "module Spare exposing (spare)\n\n\nspare =\n    0\n");
+
+  const { statSync } = fs;
+  const setStatSync = (look) => {
+    fs.statSync = look;
+    syncBuiltinESMExports();
+  };
+  t.after(() => setStatSync(statSync));
+  let looks = 0;
+  setStatSync((...args) => {
+    looks++;
+    return statSync(...args);
+  });
+
+  const { run } = tools.find((tool) => tool.name === "elm_move_function");
+  await run({ file_path: at("Utils"), line: 6, function_name: "formatName", target_module: at("Spare") });
+  for (const name of consumers) assert.match(readFileSync(at(name), "utf-8"), /^import Spare exposing \(formatName\)$/m);
+  assert.ok(looks < 10 * consumers.length, `${looks} looks`);
 });

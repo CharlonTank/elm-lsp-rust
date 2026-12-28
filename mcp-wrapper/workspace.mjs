@@ -3,8 +3,10 @@
  */
 
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "path";
-import { accessSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "fs";
+import { access, readFile, writeFile } from "fs/promises";
 import { fileURLToPath } from "url";
+import { assertNotCancelled } from "./cancellation.mjs";
 import { ToolError } from "./errors.mjs";
 
 /**
@@ -207,10 +209,27 @@ function editsByPath(changes) {
   return [...byPath].map(([filePath, known]) => [filePath, [...known.values()]]);
 }
 
+// How many files are read or written at the same time
+const FILES_AT_ONCE = 16;
+
+// What `work` makes of each file, in the order of the files. A large refactoring takes seconds to read
+// and write its files, and the server answers its other calls meanwhile. Nothing is under way any more
+// when this fails.
+export async function mapFiles(files, work) {
+  const results = [];
+  for (let at = 0; at < files.length; at += FILES_AT_ONCE) {
+    const settled = await Promise.allSettled(files.slice(at, at + FILES_AT_ONCE).map(work));
+    const failed = settled.find(({ status }) => status === "rejected");
+    if (failed) throw failed.reason;
+    results.push(...settled.map(({ value }) => value));
+  }
+  return results;
+}
+
 // The text of a file that a refactoring is about to change.
-export function readForEdit(filePath) {
+export async function readForEdit(filePath) {
   try {
-    return readFileSync(filePath, "utf-8");
+    return await readFile(filePath, "utf-8");
   } catch (error) {
     throw new ToolError(`Cannot read ${filePath}, so no file was changed. ${error.message}`);
   }
@@ -221,20 +240,20 @@ export function readForEdit(filePath) {
 // without write permission is found before anything has changed. Lamdera keeps
 // the types of the deployed versions under src/Evergreen and compares them with
 // what is deployed, so they stay as they are.
-export function writeEdited(files) {
-  for (const [filePath] of files) {
+export async function writeEdited(files) {
+  await mapFiles(files, async ([filePath]) => {
     if (filePath.split(sep).includes("Evergreen")) {
       throw new ToolError(`The change reaches ${filePath}, which belongs to a deployed version, so no file was changed.`);
     }
     try {
-      accessSync(filePath, constants.W_OK);
+      await access(filePath, constants.W_OK);
     } catch (error) {
       throw new ToolError(`Cannot write ${filePath}, so no file was changed. ${error.message}`);
     }
-  }
-  for (const [filePath, content] of files) {
-    writeFileSync(filePath, content, "utf-8");
-  }
+  });
+  // The last moment to give up: once the first file is written, the others follow
+  assertNotCancelled();
+  await mapFiles(files, ([filePath, content]) => writeFile(filePath, content, "utf-8"));
 }
 
 // The place in a line that the language server means by a column. It counts a column in bytes
@@ -284,8 +303,8 @@ export async function applyWorkspaceEdit(changes, client, workspaceRoot, { reads
     );
   }
 
-  const edited = perFile.map(([filePath, edits]) => [filePath, withEdits(readForEdit(filePath), edits)]);
-  writeEdited(edited);
+  const edited = await mapFiles(perFile, async ([filePath, edits]) => [filePath, withEdits(await readForEdit(filePath), edits)]);
+  await writeEdited(edited);
   await client.notifyFilesChanged(edited, { readsIndexAfter });
 
   return perFile.map(([filePath, edits]) => ({ path: filePath, edits: edits.length }));

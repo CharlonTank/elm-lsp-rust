@@ -56,6 +56,15 @@ pub fn compilers_for(elm_json: &serde_json::Value) -> [&'static str; 2] {
     }
 }
 
+/// What a call says when the elm.json of its project cannot be read
+pub fn unreadable_elm_json(root: &Path, reason: impl std::fmt::Display) -> String {
+    format!(
+        "Cannot read {}: {}.",
+        root.join("elm.json").display(),
+        reason
+    )
+}
+
 /// The version that a compiler on PATH reports, `None` where it cannot be
 /// started. It is asked once, as the answer stays the same while the server runs.
 fn compiler_version(compiler: &str) -> Option<String> {

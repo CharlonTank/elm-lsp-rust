@@ -15,6 +15,7 @@ import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSyn
 import { fileURLToPath } from "url";
 import { getSystemErrorMap, promisify } from "util";
 import { z } from "zod";
+import { assertNotCancelled, workFor } from "./cancellation.mjs";
 import { ToolError } from "./errors.mjs";
 import { checkKeptTypes } from "./kept-types.mjs";
 import { ensureClient } from "./lsp-client.mjs";
@@ -98,9 +99,9 @@ function locate(filePath) {
 }
 
 // locate(), plus a language server running for that project.
-async function connect(filePath) {
+async function connect(filePath, options) {
   const { absPath, workspaceRoot } = locate(filePath);
-  const client = await ensureClient(workspaceRoot);
+  const client = await ensureClient(workspaceRoot, options);
   return { client, uri: toFileUri(absPath), absPath, workspaceRoot };
 }
 
@@ -374,13 +375,18 @@ const NO_CALLS = { written: Promise.resolve(), over: Promise.resolve() };
  * edits into text the first has just changed. Calls that only read run
  * together, so that none waits for the compiler another one started.
  * A harness may send calls together, and an HTTP server has several clients.
+ * A call that `signal` cancels before its turn does not run at all.
  */
-export function runInTurn(tool, args) {
+export function runInTurn(tool, args, signal) {
   const root = projectOf(args);
   if (root === null) return tool.run(args);
 
   const { written, over } = turns.get(root) ?? NO_CALLS;
-  const call = (tool.readOnly ? written : over).then(() => tool.run(args));
+  const call = workFor(signal, async () => {
+    await (tool.readOnly ? written : over);
+    assertNotCancelled();
+    return tool.run(args);
+  });
   const ended = call.then(
     () => {},
     () => {}
@@ -484,9 +490,10 @@ export const tools = [
       }
       // The server does not implement formatting. execFile keeps the path out of a shell.
       const directory = dirname(absPath);
-      const env = { ...process.env, PATH: toolPath(directory) };
+      // GHCRTS has options for the compiler, and elm-format does not start where it holds any
+      const { GHCRTS, ...env } = process.env;
       try {
-        await execFileAsync("elm-format", ["--yes", absPath], { env, timeout: FORMAT_TIMEOUT_MS });
+        await execFileAsync("elm-format", ["--yes", absPath], { env: { ...env, PATH: toolPath(directory) }, timeout: FORMAT_TIMEOUT_MS });
       } catch (error) {
         if (error.code === "ENOENT") {
           throw new ToolError(`elm-format is not on PATH.${projectToolsHint(directory, ["elm-format"])}`);
@@ -512,7 +519,8 @@ export const tools = [
       "A test module under tests/ is built as elm-test builds it, with the modules in tests/ and the test-dependencies of elm.json.",
     input: { file_path: elmFile() },
     async run({ file_path }) {
-      const { client, uri, workspaceRoot } = await connect(file_path);
+      // The compiler reads the project itself
+      const { client, uri, workspaceRoot } = await connect(file_path, { indexed: false });
 
       const result = await client.getDiagnostics(uri);
       // Without a verdict from the compiler the answer must not read like a clean build
@@ -962,6 +970,7 @@ export const tools = [
         throw new ToolError(`Failed to generate ERD: ${result?.error || "Unknown error"}`);
       }
 
+      assertNotCancelled();
       const erdPath = join(workspaceRoot, "erd.mmd");
       writeFileSync(erdPath, result.mermaid, "utf-8");
 

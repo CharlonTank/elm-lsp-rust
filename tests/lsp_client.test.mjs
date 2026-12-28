@@ -6,9 +6,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { readFileSync, writeFileSync } from "fs";
+import { readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
-import { ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
+import { ANSWER_TIMEOUT_MS, ElmLspClient, ensureClient, IDLE_TIMEOUT_MS, REQUEST_TIMEOUT_MS, serveOneCall, stopClients } from "../mcp-wrapper/lsp-client.mjs";
 import { toFileUri } from "../mcp-wrapper/workspace.mjs";
 import { copyFixture, installTool, runsUntil, tempDir } from "./support.mjs";
 
@@ -40,6 +40,54 @@ test("concurrent calls for one project share one language server", async (t) => 
 
   const [first, second] = await Promise.all([ensureClient(project), ensureClient(project)]);
   assert.equal(first, second);
+});
+
+test("the index of a project is built for the first call that has a use for it", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const uses = (client) => client.executeCommand("elm.leftovers", ["formatName"]);
+
+  const client = await ensureClient(project, { indexed: false });
+  assert.match((await uses(client)).error, /not initialized/);
+  assert.equal(await ensureClient(project), client);
+  assert.ok((await uses(client)).codeCount > 0);
+});
+
+test("a new index is compared with the disk, which can change while the project is read", async (t) => {
+  t.after(stopClients);
+  const project = copyFixture(t);
+  const client = await ensureClient(project, { indexed: false });
+  const sync = () => client.executeCommand("elm.syncWithDisk", []);
+
+  // The counts are those of the comparison
+  const first = await sync();
+  assert.deepEqual(first, { synced: true, reindexed: true, changed: first.changed, deleted: 0 });
+  assert.equal(typeof first.changed, "number");
+  rmSync(join(project, "src/Utils.elm"));
+  const second = await sync();
+  assert.deepEqual(second, { synced: true, reindexed: false, changed: second.changed, deleted: 1 });
+});
+
+test("a call whose time runs out while the project is read leaves the index to the next call", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = copyFixture(t);
+  const client = await ensureClient(project, { indexed: false });
+
+  // A frozen server stands for one that reads a large project on a busy machine
+  client.process.kill("SIGSTOP");
+  const late = ensureClient(project);
+  await requestSent(client);
+  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
+  await assert.rejects(late, {
+    message:
+      "The language server did not finish reading the project within 30 seconds, so nothing was done. " +
+      "It goes on. Make the same call again: it waits for that work instead of starting over",
+  });
+
+  client.process.kill("SIGCONT");
+  assert.equal(await ensureClient(project), client);
+  assert.ok((await symbolNames(client, join(project, "src/Types.elm"))).includes("defaultUser"));
 });
 
 test("each project gets its own language server", async (t) => {
@@ -137,12 +185,26 @@ test("a compile that outlasts the wait for an answer says that the compiler goes
   assert.equal(client.pendingRequests.size, 0);
   client.process.kill("SIGCONT");
   assert.ok(Array.isArray((await again).diagnostics));
+});
 
-  // Any other request that runs out of time says only that
+test("an answer that the next call would have to start over for is waited for longer", async (t) => {
+  t.after(stopClients);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const project = copyFixture(t);
+  const client = await ensureClient(project);
+  const symbols = () => client.getSymbols(uriOf(project, "src/Types.elm"));
+
+  // A frozen server stands for one that works out the types of a large project
   client.process.kill("SIGSTOP");
-  const symbols = client.getSymbols(main);
-  t.mock.timers.tick(REQUEST_TIMEOUT_MS);
-  await assert.rejects(symbols, { message: "Request textDocument/documentSymbol timed out" });
+  const slow = symbols();
+  t.mock.timers.tick(ANSWER_TIMEOUT_MS / 2);
+  client.process.kill("SIGCONT");
+  assert.equal((await slow).length, 4);
+
+  client.process.kill("SIGSTOP");
+  const never = symbols();
+  t.mock.timers.tick(ANSWER_TIMEOUT_MS);
+  await assert.rejects(never, { message: "Request textDocument/documentSymbol timed out" });
   client.process.kill("SIGKILL");
 });
 
